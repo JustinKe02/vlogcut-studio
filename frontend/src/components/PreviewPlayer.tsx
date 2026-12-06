@@ -1129,7 +1129,9 @@ export const PreviewPlayer: React.FC = () => {
     activeVoiceover,
     playhead,
     videoReady,
+    imageReady,
     v2Ready,
+    v2ImageReady,
     drawCurrentFrame,
   ])
 
@@ -1620,6 +1622,26 @@ export const PreviewPlayer: React.FC = () => {
             </button>
           )}
 
+          {previewMode === 'timeline' && interactiveClip && (
+            <button
+              onClick={() => openCropModal(interactiveClip.id)}
+              className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] border transition ${
+                isActiveImage ||
+                (interactiveClip.transform.crop &&
+                  (interactiveClip.transform.crop.top > 0.001 ||
+                    interactiveClip.transform.crop.bottom > 0.001 ||
+                    interactiveClip.transform.crop.left > 0.001 ||
+                    interactiveClip.transform.crop.right > 0.001))
+                  ? 'bg-[#00D4DA]/20 border-[#00D4DA]/60 text-[#00D4DA] hover:bg-[#00D4DA]/30 font-medium'
+                  : 'bg-[#1A1C21] border-[#2A2D35] text-zinc-300 hover:text-[#00D4DA] hover:border-[#00D4DA]/50'
+              }`}
+              title="打开可视化裁剪框（支持 4:3 → 16:9 / 9:16 / 1:1 / 自由框选与水平拉直）"
+            >
+              <Crop className="w-3 h-3" />
+              <span>裁剪</span>
+            </button>
+          )}
+
           <button
             onClick={() => {
               drawCurrentFrame()
@@ -1732,6 +1754,28 @@ export const PreviewPlayer: React.FC = () => {
             onSeeked={() => drawCurrentFrame()}
             className="fixed -left-[9999px] top-0 w-px h-px opacity-0 pointer-events-none"
           />
+          <img
+            ref={imageRef}
+            alt=""
+            crossOrigin="anonymous"
+            onLoad={() => {
+              setImageReady(true)
+              drawCurrentFrame()
+            }}
+            onError={() => setImageReady(false)}
+            className="fixed -left-[9999px] top-0 w-px h-px opacity-0 pointer-events-none"
+          />
+          <img
+            ref={v2ImageRef}
+            alt=""
+            crossOrigin="anonymous"
+            onLoad={() => {
+              setV2ImageReady(true)
+              drawCurrentFrame()
+            }}
+            onError={() => setV2ImageReady(false)}
+            className="fixed -left-[9999px] top-0 w-px h-px opacity-0 pointer-events-none"
+          />
           <audio ref={vocalsAudioRef} preload="auto" crossOrigin="anonymous" className="hidden" />
           <audio ref={bgAudioRef} preload="auto" crossOrigin="anonymous" className="hidden" />
           <audio ref={bgmAudioRef} preload="auto" crossOrigin="anonymous" className="hidden" />
@@ -1757,13 +1801,13 @@ export const PreviewPlayer: React.FC = () => {
               )
             })}
 
-          {/* V1 Main WebGL Canvas (draggable in select mode, with crop + animation!) */}
+          {/* V1 Main WebGL Canvas (draggable in select mode, with WebGL crop + animation!) */}
           <canvas
             ref={canvasRef}
             onMouseDown={(e) => activeClip && startCanvasMove(e, activeClip)}
             className={`w-full h-full ${
               activeClip?.transform.fit_mode === 'cover' ? 'object-cover' : 'object-contain'
-            } ${activeAsset && proxySrc ? 'block' : 'invisible'} ${
+            } ${activeAsset && mediaSrcReady ? 'block' : 'invisible'} ${
               !splitCompare && previewMode === 'timeline' ? 'cursor-move' : ''
             }`}
             style={{
@@ -1788,11 +1832,11 @@ export const PreviewPlayer: React.FC = () => {
             />
           )}
 
-          {/* Primary Video Overlay (V2..V8 lowest active overlay, WebGL LUT + Mask + Chroma + Alpha + Blend Mode + Crop!) */}
+          {/* Primary Video Overlay (V2..V8 lowest active overlay, WebGL LUT + Crop + Mask + Chroma + Alpha + Blend Mode!) */}
           <div
             onMouseDown={(e) => activeV2Clip && startCanvasMove(e, activeV2Clip)}
             className={`absolute inset-0 flex items-center justify-center z-10 ${
-              activeV2Clip && v2ProxySrc ? 'pointer-events-auto cursor-move' : 'pointer-events-none hidden'
+              activeV2Clip && v2MediaSrcReady ? 'pointer-events-auto cursor-move' : 'pointer-events-none hidden'
             }`}
             style={{
               opacity: v2Op,
@@ -1803,7 +1847,6 @@ export const PreviewPlayer: React.FC = () => {
           >
             <canvas
               ref={v2CanvasRef}
-              style={{ clipPath: v2ClipPath }}
               className={`w-full h-full object-contain rounded shadow-2xl ${
                 selectedClipId === activeV2Clip?.id ? 'ring-2 ring-[#00D4DA]' : 'ring-1 ring-white/25'
               }`}
@@ -1817,6 +1860,7 @@ export const PreviewPlayer: React.FC = () => {
             return (
               <ExtraVideoOverlayLayer
                 key={hit.clip.id}
+                projectId={project?.id}
                 hit={hit}
                 asset={ovAsset}
                 isPlaying={isPlaying}
@@ -1901,7 +1945,7 @@ export const PreviewPlayer: React.FC = () => {
           })}
 
           {/* Interactive 4-Corner Scale Handles + Top Rotation Knob when selecting a clip on canvas */}
-          {previewMode === 'timeline' && interactiveClip && !splitCompare && videoReady && (
+          {previewMode === 'timeline' && interactiveClip && !splitCompare && frameReady && (
             <div className="absolute inset-2 pointer-events-none z-20">
               {snapGuide.x && (
                 <div className="absolute top-0 bottom-0 left-1/2 w-px bg-[#00D4DA] shadow-[0_0_6px_#00D4DA]" />
@@ -2204,22 +2248,26 @@ export const PreviewPlayer: React.FC = () => {
           {/* Empty / Loading Overlay */}
           {!activeAsset ? (
             <div className="absolute inset-0 flex flex-col items-center justify-center text-center text-zinc-500 px-6 space-y-1.5">
-              <div className="text-sm text-zinc-300 font-medium">拖入 Vlog 视频即可开始智能粗剪</div>
+              <div className="text-sm text-zinc-300 font-medium">拖入 Vlog 视频或图片即可开始智能粗剪</div>
               <div className="text-xs text-zinc-500">
-                支持 Action 5 Pro 10-bit D-Log M / 手机 Log · WebGL 实时 LUT · 双轨人声分离
+                支持 Action 5 Pro 10-bit D-Log M / 手机照片裁剪 · WebGL 实时 LUT · 双轨人声分离
               </div>
             </div>
-          ) : !proxySrc || !videoReady ? (
+          ) : !mediaSrcReady || !frameReady ? (
             <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/75 text-center text-zinc-300 px-4 space-y-1.5 pointer-events-none">
               <div className="text-xs font-medium text-[#00D4DA]">
-                {!proxySrc ? '正在生成流畅预览代理 (Proxy)...' : '正在加载视频帧...'}
+                {isActiveImage
+                  ? '正在加载高清图片预览...'
+                  : !proxySrc
+                    ? '正在生成流畅预览代理 (Proxy)...'
+                    : '正在加载视频帧...'}
               </div>
               <div className="text-[11px] text-zinc-400">{activeAsset.name}</div>
             </div>
           ) : null}
 
           {/* Split-Screen Handle */}
-          {splitCompare && activeAsset && videoReady && (
+          {splitCompare && activeAsset && frameReady && (
             <>
               <div className="absolute top-2 left-2 bg-black/70 px-2 py-0.5 rounded text-[10px] text-zinc-300 pointer-events-none z-20">
                 Log 原灰片

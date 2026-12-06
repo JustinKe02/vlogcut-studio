@@ -18,6 +18,7 @@
 """
 import os
 import re
+import shutil
 import subprocess
 import tarfile
 import urllib.request
@@ -30,8 +31,11 @@ import numpy as np
 
 from config import FFMPEG_BIN, MODELS_DIR
 from models import MediaAsset, SubtitleSegment, TimelineClip
-from services.media import _run_cmd, check_nvenc_support, convert_voiceover_to_wav
+from services.color_lut_baker import bake_color_settings_to_cube, needs_baked_color_lut
+from services.media import _run_cmd, check_nvenc_support, convert_voiceover_to_wav, ff_filter_path
+from services.presets import load_user_presets, save_user_presets
 from services.storage import project_dir
+from services.vram_manager import acquire_vram_slot, register_vram_model
 
 TTS_MODELS_DIR = MODELS_DIR / "tts"
 MELO_TAR_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-melo-tts-zh_en.tar.bz2"
@@ -39,6 +43,30 @@ MELO_DIR = TTS_MODELS_DIR / "vits-melo-tts-zh_en"
 
 _sherpa_tts_cache = None
 _translator_cache: Dict[str, Tuple[object, object, str]] = {}
+
+
+def _unload_translator() -> None:
+    _translator_cache.clear()
+
+
+register_vram_model("translator", _unload_translator)
+
+
+def get_strict_offline_mode() -> bool:
+    presets = load_user_presets()
+    enabled = bool(presets.get("strict_offline", False))
+    os.environ["HF_HUB_OFFLINE"] = "1" if enabled else "0"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1" if enabled else "0"
+    return enabled
+
+
+def set_strict_offline_mode(enabled: bool) -> bool:
+    presets = load_user_presets()
+    presets["strict_offline"] = bool(enabled)
+    save_user_presets(presets)
+    os.environ["HF_HUB_OFFLINE"] = "1" if enabled else "0"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1" if enabled else "0"
+    return bool(enabled)
 
 
 def _enumerate_windows_local_voices() -> List[Dict[str, str]]:
@@ -127,13 +155,18 @@ def _parse_rate_multiplier(rate: str) -> float:
     return 1.0
 
 
-def _ensure_melo_tts_model(progress_cb: Optional[Callable[[float, str], None]] = None) -> Path:
+def _ensure_melo_tts_model(
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> Path:
     if (MELO_DIR / "model.onnx").exists():
         return MELO_DIR
+    if os.environ.get("HF_HUB_OFFLINE", "0") == "1":
+        raise RuntimeError("严格离线模式已开启，本地尚未缓存 MeloTTS 模型，请先在模型中心下载或改用本机 Windows 离线语音。")
     TTS_MODELS_DIR.mkdir(parents=True, exist_ok=True)
     tar_path = TTS_MODELS_DIR / "vits-melo-tts-zh_en.tar.bz2.downloading"
     if progress_cb:
-        progress_cb(8, "首次使用本地神经语音：正在下载 MeloTTS 模型 (~160MB 到 F 盘)...")
+        progress_cb(8, "首次使用本地神经语音：正在下载 MeloTTS 模型 (~160MB)...")
     try:
         req = urllib.request.Request(MELO_TAR_URL, headers={"User-Agent": "VlogCut-Studio/2.0"})
         with urllib.request.urlopen(req, timeout=90) as resp:
@@ -141,6 +174,8 @@ def _ensure_melo_tts_model(progress_cb: Optional[Callable[[float, str], None]] =
             done = 0
             with tar_path.open("wb") as out:
                 while True:
+                    if cancel_check and cancel_check():
+                        raise RuntimeError("任务已取消")
                     chunk = resp.read(512 * 1024)
                     if not chunk:
                         break
@@ -150,8 +185,13 @@ def _ensure_melo_tts_model(progress_cb: Optional[Callable[[float, str], None]] =
                         pct = 8.0 + min(65.0, (done / total) * 65.0)
                         progress_cb(pct, f"下载本地 MeloTTS 模型 {done / 1024 / 1024:.1f}/{total / 1024 / 1024:.1f} MB...")
         if progress_cb:
-            progress_cb(76, "正在解压本地神经语音模型到 F 盘...")
+            progress_cb(76, "正在安全解压本地神经语音模型...")
+        base_resolved = TTS_MODELS_DIR.resolve()
         with tarfile.open(str(tar_path), "r:bz2") as tf:
+            for member in tf.getmembers():
+                dest_m = (TTS_MODELS_DIR / member.name).resolve()
+                if not str(dest_m).startswith(str(base_resolved)):
+                    raise RuntimeError(f"压缩包包含非法路径: {member.name}")
             tf.extractall(str(TTS_MODELS_DIR))
     except Exception as exc:
         raise RuntimeError(
@@ -285,10 +325,11 @@ def _load_local_translator(
     target_lang: str,
     progress_cb: Optional[Callable[[float, str], None]] = None,
 ):
-    """Load local Seq2Seq translation model strictly from F: drive (local_files_only first, zero cloud APIs)."""
+    """Load local Seq2Seq translation model strictly from local cache (local_files_only first, zero cloud APIs)."""
     if target_lang in _translator_cache:
         return _translator_cache[target_lang]
 
+    acquire_vram_slot("translator", evict_others=True)
     import torch
     from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
@@ -306,21 +347,24 @@ def _load_local_translator(
     dtype = torch.float16 if device == "cuda" else torch.float32
 
     if progress_cb:
-        progress_cb(12, f"正在从本地 F 盘加载离线翻译模型 ({model_id.split('/')[-1]})...")
+        progress_cb(12, f"正在从本地加载离线翻译模型 ({model_id.split('/')[-1]})...")
 
-    # Try strict offline cache first so airplane-mode works with ZERO sockets!
     try:
         tok = AutoTokenizer.from_pretrained(model_id, local_files_only=True)
         mdl = AutoModelForSeq2SeqLM.from_pretrained(model_id, torch_dtype=dtype, local_files_only=True)
-    except Exception:
+    except Exception as exc:
+        if os.environ.get("HF_HUB_OFFLINE", "0") == "1":
+            raise RuntimeError(
+                f"严格离线模式已开启，本地尚未缓存翻译模型 {model_id}。请先在模型中心下载。"
+            ) from exc
         if progress_cb:
-            progress_cb(16, f"首次准备本地离线翻译模型 {model_id.split('/')[-1]}（缓存至 F 盘后可永久断网运行）...")
+            progress_cb(16, f"首次准备本地离线翻译模型 {model_id.split('/')[-1]}（缓存后可永久断网运行）...")
         try:
             tok = AutoTokenizer.from_pretrained(model_id)
             mdl = AutoModelForSeq2SeqLM.from_pretrained(model_id, torch_dtype=dtype)
         except Exception as dl_exc:
             raise RuntimeError(
-                f"本地离线翻译模型 {model_id} 尚未缓存到 F 盘，且当前无法联网下载 ({dl_exc})。"
+                f"本地离线翻译模型 {model_id} 尚未缓存，且当前无法联网下载 ({dl_exc})。"
                 "为保护隐私，本程序不会自动回退到任何在线翻译接口。"
             ) from dl_exc
 
@@ -328,6 +372,20 @@ def _load_local_translator(
     mdl.eval()
     _translator_cache[target_lang] = (tok, mdl, kind)
     return tok, mdl, kind
+
+
+def _detect_nllb_src_lang(texts: List[str]) -> str:
+    joined = "".join(texts[:8])
+    cjk = len(re.findall(r"[\u4e00-\u9fff]", joined))
+    ja = len(re.findall(r"[\u3040-\u30ff]", joined))
+    ko = len(re.findall(r"[\uac00-\ud7af]", joined))
+    if ja > max(cjk, ko) and ja >= 3:
+        return "jpn_Jpan"
+    if ko > max(cjk, ja) and ko >= 3:
+        return "kor_Hang"
+    if cjk >= 2:
+        return "zho_Hans"
+    return "eng_Latn"
 
 
 def translate_subtitles_offline(
@@ -349,7 +407,7 @@ def translate_subtitles_offline(
     nllb_lang_map = {"ja": "jpn_Jpan", "ko": "kor_Hang", "en": "eng_Latn", "zh-CN": "zho_Hans"}
     forced_bos = None
     if kind == "nllb":
-        tok.src_lang = "zho_Hans"
+        tok.src_lang = _detect_nllb_src_lang([s.text for s in targets])
         tgt_code = nllb_lang_map.get(target_lang, "eng_Latn")
         forced_bos = tok.convert_tokens_to_ids(tgt_code)
 
@@ -378,21 +436,190 @@ def translate_subtitles_offline(
     return subtitles
 
 
-def get_offline_models_status() -> Dict[str, bool]:
-    """Report which local AI models are already cached on Drive F (airplane-mode ready)."""
+def _has_real_weights(root: Path, exts: Tuple[str, ...] = (".bin", ".safetensors", ".onnx", ".torchscript", ".ckpt", ".th", ".pt")) -> Tuple[bool, float]:
+    if not root.exists():
+        return False, 0.0
+    total_b = 0
+    found_weight = False
+    for p in root.rglob("*"):
+        if p.is_file():
+            try:
+                sz = p.stat().st_size
+            except Exception:
+                sz = 0
+            total_b += sz
+            if sz > 500_000 and (p.suffix.lower() in exts or "blobs" in p.parts):
+                found_weight = True
+    return found_weight, round(total_b / (1024 * 1024), 1)
+
+
+def get_offline_models_status() -> Dict[str, object]:
+    """Report real weight-verified local AI model readiness & sizes for the Offline Model Hub."""
+    fw_dir = MODELS_DIR / "faster_whisper"
     hf_hub = MODELS_DIR / "huggingface" / "hub"
+    mat_dir = MODELS_DIR / "matting"
+    sep_dir = MODELS_DIR / "audio_separator"
+
+    w_small_ok, w_small_mb = _has_real_weights(fw_dir / "models--Systran--faster-whisper-small")
+    w_med_ok, w_med_mb = _has_real_weights(fw_dir / "models--Systran--faster-whisper-medium")
+    w_large_ok, w_large_mb = _has_real_weights(fw_dir / "models--mobiuslabsgmbh--faster-whisper-large-v3-turbo")
+    if not w_large_ok:
+        w_large_ok, w_large_mb = _has_real_weights(fw_dir / "models--deepdml--faster-whisper-large-v3-turbo-ct2")
+
+    demucs_ok, demucs_mb = _has_real_weights(hf_hub / "models--adefossez--HTDemucs")
+    bsr_path = sep_dir / "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+    bsr_ok = bsr_path.exists() and bsr_path.stat().st_size > 10_000_000
+    bsr_mb = round(bsr_path.stat().st_size / (1024 * 1024), 1) if bsr_ok else 0.0
+
+    rvm_ok = (mat_dir / "rvm_mobilenetv3_fp32.torchscript").exists() or (mat_dir / "rvm_mobilenetv3_fp32.onnx").exists()
+    _, rvm_mb = _has_real_weights(mat_dir)
+    clip_ok, clip_mb = _has_real_weights(hf_hub / "models--OFA-Sys--chinese-clip-vit-base-patch16")
+    melo_ok = (MELO_DIR / "model.onnx").exists() and (MELO_DIR / "model.onnx").stat().st_size > 1_000_000
+    _, melo_mb = _has_real_weights(MELO_DIR)
+    win_tts_ok = len(_enumerate_windows_local_voices()) > 0
+    zh_en_ok, zh_en_mb = _has_real_weights(hf_hub / "models--Helsinki-NLP--opus-mt-zh-en")
+    en_zh_ok, en_zh_mb = _has_real_weights(hf_hub / "models--Helsinki-NLP--opus-mt-en-zh")
+    nllb_ok, nllb_mb = _has_real_weights(hf_hub / "models--facebook--nllb-200-distilled-600M")
+
+    models_list = [
+        {"key": "whisper_small", "name": "Faster-Whisper Small (极速语音转写)", "category": "转写", "ready": w_small_ok, "size_mb": w_small_mb, "est_mb": 465},
+        {"key": "whisper_medium", "name": "Faster-Whisper Medium (高精度转写)", "category": "转写", "ready": w_med_ok, "size_mb": w_med_mb, "est_mb": 1450},
+        {"key": "whisper_large", "name": "Faster-Whisper Large-v3-Turbo (顶级转写)", "category": "转写", "ready": w_large_ok, "size_mb": w_large_mb, "est_mb": 1550},
+        {"key": "demucs", "name": "Demucs HTDemucs (极速人声/背景分离)", "category": "音频", "ready": demucs_ok, "size_mb": demucs_mb, "est_mb": 85},
+        {"key": "bs_roformer", "name": "BS-RoFormer (高保真人声分离)", "category": "音频", "ready": bsr_ok, "size_mb": bsr_mb, "est_mb": 640},
+        {"key": "rvm_matting", "name": "RobustVideoMatting (无绿幕抠像/追人)", "category": "视觉", "ready": rvm_ok, "size_mb": rvm_mb, "est_mb": 15},
+        {"key": "cn_clip", "name": "Chinese-CLIP (本地中文语义搜镜头)", "category": "视觉", "ready": clip_ok, "size_mb": clip_mb, "est_mb": 720},
+        {"key": "melo_tts", "name": "Sherpa-ONNX MeloTTS (本地神经配音)", "category": "配音", "ready": melo_ok, "size_mb": melo_mb, "est_mb": 165},
+        {"key": "translate_zh_en", "name": "OPUS-MT 中→英 本地翻译", "category": "翻译", "ready": zh_en_ok, "size_mb": zh_en_mb, "est_mb": 300},
+        {"key": "translate_en_zh", "name": "OPUS-MT 英→中 本地翻译", "category": "翻译", "ready": en_zh_ok, "size_mb": en_zh_mb, "est_mb": 300},
+        {"key": "translate_nllb", "name": "NLLB-200 多语种本地翻译 (日/韩等)", "category": "翻译", "ready": nllb_ok, "size_mb": nllb_mb, "est_mb": 2400},
+    ]
+
     return {
-        "whisper_cached": any((MODELS_DIR / "faster_whisper").glob("models--*"))
-        if (MODELS_DIR / "faster_whisper").exists()
-        else False,
-        "rvm_matting_cached": (MODELS_DIR / "matting" / "rvm_mobilenetv3_fp32.torchscript").exists()
-        or (MODELS_DIR / "matting" / "rvm_mobilenetv3_fp32.onnx").exists(),
-        "melo_tts_cached": (MELO_DIR / "model.onnx").exists(),
-        "windows_tts_ready": len(_enumerate_windows_local_voices()) > 0,
-        "translate_zh_en_cached": (hf_hub / "models--Helsinki-NLP--opus-mt-zh-en").exists(),
-        "translate_en_zh_cached": (hf_hub / "models--Helsinki-NLP--opus-mt-en-zh").exists(),
-        "translate_nllb_cached": (hf_hub / "models--facebook--nllb-200-distilled-600M").exists(),
+        "whisper_cached": w_small_ok or w_med_ok or w_large_ok,
+        "whisper_small_cached": w_small_ok,
+        "whisper_medium_cached": w_med_ok,
+        "whisper_large_cached": w_large_ok,
+        "demucs_cached": demucs_ok,
+        "bs_roformer_cached": bsr_ok,
+        "rvm_matting_cached": rvm_ok,
+        "cn_clip_cached": clip_ok,
+        "melo_tts_cached": melo_ok,
+        "windows_tts_ready": win_tts_ok,
+        "translate_zh_en_cached": zh_en_ok,
+        "translate_en_zh_cached": en_zh_ok,
+        "translate_nllb_cached": nllb_ok,
+        "strict_offline": get_strict_offline_mode(),
+        "models": models_list,
     }
+
+
+def download_offline_model(
+    model_key: str,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> Dict[str, object]:
+    """Pre-download a specific offline AI model into MODELS_DIR with progress reporting."""
+    prev_offline = os.environ.get("HF_HUB_OFFLINE", "0")
+    os.environ["HF_HUB_OFFLINE"] = "0"
+    os.environ["TRANSFORMERS_OFFLINE"] = "0"
+    try:
+        if model_key in ("whisper_small", "whisper_medium", "whisper_large"):
+            sz_map = {"whisper_small": "small", "whisper_medium": "medium", "whisper_large": "large-v3-turbo"}
+            sz = sz_map[model_key]
+            if progress_cb:
+                progress_cb(15, f"正在下载 Faster-Whisper ({sz}) 到本地模型目录...")
+            from faster_whisper import WhisperModel
+
+            dl_root = MODELS_DIR / "faster_whisper"
+            dl_root.mkdir(parents=True, exist_ok=True)
+            m = WhisperModel(sz, device="cpu", compute_type="int8", download_root=str(dl_root))
+            del m
+        elif model_key == "melo_tts":
+            _ensure_melo_tts_model(progress_cb=progress_cb, cancel_check=cancel_check)
+        elif model_key == "rvm_matting":
+            from services.matting import RVM_TS_PATH, RVM_TS_URL, _download_file
+
+            _download_file(RVM_TS_URL, RVM_TS_PATH, 10_000_000, "RVM CUDA 人像抠像模型", progress_cb)
+        elif model_key == "demucs":
+            if progress_cb:
+                progress_cb(20, "正在下载 Demucs HTDemucs 模型...")
+            from demucs.pretrained import get_model
+
+            m = get_model("htdemucs")
+            del m
+        elif model_key == "bs_roformer":
+            if progress_cb:
+                progress_cb(15, "正在下载 BS-RoFormer 高保真分离模型 (~640MB)...")
+            from audio_separator.separator import Separator
+
+            sep_dir = MODELS_DIR / "audio_separator"
+            sep_dir.mkdir(parents=True, exist_ok=True)
+            sep = Separator(model_file_dir=str(sep_dir), output_dir=str(sep_dir))
+            sep.load_model(model_filename="model_bs_roformer_ep_317_sdr_12.9755.ckpt")
+        elif model_key == "cn_clip":
+            if progress_cb:
+                progress_cb(15, "正在下载 Chinese-CLIP 视觉检索模型...")
+            from transformers import ChineseCLIPModel, ChineseCLIPProcessor
+            from services.vision_ai import CN_CLIP_MODEL_ID
+
+            ChineseCLIPProcessor.from_pretrained(CN_CLIP_MODEL_ID)
+            ChineseCLIPModel.from_pretrained(CN_CLIP_MODEL_ID)
+        elif model_key in ("translate_zh_en", "translate_en_zh", "translate_nllb"):
+            id_map = {
+                "translate_zh_en": "Helsinki-NLP/opus-mt-zh-en",
+                "translate_en_zh": "Helsinki-NLP/opus-mt-en-zh",
+                "translate_nllb": "facebook/nllb-200-distilled-600M",
+            }
+            mid = id_map[model_key]
+            if progress_cb:
+                progress_cb(15, f"正在下载本地翻译模型 {mid.split('/')[-1]}...")
+            from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+
+            AutoTokenizer.from_pretrained(mid)
+            AutoModelForSeq2SeqLM.from_pretrained(mid)
+        else:
+            raise ValueError(f"未知模型标识: {model_key}")
+    finally:
+        os.environ["HF_HUB_OFFLINE"] = prev_offline
+        os.environ["TRANSFORMERS_OFFLINE"] = prev_offline
+
+    if progress_cb:
+        progress_cb(100, f"模型 {model_key} 已准备就绪（可断网离线运行）")
+    return get_offline_models_status()
+
+
+def delete_offline_model(model_key: str) -> Dict[str, object]:
+    """Delete a cached local AI model from MODELS_DIR to reclaim disk space."""
+    fw_dir = MODELS_DIR / "faster_whisper"
+    hf_hub = MODELS_DIR / "huggingface" / "hub"
+    targets: Dict[str, List[Path]] = {
+        "whisper_small": [fw_dir / "models--Systran--faster-whisper-small"],
+        "whisper_medium": [fw_dir / "models--Systran--faster-whisper-medium"],
+        "whisper_large": [
+            fw_dir / "models--mobiuslabsgmbh--faster-whisper-large-v3-turbo",
+            fw_dir / "models--deepdml--faster-whisper-large-v3-turbo-ct2",
+        ],
+        "demucs": [hf_hub / "models--adefossez--HTDemucs"],
+        "bs_roformer": [MODELS_DIR / "audio_separator" / "model_bs_roformer_ep_317_sdr_12.9755.ckpt"],
+        "rvm_matting": [MODELS_DIR / "matting"],
+        "cn_clip": [hf_hub / "models--OFA-Sys--chinese-clip-vit-base-patch16"],
+        "melo_tts": [MELO_DIR],
+        "translate_zh_en": [hf_hub / "models--Helsinki-NLP--opus-mt-zh-en"],
+        "translate_en_zh": [hf_hub / "models--Helsinki-NLP--opus-mt-en-zh"],
+        "translate_nllb": [hf_hub / "models--facebook--nllb-200-distilled-600M"],
+    }
+    if model_key not in targets:
+        raise ValueError(f"未知模型标识: {model_key}")
+    for p in targets[model_key]:
+        if p.is_dir():
+            shutil.rmtree(p, ignore_errors=True)
+        elif p.is_file():
+            try:
+                p.unlink()
+            except Exception:
+                pass
+    return get_offline_models_status()
 
 
 # ---------------- Local Video Processing: Stabilize, Reverse & Shot Color Match ---------------- #
@@ -523,35 +750,47 @@ def reverse_clip_video(
     return out_mp4
 
 
-def _sample_clip_rgb_stats(asset: MediaAsset, clip: TimelineClip) -> Dict[str, float]:
-    """Sample a small 160x90 frame at midpoint of clip to measure luma, contrast, saturation & warmth."""
-    mid = (clip.source_start + clip.source_end) * 0.5
+def _sample_clip_rgb_stats(asset: MediaAsset, clip: TimelineClip, apply_grade: bool = False) -> Dict[str, float]:
+    """Sample 3 representative 160x90 frames (25%, 50%, 75%) and optionally apply clip LUT/grade for accurate shot color matching."""
+    import tempfile
+
+    dur = max(0.2, clip.source_end - clip.source_start)
+    sample_times = [clip.source_start + dur * frac for frac in (0.25, 0.5, 0.75)]
     creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    proc = subprocess.run(
-        [
-            FFMPEG_BIN,
-            "-loglevel",
-            "error",
-            "-ss",
-            f"{max(0.0, mid):.3f}",
-            "-i",
-            asset.source_path,
-            "-vframes",
-            "1",
-            "-vf",
-            "scale=160:90:flags=bilinear",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        creationflags=creationflags,
-        check=True,
-    )
-    arr = np.frombuffer(proc.stdout, dtype=np.uint8).reshape((-1, 3)).astype(np.float32) / 255.0
+    tmp_cube: Optional[Path] = None
+    vf = "scale=160:90:flags=bilinear"
+    try:
+        if apply_grade and needs_baked_color_lut(clip.color):
+            tmp_cube = Path(tempfile.gettempdir()) / f"vlogcut_cm_{os.getpid()}_{id(clip)}.cube"
+            bake_color_settings_to_cube(clip.color, tmp_cube, size=17)
+            vf = f"scale=160:90:flags=bilinear,format=gbrp10le,lut3d=file='{ff_filter_path(tmp_cube)}':interp=tetrahedral,format=rgb24"
+
+        pixels_list: List[np.ndarray] = []
+        for t in sample_times:
+            proc = subprocess.run(
+                [
+                    FFMPEG_BIN, "-loglevel", "error",
+                    "-ss", f"{max(0.0, t):.3f}", "-i", asset.source_path,
+                    "-vframes", "1", "-vf", vf,
+                    "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=creationflags,
+                check=False,
+            )
+            if proc.returncode == 0 and len(proc.stdout) >= 160 * 90 * 3:
+                pixels_list.append(np.frombuffer(proc.stdout[: 160 * 90 * 3], dtype=np.uint8).reshape((-1, 3)))
+        if not pixels_list:
+            raise RuntimeError(f"无法采样素材帧: {asset.name}")
+        arr = np.concatenate(pixels_list, axis=0).astype(np.float32) / 255.0
+    finally:
+        if tmp_cube and tmp_cube.exists():
+            try:
+                tmp_cube.unlink()
+            except Exception:
+                pass
+
     r, g, b = arr[:, 0], arr[:, 1], arr[:, 2]
     luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
     maxc = np.max(arr, axis=1)
@@ -562,6 +801,7 @@ def _sample_clip_rgb_stats(asset: MediaAsset, clip: TimelineClip) -> Dict[str, f
         "luma_std": float(np.std(luma)),
         "sat_mean": float(np.mean(sat)),
         "warmth": float(np.mean(r - b)),
+        "tint": float(np.mean((r + b) * 0.5 - g)),
         "shadow_mean": float(np.percentile(luma, 15)),
         "highlight_mean": float(np.percentile(luma, 85)),
     }
@@ -573,30 +813,34 @@ def compute_shot_color_match(
     tgt_asset: MediaAsset,
     tgt_clip: TimelineClip,
 ) -> Dict[str, float]:
-    """Compute editable ColorSettings deltas to align target clip's tone/color to reference clip."""
-    ref = _sample_clip_rgb_stats(ref_asset, ref_clip)
-    tgt = _sample_clip_rgb_stats(tgt_asset, tgt_clip)
+    """Compute editable ColorSettings deltas to align target clip (after its LUT) to reference clip's graded look."""
+    # Sample reference AFTER its full LUT+grade; sample target AFTER its LUT only (so we compute exact grading sliders!)
+    ref = _sample_clip_rgb_stats(ref_asset, ref_clip, apply_grade=True)
+    tgt_lut_only = tgt_clip.model_copy(
+        update={
+            "color": tgt_clip.color.model_copy(
+                update={"brightness": 0.0, "contrast": 1.0, "saturation": 1.0, "temperature": 0.0, "tint": 0.0, "shadows": 0.0, "highlights": 0.0}
+            )
+        }
+    )
+    tgt = _sample_clip_rgb_stats(tgt_asset, tgt_lut_only, apply_grade=bool(tgt_clip.color.lut_enabled and tgt_clip.color.lut_id))
 
-    # Also factor in reference clip's existing grading offsets
-    ref_b = ref_clip.color.brightness
-    ref_c = ref_clip.color.contrast
-    ref_s = ref_clip.color.saturation
-    ref_t = ref_clip.color.temperature
-
-    brightness = max(-0.35, min(0.35, round((ref["luma_mean"] - tgt["luma_mean"]) * 0.75 + ref_b, 3)))
+    brightness = max(-0.35, min(0.35, round((ref["luma_mean"] - tgt["luma_mean"]) * 0.85, 3)))
     contrast_ratio = (ref["luma_std"] + 0.04) / (tgt["luma_std"] + 0.04)
-    contrast = max(0.65, min(1.55, round(contrast_ratio * ref_c, 2)))
+    contrast = max(0.65, min(1.55, round(contrast_ratio, 2)))
     sat_ratio = (ref["sat_mean"] + 0.06) / (tgt["sat_mean"] + 0.06)
-    saturation = max(0.4, min(1.75, round(sat_ratio * ref_s, 2)))
-    temperature = max(-0.8, min(0.8, round((ref["warmth"] - tgt["warmth"]) * 2.2 + ref_t, 2)))
-    shadows = max(-0.5, min(0.5, round((ref["shadow_mean"] - tgt["shadow_mean"]) * 1.1, 2)))
-    highlights = max(-0.5, min(0.5, round((ref["highlight_mean"] - tgt["highlight_mean"]) * 1.1, 2)))
+    saturation = max(0.4, min(1.75, round(sat_ratio, 2)))
+    temperature = max(-0.8, min(0.8, round((ref["warmth"] - tgt["warmth"]) * 2.4, 2)))
+    tint = max(-0.6, min(0.6, round((ref["tint"] - tgt["tint"]) * 2.2, 2)))
+    shadows = max(-0.5, min(0.5, round((ref["shadow_mean"] - tgt["shadow_mean"]) * 1.15, 2)))
+    highlights = max(-0.5, min(0.5, round((ref["highlight_mean"] - tgt["highlight_mean"]) * 1.15, 2)))
 
     return {
         "brightness": brightness,
         "contrast": contrast,
         "saturation": saturation,
         "temperature": temperature,
+        "tint": tint,
         "shadows": shadows,
         "highlights": highlights,
     }

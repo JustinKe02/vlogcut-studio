@@ -1,15 +1,19 @@
 import json
 import shutil
 import threading
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from config import PROJECTS_DIR
 from models import ProjectState, SubtitleSegment, TimelineClip
 
 _project_lock = threading.RLock()
+_last_snapshot_ts: Dict[str, float] = {}
+MAX_BACKUP_SNAPSHOTS = 12
+SNAPSHOT_MIN_INTERVAL_SEC = 15.0
 
 
 def now_iso() -> str:
@@ -23,6 +27,14 @@ def project_dir(project_id: str) -> Path:
 
 def project_json_path(project_id: str) -> Path:
     return project_dir(project_id) / "project.json"
+
+
+def project_backup_path(project_id: str) -> Path:
+    return project_dir(project_id) / "project.backup.json"
+
+
+def project_backups_dir(project_id: str) -> Path:
+    return project_dir(project_id) / "backups"
 
 
 def evaluate_speed_curve_at(curve, u: float) -> float:
@@ -51,7 +63,7 @@ def clip_has_speed_curve(clip: TimelineClip) -> bool:
     )
 
 
-def clip_effective_duration(clip: TimelineClip) -> float:
+def _raw_clip_effective_duration(clip: TimelineClip) -> float:
     src_dur = max(0.0, clip.source_end - clip.source_start)
     if src_dur <= 0.0:
         return 0.0
@@ -67,6 +79,47 @@ def clip_effective_duration(clip: TimelineClip) -> float:
     return max(0.05, total)
 
 
+def expand_compound_clip(clip: TimelineClip) -> List[TimelineClip]:
+    """Expand a compound TimelineClip into its real underlying child TimelineClips."""
+    if not getattr(clip, "is_compound", False) or not getattr(clip, "compound_children", None):
+        return [clip]
+    children: List[TimelineClip] = []
+    cursor = float(clip.timeline_start or 0.0)
+    for idx, raw in enumerate(clip.compound_children):
+        if not isinstance(raw, dict):
+            continue
+        try:
+            child = TimelineClip.model_validate(raw)
+        except Exception:
+            continue
+        child.track = clip.track
+        if clip.disabled:
+            child.disabled = True
+        child.timeline_start = round(cursor, 4)
+        # Inherit parent transition on first child only
+        if idx == 0 and clip.transition_in and clip.transition_in.type != "none":
+            child.transition_in = clip.transition_in.model_copy()
+        if not child.disabled:
+            cursor += _raw_clip_effective_duration(child)
+        children.append(child)
+    return children if children else [clip]
+
+
+def expand_compound_clips(clips: List[TimelineClip]) -> List[TimelineClip]:
+    out: List[TimelineClip] = []
+    for c in clips:
+        out.extend(expand_compound_clip(c))
+    return out
+
+
+def clip_effective_duration(clip: TimelineClip) -> float:
+    if getattr(clip, "is_compound", False) and getattr(clip, "compound_children", None):
+        children = expand_compound_clip(clip)
+        if children and not (len(children) == 1 and children[0] is clip):
+            return max(0.05, sum(_raw_clip_effective_duration(ch) for ch in children if not ch.disabled))
+    return _raw_clip_effective_duration(clip)
+
+
 def source_offset_to_timeline_offset(clip: TimelineClip, src_offset: float) -> float:
     src_dur = max(0.0, clip.source_end - clip.source_start)
     if src_dur <= 0.0:
@@ -80,7 +133,6 @@ def source_offset_to_timeline_offset(clip: TimelineClip, src_offset: float) -> f
     acc = 0.0
     for i in range(bins):
         u0 = i * du
-        u1 = (i + 1) * du
         if target_u <= u0:
             break
         frac = min(1.0, (target_u - u0) / du)
@@ -90,16 +142,41 @@ def source_offset_to_timeline_offset(clip: TimelineClip, src_offset: float) -> f
     return acc
 
 
+def compute_transition_overlap(
+    tr_type: str, tr_dur: float, prev_dur: float, cur_dur: float, acc_dur: float
+) -> float:
+    """Single source of truth for V1 xfade overlap across storage, FFmpeg export, and frontend."""
+    if not tr_type or tr_type == "none" or prev_dur <= 0.15 or cur_dur <= 0.15:
+        return 0.0
+    return max(0.0, min(float(tr_dur or 0.0), prev_dur * 0.45, cur_dur * 0.45, acc_dur * 0.45))
+
+
 def recompute_v1_timeline(clips: List[TimelineClip], magnet_enabled: bool = True) -> List[TimelineClip]:
-    """Keep V1 clips tightly packed when magnet_enabled=True, or preserve intentional gaps when magnet_enabled=False."""
+    """
+    Keep V1 clips tightly packed (accounting for xfade transition overlaps so subtitles/overlays/audio stay 100% synced!)
+    when magnet_enabled=True, or preserve intentional gaps when magnet_enabled=False.
+    """
     if magnet_enabled:
         cursor = 0.0
+        prev_dur = 0.0
+        has_prev = False
         for c in clips:
-            if c.track == "V1":
+            if c.track != "V1":
+                continue
+            if c.disabled:
                 c.timeline_start = round(cursor, 4)
-                if not c.disabled:
-                    cursor += clip_effective_duration(c)
+                continue
+            cur_dur = clip_effective_duration(c)
+            tr_type = c.transition_in.type if c.transition_in else "none"
+            tr_dur = c.transition_in.duration if c.transition_in else 0.0
+            ov = compute_transition_overlap(tr_type, tr_dur, prev_dur, cur_dur, cursor) if has_prev else 0.0
+            start = max(0.0, cursor - ov)
+            c.timeline_start = round(start, 4)
+            cursor = start + cur_dur
+            prev_dur = cur_dur
+            has_prev = True
         return clips
+
     # Non-magnetic V1: preserve user-placed gaps, prevent overlaps among active V1 clips
     v1_clips = [c for c in clips if c.track == "V1"]
     v1_clips.sort(key=lambda c: c.timeline_start)
@@ -118,17 +195,21 @@ def recompute_v1_timeline(clips: List[TimelineClip], magnet_enabled: bool = True
 
 def map_subtitles_to_timeline(project: ProjectState) -> List[Dict]:
     """Map active SubtitleSegments (both independent track subtitles & V1-bound transcripts) onto the timeline."""
-    active_v1 = [c for c in project.clips if c.track == "V1" and not c.disabled]
-    recompute_v1_timeline(project.clips, getattr(project, "magnet_enabled", True))
+    magnet_enabled = getattr(project, "magnet_enabled", True)
+    expanded_clips = expand_compound_clips(project.clips)
+    recompute_v1_timeline(expanded_clips, magnet_enabled)
+    active_v1 = [c for c in expanded_clips if c.track == "V1" and not c.disabled]
+    sec_enabled = getattr(project.subtitle_style, "secondary_enabled", True)
     mapped: List[Dict] = []
 
     for sub in project.subtitles:
         if sub.deleted or sub.is_silence or not sub.text.strip():
             continue
-        full_text = sub.text.strip()
-        if getattr(sub, "secondary_text", "").strip():
-            full_text = f"{full_text}\n{sub.secondary_text.strip()}"
+        primary_txt = sub.text.strip()
+        secondary_txt = getattr(sub, "secondary_text", "").strip() if sec_enabled else ""
+        full_text = f"{primary_txt}\n{secondary_txt}" if secondary_txt else primary_txt
         t_idx = int(getattr(sub, "track_index", 0) or 0)
+        style_override = getattr(sub, "style_override", None)
 
         # Standalone / independent timeline subtitle (decoupled from any V1 clip)
         if (sub.timeline_start is not None and sub.timeline_end is not None) or not (sub.asset_id or "").strip():
@@ -140,13 +221,15 @@ def map_subtitles_to_timeline(project: ProjectState) -> List[Dict]:
                 {
                     "id": sub.id,
                     "text": full_text,
-                    "primary_text": sub.text.strip(),
-                    "secondary_text": getattr(sub, "secondary_text", "").strip(),
+                    "primary_text": primary_txt,
+                    "secondary_text": secondary_txt,
                     "start": round(tl_s, 3),
                     "end": round(tl_e, 3),
                     "clip_id": "",
                     "track_index": t_idx,
                     "is_standalone": True,
+                    "words": [],
+                    "style_override": style_override,
                 }
             )
             continue
@@ -160,28 +243,59 @@ def map_subtitles_to_timeline(project: ProjectState) -> List[Dict]:
                 continue
             tl_start = clip.timeline_start + source_offset_to_timeline_offset(clip, ov_start - clip.source_start)
             tl_end = clip.timeline_start + source_offset_to_timeline_offset(clip, ov_end - clip.source_start)
+            mapped_words = []
+            for w in getattr(sub, "words", None) or []:
+                if getattr(w, "deleted", False):
+                    continue
+                if w.end < ov_start or w.start > ov_end:
+                    continue
+                ws = max(ov_start, w.start)
+                we = min(ov_end, w.end)
+                mapped_words.append(
+                    {
+                        "word": w.word,
+                        "start": round(clip.timeline_start + source_offset_to_timeline_offset(clip, ws - clip.source_start), 3),
+                        "end": round(clip.timeline_start + source_offset_to_timeline_offset(clip, we - clip.source_start), 3),
+                    }
+                )
             mapped.append(
                 {
                     "id": sub.id,
                     "text": full_text,
-                    "primary_text": sub.text.strip(),
-                    "secondary_text": getattr(sub, "secondary_text", "").strip(),
+                    "primary_text": primary_txt,
+                    "secondary_text": secondary_txt,
                     "start": round(tl_start, 3),
                     "end": round(tl_end, 3),
                     "clip_id": clip.id,
                     "track_index": t_idx,
                     "is_standalone": False,
+                    "words": mapped_words,
+                    "style_override": style_override,
                 }
             )
     mapped.sort(key=lambda x: (x["start"], x.get("track_index", 0)))
     return mapped
 
 
+def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+    tmp = path.with_suffix(".tmp")
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    tmp.write_text(text, encoding="utf-8")
+    for attempt in range(5):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.04 * (attempt + 1))
+
+
 def create_project(name: str = "未命名 Vlog 草稿", aspect_ratio: str = "16:9") -> ProjectState:
     with _project_lock:
         pid = f"proj_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         pdir = project_dir(pid)
-        for sub in ("media", "proxies", "audio", "exports", "thumbs"):
+        for sub in ("media", "proxies", "audio", "exports", "thumbs", "backups"):
             (pdir / sub).mkdir(parents=True, exist_ok=True)
         ts = now_iso()
         proj = ProjectState(
@@ -193,10 +307,6 @@ def create_project(name: str = "未命名 Vlog 草稿", aspect_ratio: str = "16:
         )
         save_project(proj)
         return proj
-
-
-def project_backup_path(project_id: str) -> Path:
-    return project_dir(project_id) / "project.backup.json"
 
 
 def load_project(project_id: str) -> ProjectState:
@@ -226,14 +336,47 @@ def load_project(project_id: str) -> ProjectState:
         return proj
 
 
-def restore_project_backup(project_id: str) -> ProjectState:
+def list_project_backups(project_id: str) -> List[Dict[str, Any]]:
     with _project_lock:
+        items: List[Dict[str, Any]] = []
         bpath = project_backup_path(project_id)
-        if not bpath.exists():
+        if bpath.exists():
+            st = bpath.stat()
+            items.append(
+                {
+                    "filename": "project.backup.json",
+                    "label": "上一次保存快照 (即时滚动备份)",
+                    "updated_at": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
+                    "size_kb": round(st.st_size / 1024.0, 1),
+                }
+            )
+        bdir = project_backups_dir(project_id)
+        if bdir.exists():
+            snaps = sorted(bdir.glob("snap_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for sp in snaps:
+                st = sp.stat()
+                items.append(
+                    {
+                        "filename": sp.name,
+                        "label": f"历史快照 · {datetime.fromtimestamp(st.st_mtime).strftime('%m-%d %H:%M:%S')}",
+                        "updated_at": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
+                        "size_kb": round(st.st_size / 1024.0, 1),
+                    }
+                )
+        return items
+
+
+def restore_project_backup(project_id: str, filename: Optional[str] = None) -> ProjectState:
+    with _project_lock:
+        if filename and filename != "project.backup.json":
+            target = project_backups_dir(project_id) / Path(filename).name
+        else:
+            target = project_backup_path(project_id)
+        if not target.exists():
             raise FileNotFoundError("当前工程尚无可用的自动备份快照")
-        data = json.loads(bpath.read_text(encoding="utf-8"))
+        data = json.loads(target.read_text(encoding="utf-8"))
         proj = ProjectState.model_validate(data)
-        shutil.copy2(bpath, project_json_path(project_id))
+        shutil.copy2(target, project_json_path(project_id))
         recompute_v1_timeline(proj.clips, getattr(proj, "magnet_enabled", True))
         return proj
 
@@ -244,20 +387,67 @@ def save_project(project: ProjectState) -> ProjectState:
         pdir.mkdir(parents=True, exist_ok=True)
         recompute_v1_timeline(project.clips, getattr(project, "magnet_enabled", True))
         project.updated_at = now_iso()
+        project.revision = int(getattr(project, "revision", 0) or 0) + 1
         main_path = project_json_path(project.id)
-        # Preserve previous valid draft as rolling crash-recovery backup
+        # Preserve previous valid draft as immediate rolling backup + multi-generation archive
         if main_path.exists() and main_path.stat().st_size > 20:
             try:
                 shutil.copy2(main_path, project_backup_path(project.id))
             except Exception:
                 pass
-        tmp = main_path.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps(project.model_dump(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        tmp.replace(main_path)
+            now_t = time.time()
+            last_t = _last_snapshot_ts.get(project.id, 0.0)
+            if now_t - last_t >= SNAPSHOT_MIN_INTERVAL_SEC:
+                try:
+                    bdir = project_backups_dir(project.id)
+                    bdir.mkdir(parents=True, exist_ok=True)
+                    snap_name = f"snap_{datetime.now().strftime('%Y%m%d_%H%M%S')}_r{project.revision}.json"
+                    shutil.copy2(main_path, bdir / snap_name)
+                    _last_snapshot_ts[project.id] = now_t
+                    snaps = sorted(bdir.glob("snap_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+                    for old in snaps[MAX_BACKUP_SNAPSHOTS:]:
+                        try:
+                            old.unlink()
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+        _atomic_write_json(main_path, project.model_dump())
         return project
+
+
+def mutate_project(project_id: str, mutator: Callable[[ProjectState], Any]) -> Tuple[ProjectState, Any]:
+    """Atomically load, mutate, and save a project under _project_lock to prevent lost updates."""
+    with _project_lock:
+        proj = load_project(project_id)
+        result = mutator(proj)
+        saved = save_project(proj)
+        return saved, result
+
+
+def duplicate_project(project_id: str, new_name: Optional[str] = None) -> ProjectState:
+    """Clone an existing project (JSON + project-local files) into a fresh project ID."""
+    with _project_lock:
+        src = load_project(project_id)
+        src_dir = project_dir(project_id)
+        new_pid = f"proj_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        dst_dir = project_dir(new_pid)
+        shutil.copytree(src_dir, dst_dir, ignore=shutil.ignore_patterns("exports", "backups", "*.tmp"))
+        (dst_dir / "exports").mkdir(parents=True, exist_ok=True)
+        (dst_dir / "backups").mkdir(parents=True, exist_ok=True)
+
+        raw = json.dumps(src.model_dump(), ensure_ascii=False)
+        # Rebind project-scoped URLs and internal paths
+        raw = raw.replace(f"/api/projects/{project_id}/", f"/api/projects/{new_pid}/")
+        raw = raw.replace(str(src_dir).replace("\\", "\\\\"), str(dst_dir).replace("\\", "\\\\"))
+        raw = raw.replace(str(src_dir).replace("\\", "/"), str(dst_dir).replace("\\", "/"))
+        cloned = ProjectState.model_validate(json.loads(raw))
+        cloned.id = new_pid
+        cloned.name = (new_name or f"{src.name} (副本)").strip()
+        cloned.created_at = now_iso()
+        cloned.updated_at = now_iso()
+        cloned.revision = 0
+        return save_project(cloned)
 
 
 def list_projects() -> List[Dict]:
@@ -272,28 +462,24 @@ def list_projects() -> List[Dict]:
                 continue
             try:
                 data = json.loads(jpath.read_text(encoding="utf-8"))
-                clips = data.get("clips", [])
+                proj = ProjectState.model_validate(data)
+                recompute_v1_timeline(proj.clips, getattr(proj, "magnet_enabled", True))
                 total_dur = 0.0
-                for c in clips:
-                    if c.get("track", "V1") == "V1" and not c.get("disabled", False):
-                        total_dur += max(
-                            0.0,
-                            (c.get("source_end", 0) - c.get("source_start", 0))
-                            / max(c.get("speed", 1.0), 0.05),
-                        )
-                thumb = None
-                assets = data.get("assets", [])
-                if assets:
-                    thumb = assets[0].get("thumbnail_url")
+                for c in proj.clips:
+                    if c.track == "V1" and not c.disabled:
+                        end = c.timeline_start + clip_effective_duration(c)
+                        if end > total_dur:
+                            total_dur = end
+                thumb = proj.assets[0].thumbnail_url if proj.assets else None
                 items.append(
                     {
-                        "id": data["id"],
-                        "name": data.get("name", "未命名"),
-                        "aspect_ratio": data.get("aspect_ratio", "16:9"),
-                        "updated_at": data.get("updated_at", ""),
-                        "created_at": data.get("created_at", ""),
-                        "asset_count": len(assets),
-                        "clip_count": len(clips),
+                        "id": proj.id,
+                        "name": proj.name or "未命名",
+                        "aspect_ratio": proj.aspect_ratio,
+                        "updated_at": proj.updated_at,
+                        "created_at": proj.created_at,
+                        "asset_count": len(proj.assets),
+                        "clip_count": len(proj.clips),
                         "duration": round(total_dur, 2),
                         "thumbnail_url": thumb,
                     }

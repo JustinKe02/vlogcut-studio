@@ -224,7 +224,7 @@ def _extract_keywords(all_text: str, top_k: int = 6) -> List[str]:
 
 def generate_vlog_chapters(project: ProjectState, max_chapters: int = 6) -> Dict:
     """Auto-segment Vlog timeline into Bilibili / YouTube chapters + title suggestions + tags."""
-    recompute_v1_timeline(project.clips)
+    recompute_v1_timeline(project.clips, getattr(project, "magnet_enabled", True))
     active_v1 = [c for c in project.clips if c.track == "V1" and not c.disabled]
     mapped_subs = map_subtitles_to_timeline(project)
     assets_by_id = {a.id: a for a in project.assets}

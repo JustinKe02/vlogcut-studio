@@ -5,6 +5,7 @@ import {
   BookOpen,
   Bookmark,
   BookmarkPlus,
+  Bot,
   Check,
   Copy,
   FileText,
@@ -41,8 +42,16 @@ import {
   Zap,
 } from 'lucide-react'
 import { api } from '../api/client'
+import { AiAgentBridgePanel } from './AiAgentBridgePanel'
 import { useEditorStore, type LeftTab } from '../store/editorStore'
-import type { ChaptersResult, HighlightShot, NgCandidate, TextFontPreset, VisualSearchHit } from '../types'
+import type {
+  ChaptersResult,
+  HighlightShot,
+  NgCandidate,
+  SubtitleStyle,
+  TextFontPreset,
+  VisualSearchHit,
+} from '../types'
 import { isTauriDesktop, pickNativeFiles, resolveApiUrl } from '../utils/nativeBridge'
 import {
   applySubtitlePreset,
@@ -60,12 +69,15 @@ import {
 export const LeftPanel: React.FC = () => {
   const {
     project,
+    systemInfo,
     luts,
+    localFonts,
     ttsVoices,
     sfxLibrary,
     userPresets,
     leftTab,
     playhead,
+    isPlaying,
     selectedClipId,
     selectedSubtitleId,
     setLeftTab,
@@ -73,7 +85,12 @@ export const LeftPanel: React.FC = () => {
     reloadCurrentProject,
     refreshLuts,
     refreshPresets,
+    deleteAsset,
+    renameAsset,
+    rebuildProjectProxies,
+    deleteLut,
     pushTaskUpdate,
+    pushUndoSnapshot,
     showToast,
     addAssetToTimeline,
     addVideoTrack,
@@ -81,6 +98,7 @@ export const LeftPanel: React.FC = () => {
     createMediaFolder,
     setAssetFolder,
     openSourcePreview,
+    setSourcePlayhead,
     setAssetTag,
     toggleAssetAmbientProtected,
     updateAssetCreationTime,
@@ -92,6 +110,8 @@ export const LeftPanel: React.FC = () => {
     setIsPlaying,
     updateSubtitleText,
     updateSubtitleSecondaryText,
+    toggleTranscriptWordDeleted,
+    updateSubtitleTrackStyle,
     addStandaloneSubtitle,
     addSubtitleTrack,
     moveSubtitleOnTimeline,
@@ -138,8 +158,17 @@ export const LeftPanel: React.FC = () => {
   const [showPathBox, setShowPathBox] = useState(false)
   const [uploading, setUploading] = useState(false)
 
+  // Media library search, sort, rename & batch selection
+  const [mediaSearch, setMediaSearch] = useState('')
+  const [mediaSort, setMediaSort] = useState<'creation_time' | 'name' | 'duration' | 'device'>('creation_time')
+  const [editingNameId, setEditingNameId] = useState<string | null>(null)
+  const [editingNameVal, setEditingNameVal] = useState('')
+  const [batchSelectMode, setBatchSelectMode] = useState(false)
+  const [selectedAssetIds, setSelectedAssetIds] = useState<string[]>([])
+
   // Transcript controls + Batch Find & Replace
   const [whisperModel, setWhisperModel] = useState<'small' | 'medium' | 'large-v3-turbo'>('medium')
+  const [whisperLang, setWhisperLang] = useState<'zh' | 'en' | 'auto'>('zh')
   const [searchQuery, setSearchQuery] = useState('')
   const [showReplace, setShowReplace] = useState(false)
   const [findTxt, setFindTxt] = useState('')
@@ -147,10 +176,12 @@ export const LeftPanel: React.FC = () => {
   const [silencePad, setSilencePad] = useState(0.15)
   const [minSilence, setMinSilence] = useState(0.65)
   const [subTab, setSubTab] = useState<'tracks' | 'style' | 'overlay'>('tracks')
+  const [activeStyleTrack, setActiveStyleTrack] = useState<'global' | number>('global')
   const [newSubText, setNewSubText] = useState('')
   const [targetSubTrack, setTargetSubTrack] = useState<number>(0)
   const [bgmTab, setBgmTab] = useState<'bgm' | 'sfx' | 'tts'>('bgm')
   const [beatLoadingId, setBeatLoadingId] = useState<string | null>(null)
+  const [beatSensitivity, setBeatSensitivity] = useState<number>(0.55)
   const [translateLang, setTranslateLang] = useState<'en' | 'zh-CN' | 'ja' | 'ko'>('en')
   const [ttsText, setTtsText] = useState('')
   const [ttsVoice, setTtsVoice] = useState('')
@@ -215,13 +246,14 @@ export const LeftPanel: React.FC = () => {
     { id: 'effects', label: '特效', icon: <Wand2 className="w-4 h-4" /> },
     { id: 'stickers', label: '贴纸', icon: <Smile className="w-4 h-4" /> },
     { id: 'bgm', label: '配音/乐', icon: <Music className="w-4 h-4" /> },
+    { id: 'ai', label: 'AI 接口', icon: <Bot className="w-4 h-4" /> },
   ]
 
   if (!project) return null
 
   const handleNativePickMedia = async (directory: boolean) => {
     const paths = await pickNativeFiles({
-      title: directory ? '选择整个 Vlog 素材文件夹' : '选择 Action 5 Pro / 手机视频或图片',
+      title: directory ? '选择整个 Vlog 素材文件夹（自动递归扫描子目录）' : '选择视频或图片素材',
       directory,
       multiple: true,
       extensions: ['mp4', 'mov', 'mkv', 'm4v', 'avi', 'jpg', 'jpeg', 'png', 'webp'],
@@ -316,9 +348,9 @@ export const LeftPanel: React.FC = () => {
       return
     }
     try {
-      const task = await api.transcribe(project.id, ids, whisperModel, 'zh', minSilence)
+      const task = await api.transcribe(project.id, ids, whisperModel, whisperLang, minSilence)
       pushTaskUpdate(task)
-      showToast(`已启动语音转文字（${whisperModel}），如已分离将优先识别纯人声轨`, 'info')
+      showToast(`已启动语音转文字（${whisperModel} · ${whisperLang}），如已分离将优先识别纯人声轨`, 'info')
     } catch (e) {
       showToast(`启动语音转文字失败: ${String(e)}`, 'error')
     }
@@ -331,7 +363,7 @@ export const LeftPanel: React.FC = () => {
         await api.uploadLut(f)
       }
       await refreshLuts()
-      showToast('已导入 .cube LUT 文件到 F:\\vlogcut-studio\\luts', 'success')
+      showToast(`已导入 .cube LUT 文件到 ${systemInfo?.luts_dir || '本地 LUT 目录'}`, 'success')
     } catch (e) {
       showToast(`LUT 导入失败: ${String(e)}`, 'error')
     } finally {
@@ -392,7 +424,8 @@ export const LeftPanel: React.FC = () => {
       setNgList(res.candidates)
       const sel: Record<string, boolean> = {}
       res.candidates.forEach((c) => {
-        sel[c.sub_id] = true
+        // Filler-word lines should NOT be pre-checked for full video deletion; user can clean text only
+        sel[c.sub_id] = c.kind !== 'filler'
       })
       setNgSelected(sel)
       setChaptersRes(null)
@@ -458,24 +491,30 @@ export const LeftPanel: React.FC = () => {
     try {
       await api.updateGlossary(terms, reps)
       await refreshPresets()
-      showToast('个人词库已保存到本地 F 盘（下次语音转文字将自动注入提示）', 'success')
+      showToast('个人词库已保存到本地预设库（下次语音转文字将自动注入提示）', 'success')
     } catch (e) {
       showToast(`保存词库失败: ${String(e)}`, 'error')
     }
   }
 
-  const handleRelinkAsset = async (assetId: string) => {
+  const handleRelinkAsset = async (assetId?: string) => {
     let targetPath: string | null = null
     if (nativeApp) {
       const picked = await pickNativeFiles({
-        title: '重新定位原视频素材文件',
-        directory: false,
+        title: assetId ? '重新定位原素材文件' : '选择包含脱机素材的文件夹（批量重连）',
+        directory: !assetId,
         multiple: false,
-        extensions: ['mp4', 'mov', 'mkv', 'm4v', 'avi'],
+        extensions: assetId
+          ? ['mp4', 'mov', 'mkv', 'm4v', 'avi', 'jpg', 'jpeg', 'png', 'webp', 'mp3', 'wav']
+          : undefined,
       })
       targetPath = picked?.[0] || null
     } else {
-      targetPath = window.prompt('请输入移动后的视频完整路径或所在文件夹路径：')
+      targetPath = window.prompt(
+        assetId
+          ? '请输入移动后的原素材完整路径或所在文件夹路径：'
+          : '请输入包含原素材的文件夹路径（将递归匹配并重连所有脱机视频/图片/音频）：',
+      )
     }
     if (!targetPath) return
     try {
@@ -493,7 +532,7 @@ export const LeftPanel: React.FC = () => {
       await api.addSubtitlePreset(name, project.subtitle_style as unknown as Record<string, unknown>)
       await refreshPresets()
       setNewSubPresetName('')
-      showToast(`已保存个人字幕模板「${name}」到本地 F 盘`, 'success')
+      showToast(`已保存个人字幕模板「${name}」到本地预设库`, 'success')
     } catch (e) {
       showToast(`保存字幕模板失败: ${String(e)}`, 'error')
     }
@@ -553,22 +592,54 @@ export const LeftPanel: React.FC = () => {
     }
   }
 
-  const filteredAssets = project.assets.filter((a) => {
-    if (mediaFilter !== 'all' && a.tag !== mediaFilter) return false
-    if (activeFolder === '__video__' && a.media_type === 'image') return false
-    if (activeFolder === '__image__' && a.media_type !== 'image') return false
-    if (activeFolder !== '__all__' && activeFolder !== '__video__' && activeFolder !== '__image__') {
-      if ((a.folder || '') !== activeFolder) return false
-    }
-    return true
-  })
+  const filteredAssets = project.assets
+    .filter((a) => {
+      if (mediaFilter !== 'all' && a.tag !== mediaFilter) return false
+      if (activeFolder === '__video__' && a.media_type === 'image') return false
+      if (activeFolder === '__image__' && a.media_type !== 'image') return false
+      if (activeFolder !== '__all__' && activeFolder !== '__video__' && activeFolder !== '__image__') {
+        if ((a.folder || '') !== activeFolder) return false
+      }
+      if (mediaSearch.trim()) {
+        const q = mediaSearch.trim().toLowerCase()
+        if (!a.name.toLowerCase().includes(q) && !(a.device_label || '').toLowerCase().includes(q)) {
+          return false
+        }
+      }
+      return true
+    })
+    .sort((a, b) => {
+      if (mediaSort === 'name') return a.name.localeCompare(b.name, 'zh-CN')
+      if (mediaSort === 'duration') return (b.duration || 0) - (a.duration || 0)
+      if (mediaSort === 'device') return (a.device_label || '').localeCompare(b.device_label || '', 'zh-CN')
+      return (a.creation_time || '').localeCompare(b.creation_time || '')
+    })
 
   const filteredSubtitles = project.subtitles.filter((s) => {
     if (!searchQuery.trim()) return true
-    return s.text.toLowerCase().includes(searchQuery.trim().toLowerCase())
+    const q = searchQuery.trim().toLowerCase()
+    return (
+      s.text.toLowerCase().includes(q) ||
+      (s.secondary_text || '').toLowerCase().includes(q)
+    )
   })
 
-  const silenceCount = project.subtitles.filter((s) => s.is_silence && !s.deleted).length
+  const silenceSegments = project.subtitles.filter((s) => s.is_silence && !s.deleted)
+  const silenceCount = silenceSegments.length
+  const silenceSavableSec = silenceSegments.reduce((acc, s) => {
+    const segDur = Math.max(0, s.source_end - s.source_start)
+    return acc + Math.max(0, segDur - silencePad * 2)
+  }, 0)
+  const missingAssetsCount = project.assets.filter((a) => a.source_missing).length
+  const missingProxyCount = project.assets.filter(
+    (a) => a.media_type !== 'image' && !a.source_missing && a.proxy_status !== 'done',
+  ).length
+
+  const toggleAssetBatchSelect = (assetId: string) => {
+    setSelectedAssetIds((prev) =>
+      prev.includes(assetId) ? prev.filter((id) => id !== assetId) : [...prev, assetId],
+    )
+  }
 
   return (
     <aside className="flex h-full bg-[#16171A] border-r border-[#262930] shrink-0 select-none">
@@ -610,7 +681,17 @@ export const LeftPanel: React.FC = () => {
                     按时间排
                   </button>
                   <button
-                    onClick={buildRoughCutFromKept}
+                    onClick={() => {
+                      const hasV1 = project.clips.some((c) => c.track === 'V1')
+                      if (hasV1) {
+                        const inNew = window.confirm(
+                          '当前 V1 主轨已有片段。\n点「确定」将在新建序列中生成粗剪（保留当前序列）；\n点「取消」则直接替换当前 V1（可 Ctrl+Z 撤销）。',
+                        )
+                        buildRoughCutFromKept(inNew)
+                      } else {
+                        buildRoughCutFromKept(false)
+                      }
+                    }}
                     className="px-1.5 py-0.5 rounded bg-[#00D4DA]/15 hover:bg-[#00D4DA]/25 border border-[#00D4DA]/35 text-[10px] text-[#00D4DA] font-medium transition"
                     title="按拍摄时间把所有非废片素材自动搭成初版可修改时间线"
                   >
@@ -618,6 +699,124 @@ export const LeftPanel: React.FC = () => {
                   </button>
                 </div>
               </div>
+
+              {/* Media Search + Sort + Batch Select Toggle */}
+              <div className="flex items-center gap-1">
+                <div className="relative flex-1 min-w-0">
+                  <Search className="w-3 h-3 text-zinc-500 absolute left-1.5 top-1.5" />
+                  <input
+                    value={mediaSearch}
+                    onChange={(e) => setMediaSearch(e.target.value)}
+                    placeholder="按文件名/设备筛选..."
+                    className="w-full bg-[#121316] border border-[#2A2D35] focus:border-[#00D4DA] rounded pl-5 pr-1.5 py-0.5 text-[10px] text-zinc-100 outline-none"
+                  />
+                </div>
+                <select
+                  value={mediaSort}
+                  onChange={(e) =>
+                    setMediaSort(e.target.value as 'creation_time' | 'name' | 'duration' | 'device')
+                  }
+                  className="bg-[#121316] border border-[#2A2D35] rounded px-1 py-0.5 text-[10px] text-zinc-300 shrink-0"
+                  title="素材排序方式"
+                >
+                  <option value="creation_time">按拍摄时间</option>
+                  <option value="name">按文件名</option>
+                  <option value="duration">按时长</option>
+                  <option value="device">按设备</option>
+                </select>
+                <button
+                  onClick={() => {
+                    setBatchSelectMode((v) => !v)
+                    setSelectedAssetIds([])
+                  }}
+                  className={`px-1.5 py-0.5 rounded text-[10px] border shrink-0 transition ${
+                    batchSelectMode
+                      ? 'bg-[#00D4DA]/20 border-[#00D4DA] text-[#00D4DA]'
+                      : 'bg-[#121318] border-[#252832] text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  {batchSelectMode ? '退出多选' : '多选'}
+                </button>
+              </div>
+
+              {batchSelectMode && (
+                <div className="bg-[#121318] border border-[#00D4DA]/40 rounded p-1.5 space-y-1 text-[10px]">
+                  <div className="flex items-center justify-between text-zinc-300">
+                    <span>已选 {selectedAssetIds.length} 项</span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        onClick={() => setSelectedAssetIds(filteredAssets.map((a) => a.id))}
+                        className="text-[#00D4DA] hover:underline"
+                      >
+                        全选
+                      </button>
+                      <button
+                        onClick={() => setSelectedAssetIds([])}
+                        className="text-zinc-400 hover:text-zinc-200"
+                      >
+                        清空
+                      </button>
+                    </div>
+                  </div>
+                  {selectedAssetIds.length > 0 && (
+                    <div className="grid grid-cols-4 gap-1">
+                      <button
+                        onClick={() => {
+                          selectedAssetIds.forEach((id) => addAssetToTimeline(id, 'V1'))
+                          showToast(`已将 ${selectedAssetIds.length} 个素材依次加入 V1 主轨`, 'success')
+                        }}
+                        className="py-0.5 rounded bg-[#00D4DA]/20 text-[#00D4DA]"
+                      >
+                        +主轨
+                      </button>
+                      <button
+                        onClick={() => {
+                          selectedAssetIds.forEach((id) => setAssetTag(id, 'highlight'))
+                          showToast(`已批量标记 ${selectedAssetIds.length} 个保留素材`, 'success')
+                        }}
+                        className="py-0.5 rounded bg-amber-500/20 text-amber-200"
+                      >
+                        ★保留
+                      </button>
+                      <button
+                        onClick={() => handleRunSeparation(selectedAssetIds)}
+                        className="py-0.5 rounded bg-cyan-500/20 text-cyan-200"
+                      >
+                        分离人声
+                      </button>
+                      <button
+                        onClick={() => handleRunTranscribe(selectedAssetIds)}
+                        className="py-0.5 rounded bg-violet-500/20 text-violet-200"
+                      >
+                        转文字
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {(missingAssetsCount > 0 || missingProxyCount > 0) && (
+                <div className="flex items-center gap-1 pt-0.5">
+                  {missingAssetsCount > 0 && (
+                    <button
+                      onClick={() => handleRelinkAsset()}
+                      className="flex-1 py-1 px-1.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/45 text-amber-200 text-[10px] font-medium flex items-center justify-center gap-1"
+                    >
+                      <Link2 className="w-3 h-3" />
+                      <span>批量重连脱机 ({missingAssetsCount})</span>
+                    </button>
+                  )}
+                  {missingProxyCount > 0 && (
+                    <button
+                      onClick={() => rebuildProjectProxies()}
+                      className="flex-1 py-1 px-1.5 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-200 text-[10px] font-medium flex items-center justify-center gap-1"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>重建代理 ({missingProxyCount})</span>
+                    </button>
+                  )}
+                </div>
+              )}
               {/* Quick Screening Filter Bar: 全部 / 保留 / 待定 / 跳过 */}
               <div className="grid grid-cols-4 gap-1">
                 {(
@@ -774,24 +973,43 @@ export const LeftPanel: React.FC = () => {
                   </div>
                   <div className="max-h-32 overflow-y-auto space-y-1">
                     {highlights.map((hl, i) => (
-                      <div key={i} className="p-1 rounded bg-[#1A1C24] text-[10px] flex items-center justify-between gap-1">
+                      <button
+                        key={i}
+                        onClick={() => {
+                          openSourcePreview(hl.asset_id)
+                          setSourcePlayhead(hl.source_start)
+                        }}
+                        className="w-full text-left p-1 rounded bg-[#1A1C24] hover:bg-[#242836] text-[10px] flex items-center justify-between gap-1 transition"
+                        title="点击在源监视器试看该段高光镜头"
+                      >
                         <span className="truncate text-zinc-200">
                           #{i + 1} {hl.asset_name} ({hl.source_start.toFixed(0)}-{hl.source_end.toFixed(0)}s) · {hl.reason}
                         </span>
                         <span className="font-mono text-amber-300 shrink-0">{Math.round(hl.score * 100)}分</span>
-                      </div>
+                      </button>
                     ))}
                   </div>
                   {highlights.length > 0 && (
-                    <button
-                      onClick={() => {
-                        buildHighlightRoughCut(highlights)
-                        setHighlights(null)
-                      }}
-                      className="w-full py-1 rounded bg-amber-500 hover:bg-amber-400 text-[#090B0E] font-semibold text-[10px]"
-                    >
-                      一键用精彩镜头生成高光粗剪（可 Ctrl+Z）
-                    </button>
+                    <div className="grid grid-cols-2 gap-1">
+                      <button
+                        onClick={() => {
+                          buildHighlightRoughCut(highlights, true)
+                          setHighlights(null)
+                        }}
+                        className="py-1 rounded bg-amber-500 hover:bg-amber-400 text-[#090B0E] font-semibold text-[10px]"
+                      >
+                        新序列生成高光
+                      </button>
+                      <button
+                        onClick={() => {
+                          buildHighlightRoughCut(highlights, false)
+                          setHighlights(null)
+                        }}
+                        className="py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-medium text-[10px]"
+                      >
+                        覆盖当前 V1
+                      </button>
+                    </div>
                   )}
                 </div>
               )}
@@ -929,9 +1147,9 @@ export const LeftPanel: React.FC = () => {
                         className="relative w-24 h-14 bg-black rounded overflow-hidden shrink-0 cursor-pointer group ring-1 ring-transparent hover:ring-[#00D4DA]"
                         title="点击进入「素材预剪」：在预览器里先拖动前后选区再加入时间轴"
                       >
-                        {asset.thumbnail_url ? (
+                        {asset.thumbnail_url || asset.image_url ? (
                           <img
-                            src={resolveApiUrl(asset.thumbnail_url)}
+                            src={resolveApiUrl(asset.thumbnail_url || asset.image_url)}
                             alt={asset.name}
                             className="w-full h-full object-cover group-hover:scale-105 transition"
                           />
@@ -942,23 +1160,84 @@ export const LeftPanel: React.FC = () => {
                         )}
                         <div className="absolute inset-0 bg-black/0 group-hover:bg-black/35 flex items-center justify-center opacity-0 group-hover:opacity-100 transition">
                           <span className="text-[9px] bg-[#00D4DA] text-black font-bold px-1.5 py-0.5 rounded">
-                            预剪
+                            {asset.media_type === 'image' ? '预览' : '预剪'}
                           </span>
                         </div>
                         <span className="absolute bottom-0.5 right-0.5 bg-black/75 px-1 rounded text-[10px] font-mono text-zinc-100">
-                          {formatShortDur(asset.duration)}
+                          {asset.media_type === 'image' ? '图片' : formatShortDur(asset.duration)}
                         </span>
-                        {asset.bit_depth >= 10 && (
+                        {asset.media_type === 'image' ? (
+                          <span className="absolute top-0.5 left-0.5 bg-[#00D4DA]/90 text-black font-bold px-1 rounded text-[9px]">
+                            {asset.width}×{asset.height}
+                          </span>
+                        ) : asset.bit_depth >= 10 ? (
                           <span className="absolute top-0.5 left-0.5 bg-amber-500/90 text-black font-bold px-1 rounded text-[9px]">
                             10-bit
                           </span>
-                        )}
+                        ) : null}
                       </div>
 
                       <div className="flex-1 min-w-0 flex flex-col justify-between">
                         <div>
-                          <div className="text-xs font-medium text-zinc-100 truncate" title={asset.name}>
-                            {asset.name}
+                          <div className="flex items-center justify-between gap-1">
+                            {batchSelectMode && (
+                              <input
+                                type="checkbox"
+                                checked={selectedAssetIds.includes(asset.id)}
+                                onChange={() => toggleAssetBatchSelect(asset.id)}
+                                className="accent-[#00D4DA] shrink-0"
+                              />
+                            )}
+                            {editingNameId === asset.id ? (
+                              <input
+                                autoFocus
+                                value={editingNameVal}
+                                onChange={(e) => setEditingNameVal(e.target.value)}
+                                onBlur={() => {
+                                  if (editingNameVal.trim() && editingNameVal.trim() !== asset.name) {
+                                    renameAsset(asset.id, editingNameVal.trim())
+                                  }
+                                  setEditingNameId(null)
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    if (editingNameVal.trim() && editingNameVal.trim() !== asset.name) {
+                                      renameAsset(asset.id, editingNameVal.trim())
+                                    }
+                                    setEditingNameId(null)
+                                  } else if (e.key === 'Escape') {
+                                    setEditingNameId(null)
+                                  }
+                                }}
+                                className="flex-1 min-w-0 bg-[#121316] border border-[#00D4DA] rounded px-1 py-0.2 text-xs text-zinc-100 outline-none"
+                              />
+                            ) : (
+                              <button
+                                onClick={() => {
+                                  setEditingNameId(asset.id)
+                                  setEditingNameVal(asset.name)
+                                }}
+                                className="flex-1 min-w-0 text-left text-xs font-medium text-zinc-100 hover:text-[#00D4DA] truncate"
+                                title={`${asset.name}（点击重命名）`}
+                              >
+                                {asset.name}
+                              </button>
+                            )}
+                            <button
+                              onClick={() => {
+                                if (
+                                  window.confirm(
+                                    `确定将素材「${asset.name}」从当前工程移除吗？（不会删除硬盘上的原文件，但会移除时间轴上引用它的片段）`,
+                                  )
+                                ) {
+                                  deleteAsset(asset.id)
+                                }
+                              }}
+                              className="p-0.5 rounded text-zinc-500 hover:text-red-400 shrink-0"
+                              title="从素材库移除此素材（不删原片）"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
                           </div>
                           <div className="flex flex-wrap items-center gap-1 mt-0.5">
                             <span
@@ -1120,17 +1399,29 @@ export const LeftPanel: React.FC = () => {
         {leftTab === 'transcript' && (
           <div className="flex flex-col h-full min-h-0">
             <div className="px-3 py-2.5 border-b border-[#24272E] space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-zinc-100">文本粗剪 · 删字即删画面</span>
-                <select
-                  value={whisperModel}
-                  onChange={(e) => setWhisperModel(e.target.value as 'small' | 'medium' | 'large-v3-turbo')}
-                  className="bg-[#1E2025] border border-[#2E323C] rounded px-1.5 py-0.5 text-[11px] text-zinc-200 outline-none"
-                >
-                  <option value="small">Small (极速)</option>
-                  <option value="medium">Medium (推荐)</option>
-                  <option value="large-v3-turbo">Large-v3-Turbo (最准)</option>
-                </select>
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-xs font-semibold text-zinc-100 truncate">文本粗剪 · 删字即删画面</span>
+                <div className="flex items-center gap-1 shrink-0">
+                  <select
+                    value={whisperLang}
+                    onChange={(e) => setWhisperLang(e.target.value as 'zh' | 'en' | 'auto')}
+                    className="bg-[#1E2025] border border-[#2E323C] rounded px-1 py-0.5 text-[10px] text-zinc-200 outline-none"
+                    title="语音识别语言"
+                  >
+                    <option value="zh">中文</option>
+                    <option value="en">EN</option>
+                    <option value="auto">自动</option>
+                  </select>
+                  <select
+                    value={whisperModel}
+                    onChange={(e) => setWhisperModel(e.target.value as 'small' | 'medium' | 'large-v3-turbo')}
+                    className="bg-[#1E2025] border border-[#2E323C] rounded px-1.5 py-0.5 text-[10px] text-zinc-200 outline-none"
+                  >
+                    <option value="small">Small</option>
+                    <option value="medium">Medium</option>
+                    <option value="large-v3-turbo">Large-v3</option>
+                  </select>
+                </div>
               </div>
 
               <button
@@ -1151,7 +1442,9 @@ export const LeftPanel: React.FC = () => {
               <div className="bg-[#1B1D22] border border-[#2A2D35] rounded-md p-2 space-y-1.5">
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="text-zinc-300">口播停顿清理（留白 {silencePad.toFixed(2)}s）</span>
-                  <span className="text-amber-400 font-mono">{silenceCount} 处</span>
+                  <span className="text-amber-400 font-mono">
+                    {silenceCount} 处{silenceSavableSec > 0.1 ? ` · 约省 ${silenceSavableSec.toFixed(1)}s` : ''}
+                  </span>
                 </div>
                 <div className="flex items-center gap-1.5">
                   <select
@@ -1228,7 +1521,7 @@ export const LeftPanel: React.FC = () => {
                 <button
                   onClick={handleTranslateBilingual}
                   className="flex-1 py-1 px-2 rounded bg-violet-500/20 hover:bg-violet-500/30 border border-violet-500/40 text-violet-200 text-[11px] font-medium flex items-center justify-center gap-1"
-                  title="使用 F 盘本地离线模型翻译，绝不上传字幕到云端"
+                  title="使用本地离线模型翻译，绝不上传字幕到云端"
                 >
                   <Languages className="w-3 h-3" />
                   <span>本地离线翻译</span>
@@ -1566,15 +1859,23 @@ export const LeftPanel: React.FC = () => {
               ) : (
                 filteredSubtitles.map((sub) => {
                   const tlTime = sourceTimeToTimeline(project.clips, sub.asset_id, sub.source_start)
+                  const tlEnd = sourceTimeToTimeline(project.clips, sub.asset_id, sub.source_end)
+                  const isActiveNow =
+                    !sub.deleted &&
+                    tlTime !== null &&
+                    playhead >= tlTime - 0.05 &&
+                    playhead <= (tlEnd !== null ? tlEnd + 0.05 : tlTime + Math.max(0.2, sub.source_end - sub.source_start))
                   return (
                     <div
                       key={sub.id}
                       className={`rounded-md p-2 border transition ${
                         sub.deleted
                           ? 'bg-[#131417] border-[#23252C] opacity-50'
-                          : sub.is_silence
-                            ? 'bg-amber-500/5 border-amber-500/25 hover:border-amber-500/50'
-                            : 'bg-[#1C1E24] border-[#2A2D35] hover:border-[#3A404D]'
+                          : isActiveNow
+                            ? 'bg-[#00D4DA]/10 border-[#00D4DA]/75 shadow-sm shadow-cyan-500/10'
+                            : sub.is_silence
+                              ? 'bg-amber-500/5 border-amber-500/25 hover:border-amber-500/50'
+                              : 'bg-[#1C1E24] border-[#2A2D35] hover:border-[#3A404D]'
                       }`}
                     >
                       <div className="flex items-center justify-between mb-1">
@@ -1634,6 +1935,50 @@ export const LeftPanel: React.FC = () => {
                               sub.deleted ? 'line-through text-zinc-500' : ''
                             }`}
                           />
+                          {sub.words && sub.words.length > 0 && !sub.deleted && (
+                            <div
+                              className="flex flex-wrap gap-1 pt-1 mt-1 border-t border-[#262933]"
+                              title="左键点词定位画面 · 右键或 Alt+点击剪除/恢复该词对应的视频切片"
+                            >
+                              {sub.words.map((w, wi) => {
+                                const wTl = sourceTimeToTimeline(project.clips, sub.asset_id, w.start)
+                                const wTlEnd = sourceTimeToTimeline(project.clips, sub.asset_id, w.end)
+                                const wActive =
+                                  !w.deleted &&
+                                  wTl !== null &&
+                                  playhead >= wTl - 0.03 &&
+                                  playhead <= (wTlEnd ?? wTl + Math.max(0.08, w.end - w.start))
+                                return (
+                                  <button
+                                    key={`${sub.id}_w_${wi}`}
+                                    onClick={(e) => {
+                                      if (e.altKey) {
+                                        e.preventDefault()
+                                        toggleTranscriptWordDeleted(sub.id, wi)
+                                      } else if (wTl !== null) {
+                                        setPlayhead(wTl)
+                                      }
+                                    }}
+                                    onContextMenu={(e) => {
+                                      e.preventDefault()
+                                      toggleTranscriptWordDeleted(sub.id, wi)
+                                    }}
+                                    className={`px-1 py-0.2 rounded text-[10px] leading-tight transition ${
+                                      w.deleted
+                                        ? 'bg-rose-500/15 text-rose-400/75 line-through'
+                                        : wActive
+                                          ? 'bg-[#00D4DA] text-[#090B0E] font-semibold'
+                                          : isPlaying && isActiveNow
+                                            ? 'bg-[#232734] text-zinc-200 hover:bg-[#2F3546]'
+                                            : 'bg-[#14161C] text-zinc-300 hover:bg-[#252A36] hover:text-[#00D4DA]'
+                                    }`}
+                                  >
+                                    {w.word}
+                                  </button>
+                                )
+                              })}
+                            </div>
+                          )}
                           {sub.secondary_text && (
                             <input
                               value={sub.secondary_text}
@@ -1655,7 +2000,9 @@ export const LeftPanel: React.FC = () => {
         {leftTab === 'audio' && (
           <div className="flex flex-col h-full min-h-0">
             <div className="px-3 py-2.5 border-b border-[#24272E] space-y-2.5">
-              <div className="text-xs font-semibold text-zinc-100">AI 人声 / 背景音分离 (RTX 4060 CUDA)</div>
+              <div className="text-xs font-semibold text-zinc-100">
+                AI 人声 / 背景音分离 ({systemInfo?.gpu_name || (systemInfo?.cuda_available ? 'CUDA GPU' : '本地推理')})
+              </div>
 
               <div className="grid grid-cols-2 gap-1.5">
                 <button
@@ -1739,17 +2086,23 @@ export const LeftPanel: React.FC = () => {
                   <div className="min-w-0">
                     <div className="text-xs text-zinc-200 truncate">{a.name}</div>
                     <div className="text-[10px] text-zinc-500 mt-0.5">
-                      {a.separation_status === 'done'
-                        ? `已分离 (${a.separation_model || 'CUDA'}) · 选中任意片段可单独调节`
-                        : '尚未分离，分离后可逐段开关人声/环境音'}
+                      {!a.has_audio || a.media_type === 'image'
+                        ? '静态图片或无音轨素材，无需分离'
+                        : a.separation_status === 'done'
+                          ? `已分离 (${a.separation_model || 'CUDA'}) · 选中任意片段可单独调节`
+                          : '尚未分离，分离后可逐段开关人声/环境音'}
                     </div>
                   </div>
-                  <button
-                    onClick={() => handleRunSeparation([a.id])}
-                    className="px-2 py-1 rounded bg-[#262A34] hover:bg-[#313643] text-[11px] text-[#00D4DA] shrink-0"
-                  >
-                    {a.separation_status === 'done' ? '重新分离' : '分离'}
-                  </button>
+                  {a.has_audio && a.media_type !== 'image' ? (
+                    <button
+                      onClick={() => handleRunSeparation([a.id])}
+                      className="px-2 py-1 rounded bg-[#262A34] hover:bg-[#313643] text-[11px] text-[#00D4DA] shrink-0"
+                    >
+                      {a.separation_status === 'done' ? '重新分离' : '分离'}
+                    </button>
+                  ) : (
+                    <span className="text-[10px] text-zinc-600 shrink-0">无音轨</span>
+                  )}
                 </div>
               ))}
             </div>
@@ -1765,7 +2118,7 @@ export const LeftPanel: React.FC = () => {
                 <button
                   onClick={() => refreshLuts()}
                   className="p-1 rounded hover:bg-[#262930] text-zinc-400 hover:text-white"
-                  title="重新扫描 F:\vlogcut-studio\luts 目录"
+                  title={`重新扫描 ${systemInfo?.luts_dir || '本地 LUT'} 目录`}
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
                 </button>
@@ -1831,7 +2184,7 @@ export const LeftPanel: React.FC = () => {
                 const selectedClip = project.clips.find((c) => c.id === selectedClipId)
                 const isApplied = selectedClip?.color.lut_id === lut.id && selectedClip?.color.lut_enabled
                 return (
-                  <button
+                  <div
                     key={lut.id}
                     onClick={() => {
                       if (!selectedClipId) {
@@ -1840,24 +2193,40 @@ export const LeftPanel: React.FC = () => {
                       }
                       updateClipColor(selectedClipId, { lut_id: lut.id, lut_enabled: true })
                     }}
-                    className={`w-full text-left p-2.5 rounded-lg border transition flex items-center justify-between ${
+                    className={`w-full text-left p-2.5 rounded-lg border transition flex items-center justify-between gap-2 cursor-pointer ${
                       isApplied
                         ? 'bg-[#00D4DA]/15 border-[#00D4DA] text-white'
                         : 'bg-[#1C1E24] border-[#2A2D35] hover:border-[#3D4250] text-zinc-200'
                     }`}
                   >
-                    <div className="min-w-0 pr-2">
+                    <div className="min-w-0 pr-1">
                       <div className="text-xs font-medium truncate">{lut.name}</div>
                       <div className="text-[10px] text-zinc-500 mt-0.5">
                         {lut.lut_size}³ 3D LUT · {lut.is_builtin ? '内置起步预设' : '用户自定义'}
                       </div>
                     </div>
-                    {isApplied && (
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#00D4DA] text-[#090B0E] font-semibold shrink-0">
-                        使用中
-                      </span>
-                    )}
-                  </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {isApplied && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#00D4DA] text-[#090B0E] font-semibold">
+                          使用中
+                        </span>
+                      )}
+                      {!lut.is_builtin && (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            if (window.confirm(`确定删除自定义 LUT「${lut.name}」吗？`)) {
+                              deleteLut(lut.id)
+                            }
+                          }}
+                          className="p-1 rounded hover:bg-red-500/20 text-zinc-500 hover:text-red-400"
+                          title="删除此自定义 .cube LUT"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 )
               })}
             </div>
@@ -2065,15 +2434,83 @@ export const LeftPanel: React.FC = () => {
                   )}
                 </div>
               </div>
-            ) : subTab === 'style' ? (
+            ) : subTab === 'style' ? (() => {
+              const isTrackScope = typeof activeStyleTrack === 'number'
+              const trackKey = isTrackScope ? String(activeStyleTrack) : ''
+              const trackOv = isTrackScope ? project.subtitle_track_styles?.[trackKey] : undefined
+              const effStyle: SubtitleStyle = isTrackScope
+                ? { ...project.subtitle_style, ...(trackOv || {}) }
+                : project.subtitle_style
+              const applyStylePatch = (patch: Partial<SubtitleStyle>) => {
+                if (isTrackScope) {
+                  updateSubtitleTrackStyle(activeStyleTrack, patch)
+                } else {
+                  updateSubtitleStyle(patch)
+                }
+              }
+              const fontChoices =
+                localFonts.length > 0
+                  ? localFonts
+                  : [
+                      { family: 'Microsoft YaHei', label: '微软雅黑（推荐）', path: '' },
+                      { family: 'SimHei', label: '黑体（醒目）', path: '' },
+                      { family: 'KaiTi', label: '楷体（文艺）', path: '' },
+                      { family: 'SimSun', label: '宋体（纪录片）', path: '' },
+                    ]
+              return (
               <div className="flex-1 overflow-y-auto p-3 space-y-3">
+                {/* Global vs Per-Track Subtitle Style Scope */}
+                <div className="bg-[#121318] border border-[#262934] rounded-md p-2 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="text-zinc-400">当前编辑样式作用域</span>
+                    {isTrackScope && trackOv && (
+                      <button
+                        onClick={() => updateSubtitleTrackStyle(activeStyleTrack, null)}
+                        className="text-amber-300 hover:underline"
+                      >
+                        清除 T{activeStyleTrack + 1} 独立样式
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1 flex-wrap">
+                    <button
+                      onClick={() => setActiveStyleTrack('global')}
+                      className={`px-2 py-0.5 rounded text-[10px] border transition ${
+                        !isTrackScope
+                          ? 'bg-[#00D4DA]/20 border-[#00D4DA] text-[#00D4DA] font-semibold'
+                          : 'bg-[#1B1D24] border-[#2A2D35] text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      全局默认
+                    </button>
+                    {Array.from({ length: subTrackCount }, (_, ti) => {
+                      const hasOv = Boolean(project.subtitle_track_styles?.[String(ti)])
+                      return (
+                        <button
+                          key={ti}
+                          onClick={() => setActiveStyleTrack(ti)}
+                          className={`px-2 py-0.5 rounded text-[10px] border transition ${
+                            activeStyleTrack === ti
+                              ? 'bg-amber-500/20 border-amber-400 text-amber-200 font-semibold'
+                              : 'bg-[#1B1D24] border-[#2A2D35] text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          T{ti + 1}{hasOv ? ' •' : ''}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-zinc-100">全局字幕样式预设</span>
+                  <span className="text-xs font-semibold text-zinc-100">
+                    {isTrackScope ? `T${activeStyleTrack + 1} 轨道独立样式` : '全局字幕样式预设'}
+                  </span>
                   <label className="flex items-center gap-1.5 text-xs text-zinc-300 cursor-pointer">
                     <input
                       type="checkbox"
-                      checked={project.subtitle_style.enabled}
-                      onChange={(e) => updateSubtitleStyle({ enabled: e.target.checked })}
+                      checked={effStyle.enabled}
+                      onChange={(e) => applyStylePatch({ enabled: e.target.checked })}
                       className="accent-[#00D4DA]"
                     />
                     <span>显示字幕</span>
@@ -2091,9 +2528,9 @@ export const LeftPanel: React.FC = () => {
                   ).map((p) => (
                     <button
                       key={p.id}
-                      onClick={() => updateSubtitleStyle(applySubtitlePreset(p.id, project.subtitle_style))}
+                      onClick={() => applyStylePatch(applySubtitlePreset(p.id, effStyle))}
                       className={`p-2.5 rounded-lg border text-center transition ${
-                        project.subtitle_style.preset === p.id
+                        effStyle.preset === p.id
                           ? 'bg-[#00D4DA]/15 border-[#00D4DA]'
                           : 'bg-[#1C1E24] border-[#2A2D35] hover:border-[#3D4250]'
                       }`}
@@ -2110,71 +2547,95 @@ export const LeftPanel: React.FC = () => {
                   <div>
                     <div className="flex justify-between text-[11px] text-zinc-400 mb-1">
                       <span>字号大小</span>
-                      <span className="font-mono text-zinc-200">{project.subtitle_style.font_size}px</span>
+                      <span className="font-mono text-zinc-200">{effStyle.font_size}px</span>
                     </div>
                     <input
                       type="range"
-                      min={24}
-                      max={72}
-                      value={project.subtitle_style.font_size}
-                      onChange={(e) => updateSubtitleStyle({ font_size: parseInt(e.target.value, 10) })}
+                      min={18}
+                      max={80}
+                      value={effStyle.font_size}
+                      onMouseDown={pushUndoSnapshot}
+                      onChange={(e) => applyStylePatch({ font_size: parseInt(e.target.value, 10) })}
                       className="w-full"
                     />
                   </div>
 
-                  <div>
-                    <div className="flex justify-between text-[11px] text-zinc-400 mb-1">
-                      <span>描边粗细</span>
-                      <span className="font-mono text-zinc-200">{project.subtitle_style.outline_width}</span>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <div className="flex justify-between text-[10px] text-zinc-400 mb-1">
+                        <span>描边粗细</span>
+                        <span className="font-mono text-zinc-200">{effStyle.outline_width}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={5}
+                        step={0.5}
+                        value={effStyle.outline_width}
+                        onChange={(e) => applyStylePatch({ outline_width: parseFloat(e.target.value) })}
+                        className="w-full"
+                      />
                     </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={5}
-                      step={0.5}
-                      value={project.subtitle_style.outline_width}
-                      onChange={(e) => updateSubtitleStyle({ outline_width: parseFloat(e.target.value) })}
-                      className="w-full"
-                    />
+                    <div>
+                      <div className="flex justify-between text-[10px] text-zinc-400 mb-1">
+                        <span>字间距</span>
+                        <span className="font-mono text-zinc-200">{effStyle.letter_spacing ?? 0}px</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={12}
+                        step={1}
+                        value={effStyle.letter_spacing ?? 0}
+                        onChange={(e) => applyStylePatch({ letter_spacing: parseInt(e.target.value, 10) })}
+                        className="w-full"
+                      />
+                    </div>
                   </div>
 
                   <div>
                     <div className="flex justify-between text-[11px] text-zinc-400 mb-1">
-                      <span>垂直位置（安全区）</span>
-                      <span className="font-mono text-zinc-200">{Math.round(project.subtitle_style.pos_y * 100)}%</span>
+                      <span>垂直位置（支持顶部至底部自由摆位）</span>
+                      <span className="font-mono text-zinc-200">{Math.round(effStyle.pos_y * 100)}%</span>
                     </div>
                     <input
                       type="range"
-                      min={0.5}
+                      min={0.05}
                       max={0.95}
                       step={0.01}
-                      value={project.subtitle_style.pos_y}
-                      onChange={(e) => updateSubtitleStyle({ pos_y: parseFloat(e.target.value) })}
+                      value={effStyle.pos_y}
+                      onChange={(e) => applyStylePatch({ pos_y: parseFloat(e.target.value) })}
                       className="w-full"
                     />
                   </div>
 
-                  {/* Full Typography, Colors, Shadow, Bg & Karaoke/Highlight Animation (Section V) */}
+                  {/* Full Typography (Local Fonts), Bold/Italic, Colors, Shadow, Bg & Karaoke/Highlight Animation */}
                   <div className="grid grid-cols-2 gap-2 pt-1 border-t border-[#24272E]">
                     <div>
-                      <label className="block text-[10px] text-zinc-400 mb-0.5">字体</label>
+                      <label className="block text-[10px] text-zinc-400 mb-0.5">
+                        本机字体 ({fontChoices.length})
+                      </label>
                       <select
-                        value={project.subtitle_style.font_family}
-                        onChange={(e) => updateSubtitleStyle({ font_family: e.target.value })}
+                        value={effStyle.font_family}
+                        onChange={(e) => applyStylePatch({ font_family: e.target.value })}
                         className="w-full bg-[#121316] border border-[#2E323C] rounded px-1.5 py-1 text-[11px] text-zinc-100"
                       >
-                        <option value="Microsoft YaHei">微软雅黑（推荐）</option>
-                        <option value="SimHei">黑体（醒目）</option>
-                        <option value="KaiTi">楷体（文艺）</option>
-                        <option value="SimSun">宋体（纪录片）</option>
+                        {!fontChoices.some((f) => f.family === effStyle.font_family) && (
+                          <option value={effStyle.font_family}>{effStyle.font_family}</option>
+                        )}
+                        {fontChoices.map((f) => (
+                          <option key={f.family} value={f.family}>
+                            {f.label}
+                          </option>
+                        ))}
                       </select>
                     </div>
                     <div>
                       <label className="block text-[10px] text-zinc-400 mb-0.5">字幕动效</label>
                       <select
-                        value={project.subtitle_style.animation || 'none'}
+                        value={effStyle.animation || 'none'}
                         onChange={(e) =>
-                          updateSubtitleStyle({
+                          applyStylePatch({
                             animation: e.target.value as 'none' | 'karaoke' | 'pop' | 'highlight',
                           })
                         }
@@ -2193,8 +2654,8 @@ export const LeftPanel: React.FC = () => {
                       <span>字色</span>
                       <input
                         type="color"
-                        value={project.subtitle_style.color}
-                        onChange={(e) => updateSubtitleStyle({ color: e.target.value })}
+                        value={effStyle.color}
+                        onChange={(e) => applyStylePatch({ color: e.target.value })}
                         className="w-5 h-4 bg-transparent cursor-pointer"
                       />
                     </label>
@@ -2202,8 +2663,8 @@ export const LeftPanel: React.FC = () => {
                       <span>描边</span>
                       <input
                         type="color"
-                        value={project.subtitle_style.outline_color}
-                        onChange={(e) => updateSubtitleStyle({ outline_color: e.target.value })}
+                        value={effStyle.outline_color}
+                        onChange={(e) => applyStylePatch({ outline_color: e.target.value })}
                         className="w-5 h-4 bg-transparent cursor-pointer"
                       />
                     </label>
@@ -2211,19 +2672,19 @@ export const LeftPanel: React.FC = () => {
                       <span>重点色</span>
                       <input
                         type="color"
-                        value={project.subtitle_style.highlight_color || '#FFE047'}
-                        onChange={(e) => updateSubtitleStyle({ highlight_color: e.target.value })}
+                        value={effStyle.highlight_color || '#FFE047'}
+                        onChange={(e) => applyStylePatch({ highlight_color: e.target.value })}
                         className="w-5 h-4 bg-transparent cursor-pointer"
                       />
                     </label>
                   </div>
 
-                  <div className="flex items-center justify-between text-[11px] text-zinc-300">
+                  <div className="grid grid-cols-2 gap-1.5 text-[11px] text-zinc-300">
                     <label className="flex items-center gap-1.5 cursor-pointer">
                       <input
                         type="checkbox"
-                        checked={project.subtitle_style.bg_enabled}
-                        onChange={(e) => updateSubtitleStyle({ bg_enabled: e.target.checked })}
+                        checked={effStyle.bg_enabled}
+                        onChange={(e) => applyStylePatch({ bg_enabled: e.target.checked })}
                         className="accent-[#00D4DA]"
                       />
                       <span>半透明底框</span>
@@ -2231,23 +2692,86 @@ export const LeftPanel: React.FC = () => {
                     <label className="flex items-center gap-1.5 cursor-pointer">
                       <input
                         type="checkbox"
-                        checked={project.subtitle_style.shadow_enabled !== false}
-                        onChange={(e) => updateSubtitleStyle({ shadow_enabled: e.target.checked })}
+                        checked={effStyle.shadow_enabled !== false}
+                        onChange={(e) => applyStylePatch({ shadow_enabled: e.target.checked })}
                         className="accent-[#00D4DA]"
                       />
                       <span>文字投影</span>
                     </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={effStyle.bold !== false}
+                        onChange={(e) => applyStylePatch({ bold: e.target.checked })}
+                        className="accent-[#00D4DA]"
+                      />
+                      <span>加粗 (Bold)</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(effStyle.italic)}
+                        onChange={(e) => applyStylePatch({ italic: e.target.checked })}
+                        className="accent-[#00D4DA]"
+                      />
+                      <span>斜体 (Italic)</span>
+                    </label>
+                  </div>
+
+                  {/* Bilingual Secondary Subtitle Independent Styling */}
+                  <div className="pt-2 border-t border-[#24272E] space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-violet-300 font-medium">双语第二行独立样式</span>
+                      <label className="flex items-center gap-1 text-[10px] text-zinc-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={effStyle.secondary_enabled !== false}
+                          onChange={(e) => applyStylePatch({ secondary_enabled: e.target.checked })}
+                          className="accent-violet-400"
+                        />
+                        <span>显示双语</span>
+                      </label>
+                    </div>
+                    {effStyle.secondary_enabled !== false && (
+                      <div className="grid grid-cols-2 gap-2 text-[10px]">
+                        <div>
+                          <div className="flex justify-between text-zinc-400">
+                            <span>副字幕字号</span>
+                            <span className="font-mono">{effStyle.secondary_font_size ?? 24}px</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={14}
+                            max={48}
+                            value={effStyle.secondary_font_size ?? 24}
+                            onChange={(e) =>
+                              applyStylePatch({ secondary_font_size: parseInt(e.target.value, 10) })
+                            }
+                            className="w-full"
+                          />
+                        </div>
+                        <label className="flex items-center justify-between bg-[#121316] border border-[#2A2D35] rounded px-2 py-1 self-end">
+                          <span className="text-zinc-400">副字幕颜色</span>
+                          <input
+                            type="color"
+                            value={effStyle.secondary_color || '#E5E7EB'}
+                            onChange={(e) => applyStylePatch({ secondary_color: e.target.value })}
+                            className="w-5 h-4 bg-transparent cursor-pointer"
+                          />
+                        </label>
+                      </div>
+                    )}
                   </div>
                 </div>
 
-                {/* Personal Reusable Subtitle Presets (Saved Locally on F:) */}
+                {/* Personal Reusable Subtitle Presets */}
                 <div className="pt-2 border-t border-[#24272E] space-y-2">
                   <div className="text-[11px] font-semibold text-zinc-200">个人字幕模板（跨工程本地复用）</div>
                   <div className="flex gap-1">
                     <input
                       value={newSubPresetName}
                       onChange={(e) => setNewSubPresetName(e.target.value)}
-                      placeholder="例如：横屏旅行 / 抖音竖屏..."
+                      placeholder="例如：横屏旅行 / 竖屏口播..."
                       className="flex-1 bg-[#121316] border border-[#2E323C] rounded px-2 py-1 text-[11px] text-zinc-100 outline-none focus:border-[#00D4DA]"
                     />
                     <button
@@ -2264,7 +2788,7 @@ export const LeftPanel: React.FC = () => {
                         <div key={sp.id} className="flex items-center bg-[#121318] border border-[#2E3340] rounded text-[10px] overflow-hidden">
                           <button
                             onClick={() => {
-                              updateSubtitleStyle(sp.style)
+                              applyStylePatch(sp.style)
                               showToast(`已套用个人字幕模板「${sp.name}」`, 'success')
                             }}
                             className="px-2 py-0.5 text-zinc-200 hover:bg-[#222634]"
@@ -2286,7 +2810,8 @@ export const LeftPanel: React.FC = () => {
                   )}
                 </div>
               </div>
-            ) : (
+              )
+            })() : (
               <div className="flex-1 overflow-y-auto p-3 space-y-3">
                 <div className="text-[11px] text-zinc-400">
                   在当前播放头位置添加贴片（同步导出 MP4 与剪映文字轨）
@@ -2553,31 +3078,93 @@ export const LeftPanel: React.FC = () => {
                             </span>
                             <span className="font-mono text-zinc-200">{Math.round(bgm.volume * 100)}%</span>
                           </div>
-                          <input type="range" min={0} max={1.5} step={0.02} value={bgm.volume} onChange={(e) => updateBgm(bgm.id, { volume: parseFloat(e.target.value) })} className="w-full" />
+                          <input
+                            type="range"
+                            min={0}
+                            max={1.5}
+                            step={0.02}
+                            value={bgm.volume}
+                            onMouseDown={pushUndoSnapshot}
+                            onChange={(e) => updateBgm(bgm.id, { volume: parseFloat(e.target.value) }, true)}
+                            className="w-full"
+                          />
                         </div>
-                        <label className="flex items-center justify-between text-[11px] text-zinc-300 cursor-pointer pt-1 border-t border-[#262930]">
-                          <span>说话时自动压低 BGM（闪避）</span>
-                          <input type="checkbox" checked={bgm.ducking_enabled} onChange={(e) => updateBgm(bgm.id, { ducking_enabled: e.target.checked })} className="accent-emerald-400" />
-                        </label>
-                        <button
-                          onClick={async () => {
-                            setBeatLoadingId(bgm.id)
-                            await detectBgmBeats(bgm.id, 0.55)
-                            setBeatLoadingId(null)
-                          }}
-                          disabled={beatLoadingId === bgm.id}
-                          className="w-full py-1.5 rounded bg-yellow-500/15 hover:bg-yellow-500/25 border border-yellow-400/45 text-yellow-200 text-[11px] font-medium flex items-center justify-center gap-1 transition"
-                          title="纯本地离线鼓点/节拍分析，波形自动标黄点并支持剪辑吸附卡点"
-                        >
-                          <Zap className="w-3 h-3" />
-                          <span>
-                            {beatLoadingId === bgm.id
-                              ? '正在离线分析鼓点...'
-                              : (bgm.beat_markers?.length || 0) > 0
-                                ? `重新自动踩点（已标 ${bgm.beat_markers!.length} 拍）`
-                                : '一键自动踩点（离线卡点黄点）'}
-                          </span>
-                        </button>
+                        <div className="space-y-1.5 pt-1 border-t border-[#262930]">
+                          <label className="flex items-center justify-between text-[11px] text-zinc-300 cursor-pointer">
+                            <span>说话时自动压低 BGM（闪避）</span>
+                            <input
+                              type="checkbox"
+                              checked={bgm.ducking_enabled}
+                              onChange={(e) => updateBgm(bgm.id, { ducking_enabled: e.target.checked })}
+                              className="accent-emerald-400"
+                            />
+                          </label>
+                          {bgm.ducking_enabled && (
+                            <div>
+                              <div className="flex justify-between text-[10px] text-zinc-400">
+                                <span>闪避压低至</span>
+                                <span className="font-mono text-emerald-300">
+                                  {Math.round((bgm.ducking_volume ?? 0.25) * 100)}%
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min={0.05}
+                                max={0.8}
+                                step={0.05}
+                                value={bgm.ducking_volume ?? 0.25}
+                                onMouseDown={pushUndoSnapshot}
+                                onChange={(e) =>
+                                  updateBgm(bgm.id, { ducking_volume: parseFloat(e.target.value) }, true)
+                                }
+                                className="w-full"
+                              />
+                            </div>
+                          )}
+                          <label className="flex items-center justify-between text-[11px] text-zinc-300 cursor-pointer">
+                            <span>自动循环铺满全片</span>
+                            <input
+                              type="checkbox"
+                              checked={Boolean(bgm.loop)}
+                              onChange={(e) => updateBgm(bgm.id, { loop: e.target.checked })}
+                              className="accent-emerald-400"
+                            />
+                          </label>
+                        </div>
+                        <div className="space-y-1 pt-1 border-t border-[#262930]">
+                          <div className="flex justify-between text-[10px] text-zinc-400">
+                            <span>鼓点检测灵敏度</span>
+                            <span className="font-mono text-yellow-200">{Math.round(beatSensitivity * 100)}%</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0.2}
+                            max={0.9}
+                            step={0.05}
+                            value={beatSensitivity}
+                            onChange={(e) => setBeatSensitivity(parseFloat(e.target.value))}
+                            className="w-full"
+                          />
+                          <button
+                            onClick={async () => {
+                              setBeatLoadingId(bgm.id)
+                              await detectBgmBeats(bgm.id, beatSensitivity)
+                              setBeatLoadingId(null)
+                            }}
+                            disabled={beatLoadingId === bgm.id}
+                            className="w-full py-1.5 rounded bg-yellow-500/15 hover:bg-yellow-500/25 border border-yellow-400/45 text-yellow-200 text-[11px] font-medium flex items-center justify-center gap-1 transition"
+                            title="纯本地离线鼓点/节拍分析，波形自动标黄点并支持剪辑吸附卡点"
+                          >
+                            <Zap className="w-3 h-3" />
+                            <span>
+                              {beatLoadingId === bgm.id
+                                ? '正在离线分析鼓点...'
+                                : (bgm.beat_markers?.length || 0) > 0
+                                  ? `重新自动踩点（已标 ${bgm.beat_markers!.length} 拍）`
+                                  : '一键自动踩点（离线卡点黄点）'}
+                            </span>
+                          </button>
+                        </div>
                       </div>
                     ))
                   )}
@@ -2590,7 +3177,7 @@ export const LeftPanel: React.FC = () => {
                   <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">100% 离线 WAV</span>
                 </div>
                 <p className="text-[10px] text-zinc-400">
-                  全部音效均在本地 F 盘实时合成缓存，无版权风险，支持试听与一键插入当前播放头音频轨。
+                  全部音效均在本地实时合成缓存，无版权风险，支持试听与一键插入当前播放头音频轨。
                 </p>
                 <div className="space-y-1.5">
                   {sfxLibrary.map((sfx) => (
@@ -2669,7 +3256,7 @@ export const LeftPanel: React.FC = () => {
                     rows={4}
                     value={ttsText}
                     onChange={(e) => setTtsText(e.target.value)}
-                    placeholder="例如：今天带着 Action 5 Pro 来到深圳海边，看看下午四点的日落有多治愈..."
+                    placeholder="例如：今天带着相机来到海边，看看下午四点的日落有多治愈..."
                     className="w-full bg-[#121316] border border-[#2E323C] focus:border-[#00D4DA] rounded-md p-2 text-xs text-zinc-100 outline-none resize-none"
                   />
                 </div>
@@ -2794,6 +3381,9 @@ export const LeftPanel: React.FC = () => {
             </div>
           </div>
         )}
+
+        {/* === TAB 9: LOCAL AI AGENT CONTROL BRIDGE (MCP / CLI / HTTP LIVE CONTROL) === */}
+        {leftTab === 'ai' && <AiAgentBridgePanel />}
       </div>
     </aside>
   )

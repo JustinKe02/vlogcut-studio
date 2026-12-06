@@ -25,6 +25,7 @@ from config import FFMPEG_BIN, MODELS_DIR
 from models import MediaAsset, TimelineClip
 from services.media import _run_cmd, check_nvenc_support
 from services.storage import project_dir
+from services.vram_manager import acquire_vram_slot, register_vram_model
 
 MATTING_DIR = MODELS_DIR / "matting"
 RVM_TS_URL = "https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.torchscript"
@@ -34,6 +35,15 @@ RVM_ONNX_PATH = MATTING_DIR / "rvm_mobilenetv3_fp32.onnx"
 
 _ts_model = None
 _ort_session = None
+
+
+def _unload_matting() -> None:
+    global _ts_model, _ort_session
+    _ts_model = None
+    _ort_session = None
+
+
+register_vram_model("rvm", _unload_matting)
 
 
 def _download_file(
@@ -46,6 +56,8 @@ def _download_file(
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists() and dst.stat().st_size > min_bytes:
         return dst
+    if os.environ.get("HF_HUB_OFFLINE", "0") == "1":
+        raise RuntimeError(f"严格离线模式已开启，本地未找到 {label}，请先在模型中心下载。")
     if progress_cb:
         progress_cb(4, f"首次使用：正在下载 {label} (~15MB 到 F 盘)...")
     tmp = dst.with_suffix(".downloading")
@@ -75,6 +87,7 @@ def _get_matting_engine(progress_cb: Optional[Callable[[float, str], None]] = No
 
         if torch.cuda.is_available():
             if _ts_model is None:
+                acquire_vram_slot("rvm", evict_others=True)
                 ts_path = _download_file(
                     RVM_TS_URL, RVM_TS_PATH, 10_000_000, "RVM CUDA 人像抠像模型", progress_cb
                 )
@@ -97,10 +110,10 @@ def _get_matting_engine(progress_cb: Optional[Callable[[float, str], None]] = No
     return "onnx_cpu", _ort_session
 
 
-def _pick_working_dims(src_w: int, src_h: int) -> Tuple[int, int, float]:
-    """Keep matting fast & crisp (capped at 1280 long edge, even dims) with optimal RVM downsample ratio."""
+def _pick_working_dims(src_w: int, src_h: int, is_cuda: bool = True) -> Tuple[int, int, float]:
+    """Keep matting fast & crisp (1920px on CUDA GPU, 1280px on CPU) with optimal RVM downsample ratio."""
     long_edge = max(src_w, src_h)
-    max_edge = 1280
+    max_edge = 1920 if is_cuda else 1280
     if long_edge > max_edge:
         scale = max_edge / float(long_edge)
         w = max(64, int(round(src_w * scale)) // 2 * 2)
@@ -109,7 +122,7 @@ def _pick_working_dims(src_w: int, src_h: int) -> Tuple[int, int, float]:
         w = max(64, (src_w // 2) * 2)
         h = max(64, (src_h // 2) * 2)
     short_side = min(w, h)
-    ratio = min(0.5, max(0.22, 320.0 / max(1.0, float(short_side))))
+    ratio = min(0.5, max(0.20, 320.0 / max(1.0, float(short_side))))
     return w, h, float(round(ratio, 3))
 
 
@@ -120,6 +133,8 @@ def run_portrait_matting(
     mode: str = "transparent",
     blur_strength: int = 24,
     progress_cb: Optional[Callable[[float, str], None]] = None,
+    proc_cb: Optional[Callable[[subprocess.Popen], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> Tuple[Path, bool]:
     """
     Execute RTX 4060 CUDA RVM video matting on [clip.source_start, clip.source_end].
@@ -143,7 +158,7 @@ def run_portrait_matting(
         fps = 60.0
     est_frames = max(1, int(round(dur * fps)))
 
-    w, h, ds_ratio = _pick_working_dims(src_asset.width, src_asset.height)
+    w, h, ds_ratio = _pick_working_dims(src_asset.width, src_asset.height, is_cuda=(backend_kind == "torch_cuda"))
     is_alpha_packed = mode == "transparent"
     out_h = h * 2 if is_alpha_packed else h
 
@@ -211,6 +226,9 @@ def run_portrait_matting(
         stderr=subprocess.PIPE,
         creationflags=creationflags,
     )
+    if proc_cb:
+        proc_cb(dec_proc)
+        proc_cb(enc_proc)
 
     frame_bytes = w * h * 3
     green_bg = np.array([0.0, 255.0, 0.0], dtype=np.float32).reshape(1, 1, 3)
@@ -231,9 +249,13 @@ def run_portrait_matting(
         out_names = [o.name for o in engine.get_outputs()]
 
     processed = 0
+    cancelled = False
     try:
         assert dec_proc.stdout is not None and enc_proc.stdin is not None
         while True:
+            if cancel_check and cancel_check():
+                cancelled = True
+                break
             raw = dec_proc.stdout.read(frame_bytes)
             if len(raw) < frame_bytes:
                 break
@@ -338,10 +360,32 @@ def run_portrait_matting(
                 enc_proc.stdin.close()
             except Exception:
                 pass
+        if cancelled or (cancel_check and cancel_check()):
+            for p in (dec_proc, enc_proc):
+                try:
+                    if p.poll() is None:
+                        p.terminate()
+                        p.wait(timeout=2)
+                except Exception:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+            if tmp_video.exists():
+                try:
+                    tmp_video.unlink()
+                except Exception:
+                    pass
+            raise RuntimeError("任务已取消")
         dec_proc.wait()
         enc_err = enc_proc.stderr.read().decode("utf-8", errors="replace") if enc_proc.stderr else ""
         enc_proc.wait()
         if enc_proc.returncode != 0:
+            if tmp_video.exists():
+                try:
+                    tmp_video.unlink()
+                except Exception:
+                    pass
             raise RuntimeError(f"AI 抠像视频编码失败: {enc_err[-500:]}")
 
     if processed == 0:

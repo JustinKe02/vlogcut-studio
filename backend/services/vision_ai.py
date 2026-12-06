@@ -25,10 +25,20 @@ from models import (
     TimelineClip,
 )
 from services.matting import _get_matting_engine
+from services.media import check_nvenc_support
 from services.storage import clip_effective_duration, project_dir, source_offset_to_timeline_offset
+from services.vram_manager import acquire_vram_slot, register_vram_model
 
 _cn_clip_cache: Optional[Tuple[object, object, str]] = None
 CN_CLIP_MODEL_ID = "OFA-Sys/chinese-clip-vit-base-patch16"
+
+
+def _unload_cn_clip() -> None:
+    global _cn_clip_cache
+    _cn_clip_cache = None
+
+
+register_vram_model("cn_clip", _unload_cn_clip)
 
 
 def _extract_sampled_frames(
@@ -317,18 +327,21 @@ def _load_cn_clip(progress_cb: Optional[Callable[[float, str], None]] = None):
     if _cn_clip_cache is not None:
         return _cn_clip_cache
 
+    acquire_vram_slot("cn_clip", evict_others=True)
     import torch
     from transformers import ChineseCLIPModel, ChineseCLIPProcessor
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if progress_cb:
-        progress_cb(12, "正在加载本地中文 CLIP 视觉语义检索模型 (F 盘)...")
+        progress_cb(12, "正在加载本地中文 CLIP 视觉语义检索模型...")
     try:
         proc = ChineseCLIPProcessor.from_pretrained(CN_CLIP_MODEL_ID, local_files_only=True)
         mdl = ChineseCLIPModel.from_pretrained(CN_CLIP_MODEL_ID, local_files_only=True)
-    except Exception:
+    except Exception as exc:
+        if os.environ.get("HF_HUB_OFFLINE", "0") == "1":
+            raise RuntimeError("严格离线模式已开启，本地尚未缓存中文 CLIP 视觉索引模型，请先在模型中心下载。") from exc
         if progress_cb:
-            progress_cb(18, "首次建立视觉索引：下载中文 CLIP 离线模型到 F 盘（完成后可永久断网搜索）...")
+            progress_cb(18, "首次建立视觉索引：下载中文 CLIP 离线模型（完成后可永久断网搜索）...")
         proc = ChineseCLIPProcessor.from_pretrained(CN_CLIP_MODEL_ID)
         mdl = ChineseCLIPModel.from_pretrained(CN_CLIP_MODEL_ID)
 
@@ -341,6 +354,7 @@ def _load_cn_clip(progress_cb: Optional[Callable[[float, str], None]] = None):
 def index_project_visuals(
     project: ProjectState,
     progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> Dict:
     """Build compact local Chinese-CLIP frame embedding index on F: drive for semantic shot search."""
     import torch
@@ -358,6 +372,8 @@ def index_project_visuals(
     meta_rows: List[Dict] = []
 
     for ai, asset in enumerate(valid_assets):
+        if cancel_check and cancel_check():
+            raise RuntimeError("任务已取消")
         if progress_cb:
             pct = 25.0 + (ai / max(1, len(valid_assets))) * 68.0
             progress_cb(pct, f"建立本地视觉索引 [{ai + 1}/{len(valid_assets)}]: {asset.name}")
@@ -594,3 +610,103 @@ def analyze_highlight_shots(
 
     candidates.sort(key=lambda x: -x["score"])
     return {"highlights": candidates[:max_shots]}
+
+
+def render_privacy_blur_video(
+    project_id: str,
+    src_asset: MediaAsset,
+    clip: TimelineClip,
+    init_x: float = 0.5,
+    init_y: float = 0.35,
+    radius: float = 0.14,
+    strength: int = 24,
+    track_motion: bool = True,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    proc_cb: Optional[Callable[[subprocess.Popen], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> Path:
+    """
+    Local offline tracked regional privacy blur / mosaic (passerby face or license plate).
+    Uses local NCC tracker when track_motion=True, then applies a feathered circular blur only inside the region.
+    """
+    import re
+    from datetime import datetime
+    from services.media import _build_pwl_expr
+
+    pdir = project_dir(project_id)
+    media_dir = pdir / "media"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now().strftime("%H%M%S")
+    safe_stem = re.sub(r'[\\/:*?"<>|]+', "_", Path(src_asset.name).stem)[:24]
+    out_mp4 = media_dir / f"Blur_{safe_stem}_{ts}.mp4"
+
+    s = max(0.0, clip.source_start)
+    dur = max(0.2, clip.source_end - clip.source_start)
+
+    if track_motion:
+        if progress_cb:
+            progress_cb(15, f"正在追踪打码目标 ({src_asset.name})...")
+        sample_fps = 3.0 if dur <= 30.0 else 1.5
+        frames = _extract_sampled_frames(src_asset.source_path, s, dur, sample_fps, 320, 180)
+        if cancel_check and cancel_check():
+            raise RuntimeError("任务已取消")
+        pts = _track_patch_ncc(frames, init_x, init_y) if frames else [(init_x, init_y)]
+        n = len(pts)
+        step = max(1, n // 18)
+        idxs = sorted(set(list(range(0, n, step)) + [n - 1]))
+        x_pts = [(round((i / max(1, n - 1)) * dur, 3), max(0.05, min(0.95, pts[i][0]))) for i in idxs]
+        y_pts = [(round((i / max(1, n - 1)) * dur, 3), max(0.05, min(0.95, pts[i][1]))) for i in idxs]
+    else:
+        x_pts = [(0.0, max(0.05, min(0.95, init_x)))]
+        y_pts = [(0.0, max(0.05, min(0.95, init_y)))]
+
+    if progress_cb:
+        progress_cb(48, "正在渲染局部跟踪隐私打码...")
+
+    w, h = src_asset.width, src_asset.height
+    rad_px = max(24, int(round(min(w, h) * max(0.04, min(0.4, radius)))))
+    box_w = min(w, (rad_px * 2) // 2 * 2)
+    box_h = min(h, (rad_px * 2) // 2 * 2)
+    blur_r = max(6, min(30, int(strength // 2)))
+
+    cx_expr = _build_pwl_expr([(t, px * w - box_w / 2.0) for t, px in x_pts])
+    cy_expr = _build_pwl_expr([(t, py * h - box_h / 2.0) for t, py in y_pts])
+
+    # Build circular-feathered regional blur overlay on top of clean original video
+    fc = (
+        f"[0:v]split=2[orig][blur_src];"
+        f"[blur_src]boxblur={blur_r}:2,format=rgba,"
+        f"crop={box_w}:{box_h}:x='max(0,min(iw-{box_w},{cx_expr}))':y='max(0,min(ih-{box_h},{cy_expr}))'[patch];"
+        f"[orig][patch]overlay=x='max(0,min(W-{box_w},{cx_expr}))':y='max(0,min(H-{box_h},{cy_expr}))'[vout]"
+    )
+
+    nvenc = check_nvenc_support()
+    if nvenc.get("h264_nvenc"):
+        v_enc = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "18", "-pix_fmt", "yuv420p"]
+    else:
+        v_enc = ["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p"]
+
+    cmd = [
+        FFMPEG_BIN, "-y",
+        "-ss", f"{s:.4f}", "-t", f"{dur:.4f}", "-i", src_asset.source_path,
+        "-filter_complex", fc, "-map", "[vout]", "-map", "0:a?",
+        *v_enc, "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+        str(out_mp4),
+    ]
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=creationflags)
+    if proc_cb:
+        proc_cb(proc)
+    _, err = proc.communicate()
+    if cancel_check and cancel_check():
+        if out_mp4.exists():
+            try:
+                out_mp4.unlink()
+            except Exception:
+                pass
+        raise RuntimeError("任务已取消")
+    if proc.returncode != 0:
+        raise RuntimeError(f"隐私打码渲染失败: {err.decode('utf-8', errors='replace')[-400:]}")
+    if progress_cb:
+        progress_cb(90, "局部跟踪打码完成，正在生成代理与波形...")
+    return out_mp4

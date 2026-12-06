@@ -5,18 +5,38 @@ export interface ParsedCubeLut {
   width: number
   height: number
   data: Uint8Array
+  domainMin: [number, number, number]
+  domainMax: [number, number, number]
 }
 
 export function parseCubeLut(cubeText: string): ParsedCubeLut {
   const lines = cubeText.split(/\r?\n/)
   let size = 0
+  let domainMin: [number, number, number] = [0, 0, 0]
+  let domainMax: [number, number, number] = [1, 1, 1]
   const triplets: number[] = []
 
   for (const raw of lines) {
     const line = raw.trim()
     if (!line || line.startsWith('#')) continue
     const upper = line.toUpperCase()
-    if (upper.startsWith('TITLE') || upper.startsWith('DOMAIN_MIN') || upper.startsWith('DOMAIN_MAX')) {
+    if (upper.startsWith('TITLE')) {
+      continue
+    }
+    if (upper.startsWith('DOMAIN_MIN')) {
+      const parts = line.split(/\s+/)
+      if (parts.length >= 4) {
+        const a = parseFloat(parts[1]), b = parseFloat(parts[2]), c = parseFloat(parts[3])
+        if (!Number.isNaN(a) && !Number.isNaN(b) && !Number.isNaN(c)) domainMin = [a, b, c]
+      }
+      continue
+    }
+    if (upper.startsWith('DOMAIN_MAX')) {
+      const parts = line.split(/\s+/)
+      if (parts.length >= 4) {
+        const a = parseFloat(parts[1]), b = parseFloat(parts[2]), c = parseFloat(parts[3])
+        if (!Number.isNaN(a) && !Number.isNaN(b) && !Number.isNaN(c)) domainMax = [a, b, c]
+      }
       continue
     }
     if (upper.startsWith('LUT_3D_SIZE')) {
@@ -64,7 +84,7 @@ export function parseCubeLut(cubeText: string): ParsedCubeLut {
     }
   }
 
-  return { size, width, height, data }
+  return { size, width, height, data, domainMin, domainMax }
 }
 
 const VERT_SRC = `
@@ -87,10 +107,14 @@ uniform vec2 uTexelSize;
 uniform float uUseLut;
 uniform float uLutSize;
 uniform float uLutIntensity;
+uniform vec3 uLutDomainMin;
+uniform vec3 uLutDomainMax;
+uniform float uHdrToneMap; // 0=none, 1=hlg_to_709, 2=pq_to_709
 uniform float uBrightness;
 uniform float uContrast;
 uniform float uSaturation;
 uniform float uTemperature;
+uniform float uTint;
 uniform float uHighlights;
 uniform float uShadows;
 uniform float uSharpness;
@@ -112,6 +136,7 @@ uniform float uMaskSize;
 uniform float uMaskAngle;
 uniform float uMaskFeather;
 uniform float uMaskInvert;
+uniform vec2 uMaskAspect;
 
 // Real-time Chroma Key (Green/Blue Screen)
 uniform float uChromaEnabled;
@@ -124,10 +149,14 @@ uniform float uBeautySmooth;
 uniform float uBeautyWhiten;
 uniform float uBeautyRosy;
 uniform float uAlphaPacked;
-// 4-point Luma Tone Curve sampled at x = 0.0, 0.333, 0.667, 1.0
+// 4-point Master & RGB Tone Curves sampled at x = 0.0, 0.333, 0.667, 1.0
 uniform vec4 uToneCurve;
 uniform float uHasToneCurve;
-// 3-Way Color Wheels (Shadows / Midtones / Highlights RGB shifts)
+uniform vec4 uToneCurveR;
+uniform vec4 uToneCurveG;
+uniform vec4 uToneCurveB;
+uniform float uHasRgbCurves;
+// 3-Way Color Wheels (Shadows / Midtones / Highlights RGB + Lift/Gamma/Gain Y)
 uniform vec3 uWheelShadows;
 uniform vec3 uWheelMids;
 uniform vec3 uWheelHighs;
@@ -137,22 +166,62 @@ uniform vec4 uCropRect;
 uniform float uSplitCompare;
 uniform float uSplitPos;
 
-float evalToneCurve(float x) {
+float evalCurve4(vec4 c, float x) {
   float cx = clamp(x, 0.0, 1.0);
   if (cx < 0.3333) {
-    return mix(uToneCurve.x, uToneCurve.y, cx * 3.0);
+    return mix(c.x, c.y, cx * 3.0);
   } else if (cx < 0.6667) {
-    return mix(uToneCurve.y, uToneCurve.z, (cx - 0.3333) * 3.0);
+    return mix(c.y, c.z, (cx - 0.3333) * 3.0);
   }
-  return mix(uToneCurve.z, uToneCurve.w, (cx - 0.6667) * 3.0);
+  return mix(c.z, c.w, (cx - 0.6667) * 3.0);
 }
 
-vec2 mapSampleUv(vec2 uv) {
-  vec2 cropped = vec2(
+vec3 applyHdrToneMap(vec3 rgb) {
+  vec3 x = clamp(rgb, 0.0, 1.0);
+  if (uHdrToneMap > 0.5 && uHdrToneMap < 1.5) {
+    // HLG -> Rec.709 (exact match with color_lut_baker.py)
+    vec3 lo = (x * x) / 3.0;
+    vec3 hi = (exp((x - vec3(0.55991073)) / 0.17883277) + vec3(0.28466892)) / 12.0;
+    vec3 lin = mix(hi, lo, step(x, vec3(0.5)));
+    vec3 mapped = clamp(lin / (vec3(0.62) + lin) * 1.18, 0.0, 1.0);
+    vec3 gLo = 4.5 * mapped;
+    vec3 gHi = 1.099 * pow(max(mapped, vec3(0.0001)), vec3(0.45)) - vec3(0.099);
+    return clamp(mix(gHi, gLo, step(mapped, vec3(0.018))), 0.0, 1.0);
+  }
+  if (uHdrToneMap >= 1.5) {
+    // PQ (ST.2084) -> Rec.709
+    float m1 = 2610.0 / 16384.0;
+    float m2 = 2523.0 / 32.0;
+    float c1 = 3424.0 / 4096.0;
+    float c2 = 2413.0 / 128.0;
+    float c3 = 2392.0 / 128.0;
+    vec3 xp = pow(max(x, vec3(0.00001)), vec3(1.0 / m2));
+    vec3 num = max(xp - vec3(c1), vec3(0.0));
+    vec3 den = max(vec3(c2) - c3 * xp, vec3(0.00001));
+    vec3 lin = pow(num / den, vec3(1.0 / m1)) * 100.0;
+    vec3 mapped = clamp((lin * (vec3(1.0) + lin / 16.0)) / (vec3(1.0) + lin), 0.0, 1.0);
+    vec3 gLo = 4.5 * mapped;
+    vec3 gHi = 1.099 * pow(max(mapped, vec3(0.0001)), vec3(0.45)) - vec3(0.099);
+    return clamp(mix(gHi, gLo, step(mapped, vec3(0.018))), 0.0, 1.0);
+  }
+  return x;
+}
+
+vec2 mapCroppedUv(vec2 uv) {
+  return vec2(
     mix(uCropRect.x, 1.0 - uCropRect.z, uv.x),
     mix(uCropRect.y, 1.0 - uCropRect.w, uv.y)
   );
+}
+
+vec2 mapSampleUv(vec2 uv) {
+  vec2 cropped = mapCroppedUv(uv);
   return uAlphaPacked > 0.5 ? vec2(cropped.x, cropped.y * 0.5) : cropped;
+}
+
+vec2 mapAlphaUv(vec2 uv) {
+  vec2 cropped = mapCroppedUv(uv);
+  return vec2(cropped.x, 0.5 + cropped.y * 0.5);
 }
 
 float skinMask(vec3 rgb) {
@@ -166,7 +235,8 @@ float skinMask(vec3 rgb) {
   return clamp(mCb * mCr * mL, 0.0, 1.0);
 }
 
-vec3 sample3DLut(vec3 col) {
+vec3 sample3DLut(vec3 rawCol) {
+  vec3 col = clamp((rawCol - uLutDomainMin) / max(uLutDomainMax - uLutDomainMin, vec3(0.0001)), 0.0, 1.0);
   float sliceSize = 1.0 / uLutSize;
   float slicePixelSize = sliceSize / uLutSize;
   float sliceInnerSize = slicePixelSize * (uLutSize - 1.0);
@@ -244,7 +314,7 @@ vec3 applyHsl(vec3 rgb) {
 
 float computeMaskAlpha(vec2 uv) {
   if (uMaskType < 0.5) return 1.0;
-  vec2 p = uv - uMaskCenter;
+  vec2 p = (uv - uMaskCenter) * uMaskAspect;
   float rad = radians(uMaskAngle);
   float ca = cos(rad), sa = sin(rad);
   vec2 r = vec2(p.x * ca - p.y * sa, p.x * sa + p.y * ca);
@@ -255,11 +325,11 @@ float computeMaskAlpha(vec2 uv) {
     // linear
     a = smoothstep(-f, f, r.y + (uMaskSize - 0.5));
   } else if (uMaskType < 2.5) {
-    // circle
+    // aspect-correct circle
     float d = length(r);
     a = 1.0 - smoothstep(uMaskSize * 0.5 - f, uMaskSize * 0.5 + f, d);
   } else if (uMaskType < 3.5) {
-    // rect
+    // aspect-correct rotated rect
     vec2 d = abs(r) - vec2(uMaskSize * 0.5);
     float dist = max(d.x, d.y);
     a = 1.0 - smoothstep(-f, f, dist);
@@ -279,8 +349,14 @@ void main() {
   vec3 col = orig;
 
   // SVIP Wave-2: Real-time Edge-Preserving Bilateral Skin Smoothing (9-tap)
+  // Evaluate skin mask post-LUT when a Log LUT is active so flat D-Log M faces still get detected!
   if (uBeautySmooth > 0.01) {
-    float sm = skinMask(col);
+    vec3 skinProbe = col;
+    if (uHdrToneMap > 0.5) skinProbe = applyHdrToneMap(skinProbe);
+    if (uUseLut > 0.5 && uLutIntensity > 0.001) {
+      skinProbe = mix(skinProbe, sample3DLut(clamp(skinProbe, 0.0, 1.0)), uLutIntensity);
+    }
+    float sm = skinMask(skinProbe);
     if (sm > 0.01) {
       vec3 sum = col;
       float wSum = 1.0;
@@ -339,6 +415,11 @@ void main() {
     col = clamp(col + (col - blur) * (uSharpness * 1.35), 0.0, 1.0);
   }
 
+  // Optional HDR (HLG/PQ) -> Rec.709 tone mapping
+  if (uHdrToneMap > 0.5) {
+    col = applyHdrToneMap(col);
+  }
+
   // 3D LUT with intensity blend
   if (uUseLut > 0.5 && uLutIntensity > 0.001) {
     vec3 lutCol = sample3DLut(clamp(col, 0.0, 1.0));
@@ -355,19 +436,28 @@ void main() {
     float hw = pow(lum0, 2.2);
     col += vec3(uHighlights * 0.25 * hw);
   }
+  col = clamp(col, 0.0, 1.0);
 
-  // Interactive 4-point Tone Curve (Luma / RGB curve)
+  // Interactive Master & Per-Channel RGB Tone Curves
   if (uHasToneCurve > 0.5) {
-    col = vec3(evalToneCurve(col.r), evalToneCurve(col.g), evalToneCurve(col.b));
+    col = vec3(evalCurve4(uToneCurve, col.r), evalCurve4(uToneCurve, col.g), evalCurve4(uToneCurve, col.b));
+  }
+  if (uHasRgbCurves > 0.5) {
+    col = vec3(evalCurve4(uToneCurveR, col.r), evalCurve4(uToneCurveG, col.g), evalCurve4(uToneCurveB, col.b));
   }
 
-  // Brightness / Contrast / Saturation / Temperature
+  // Brightness / Contrast / Saturation / Temperature / Tint
   col = col + vec3(uBrightness);
   col = (col - 0.5) * uContrast + 0.5;
   float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
   col = mix(vec3(luma), col, uSaturation);
   col.r *= (1.0 + uTemperature * 0.14);
   col.b *= (1.0 - uTemperature * 0.14);
+  if (abs(uTint) > 0.005) {
+    col.g *= (1.0 - uTint * 0.12);
+    col.r *= (1.0 + uTint * 0.06);
+    col.b *= (1.0 + uTint * 0.06);
+  }
   col = clamp(col, 0.0, 1.0);
 
   // 6-channel HSL selective grading
@@ -432,7 +522,7 @@ void main() {
   // Alpha from Packed AI Matting + Mask + Chroma Key
   float alpha = computeMaskAlpha(vUv);
   if (uAlphaPacked > 0.5) {
-    float packedA = texture2D(uVideoTex, vec2(vUv.x, 0.5 + vUv.y * 0.5)).r;
+    float packedA = texture2D(uVideoTex, mapAlphaUv(vUv)).r;
     alpha *= smoothstep(0.02, 0.98, packedA);
   }
   if (uChromaEnabled > 0.5 && uAlphaPacked < 0.5) {
@@ -496,6 +586,8 @@ export class WebGLLutRenderer {
   private videoTex: WebGLTexture | null = null
   private lutTex: WebGLTexture | null = null
   private lutSize = 0
+  private lutDomainMin: [number, number, number] = [0, 0, 0]
+  private lutDomainMax: [number, number, number] = [1, 1, 1]
   private currentLutId: string | null = null
   private uniforms: Record<string, WebGLUniformLocation | null> = {}
 
@@ -563,14 +655,14 @@ export class WebGLLutRenderer {
 
     const uNames = [
       'uVideoTex', 'uLutTex', 'uTexelSize',
-      'uUseLut', 'uLutSize', 'uLutIntensity',
-      'uBrightness', 'uContrast', 'uSaturation', 'uTemperature',
+      'uUseLut', 'uLutSize', 'uLutIntensity', 'uLutDomainMin', 'uLutDomainMax', 'uHdrToneMap',
+      'uBrightness', 'uContrast', 'uSaturation', 'uTemperature', 'uTint',
       'uHighlights', 'uShadows', 'uSharpness', 'uVignette', 'uFilterPreset',
       'uHsl0', 'uHsl1', 'uHsl2', 'uHsl3', 'uHsl4', 'uHsl5',
-      'uMaskType', 'uMaskCenter', 'uMaskSize', 'uMaskAngle', 'uMaskFeather', 'uMaskInvert',
+      'uMaskType', 'uMaskCenter', 'uMaskSize', 'uMaskAngle', 'uMaskFeather', 'uMaskInvert', 'uMaskAspect',
       'uChromaEnabled', 'uChromaColor', 'uChromaSim', 'uChromaSmooth',
       'uBeautySmooth', 'uBeautyWhiten', 'uBeautyRosy', 'uAlphaPacked',
-      'uToneCurve', 'uHasToneCurve',
+      'uToneCurve', 'uHasToneCurve', 'uToneCurveR', 'uToneCurveG', 'uToneCurveB', 'uHasRgbCurves',
       'uWheelShadows', 'uWheelMids', 'uWheelHighs', 'uCropRect',
       'uSplitCompare', 'uSplitPos',
     ]
@@ -597,9 +689,13 @@ export class WebGLLutRenderer {
     this.currentLutId = lutId
     if (!parsed) {
       this.lutSize = 0
+      this.lutDomainMin = [0, 0, 0]
+      this.lutDomainMax = [1, 1, 1]
       return
     }
     this.lutSize = parsed.size
+    this.lutDomainMin = parsed.domainMin || [0, 0, 0]
+    this.lutDomainMax = parsed.domainMax || [1, 1, 1]
     const gl = this.gl
     gl.activeTexture(gl.TEXTURE1)
     gl.bindTexture(gl.TEXTURE_2D, this.lutTex)
@@ -632,13 +728,13 @@ export class WebGLLutRenderer {
       rawVh = source.videoHeight
     }
 
-    const cl = Math.max(0, Math.min(0.45, crop?.left ?? 0))
-    const ct = Math.max(0, Math.min(0.45, crop?.top ?? 0))
-    const cr = Math.max(0, Math.min(0.45, crop?.right ?? 0))
-    const cb = Math.max(0, Math.min(0.45, crop?.bottom ?? 0))
+    const cropL = Math.max(0, Math.min(0.45, crop?.left ?? 0))
+    const cropT = Math.max(0, Math.min(0.45, crop?.top ?? 0))
+    const cropR = Math.max(0, Math.min(0.45, crop?.right ?? 0))
+    const cropB = Math.max(0, Math.min(0.45, crop?.bottom ?? 0))
     const fullVh = alphaPacked ? Math.max(2, Math.floor(rawVh / 2)) : rawVh
-    const cw = Math.max(16, Math.round(vw * Math.max(0.1, 1 - cl - cr)))
-    const ch = Math.max(16, Math.round(fullVh * Math.max(0.1, 1 - ct - cb)))
+    const cw = Math.max(16, Math.round(vw * Math.max(0.1, 1 - cropL - cropR)))
+    const ch = Math.max(16, Math.round(fullVh * Math.max(0.1, 1 - cropT - cropB)))
     // Cap internal WebGL canvas dimensions to 1920 for smooth 60fps even on 4096x3072 camera photos
     const scaleDown = Math.max(cw, ch) > 1920 ? 1920 / Math.max(cw, ch) : 1
     const outW = Math.max(16, Math.round(cw * scaleDown))
@@ -660,15 +756,20 @@ export class WebGLLutRenderer {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source)
 
     const useLut = !globalLutBypass && color.lut_enabled && this.lutSize > 1 ? 1.0 : 0.0
+    const hdrMode = color.hdr_tone_map === 'hlg_to_709' ? 1.0 : color.hdr_tone_map === 'pq_to_709' ? 2.0 : 0.0
     gl.uniform2f(this.uniforms.uTexelSize, 1.0 / vw, 1.0 / fullVh)
-    gl.uniform4f(this.uniforms.uCropRect, cl, ct, cr, cb)
+    gl.uniform4f(this.uniforms.uCropRect, cropL, cropT, cropR, cropB)
     gl.uniform1f(this.uniforms.uUseLut, useLut)
     gl.uniform1f(this.uniforms.uLutSize, Math.max(2, this.lutSize))
     gl.uniform1f(this.uniforms.uLutIntensity, color.lut_intensity)
+    gl.uniform3f(this.uniforms.uLutDomainMin, this.lutDomainMin[0], this.lutDomainMin[1], this.lutDomainMin[2])
+    gl.uniform3f(this.uniforms.uLutDomainMax, this.lutDomainMax[0], this.lutDomainMax[1], this.lutDomainMax[2])
+    gl.uniform1f(this.uniforms.uHdrToneMap, hdrMode)
     gl.uniform1f(this.uniforms.uBrightness, color.brightness)
     gl.uniform1f(this.uniforms.uContrast, color.contrast + (color.enhance_quality ? 0.06 : 0))
     gl.uniform1f(this.uniforms.uSaturation, color.saturation)
     gl.uniform1f(this.uniforms.uTemperature, color.temperature)
+    gl.uniform1f(this.uniforms.uTint, color.tint ?? 0)
     gl.uniform1f(this.uniforms.uHighlights, color.highlights ?? 0)
     gl.uniform1f(this.uniforms.uShadows, color.shadows ?? 0)
     gl.uniform1f(this.uniforms.uSharpness, Math.max(color.sharpness ?? 0, color.enhance_quality ? 0.55 : 0))
@@ -682,12 +783,14 @@ export class WebGLLutRenderer {
     })
 
     const mType = MASK_MAP[mask?.type || 'none'] ?? 0
+    const minDim = Math.max(1, Math.min(outW, outH))
     gl.uniform1f(this.uniforms.uMaskType, mType)
     gl.uniform2f(this.uniforms.uMaskCenter, mask?.center_x ?? 0.5, mask?.center_y ?? 0.5)
     gl.uniform1f(this.uniforms.uMaskSize, mask?.size ?? 0.55)
     gl.uniform1f(this.uniforms.uMaskAngle, mask?.angle ?? 0)
     gl.uniform1f(this.uniforms.uMaskFeather, mask?.feather ?? 0.08)
     gl.uniform1f(this.uniforms.uMaskInvert, mask?.invert ? 1.0 : 0.0)
+    gl.uniform2f(this.uniforms.uMaskAspect, outW / minDim, outH / minDim)
 
     const ckOn = chromaKey?.enabled ? 1.0 : 0.0
     const [cr, cg, cb] = hexToRgb01(chromaKey?.color || '#00B140')
@@ -701,44 +804,72 @@ export class WebGLLutRenderer {
     gl.uniform1f(this.uniforms.uBeautyRosy, color.beauty_rosy ?? 0)
     gl.uniform1f(this.uniforms.uAlphaPacked, alphaPacked ? 1.0 : 0.0)
 
-    const tc = color.tone_curve
-    if (tc && tc.length >= 2) {
-      const pts = [...tc].sort((a, b) => a.x - b.x)
-      const sampleTc = (ux: number) => {
-        if (ux <= pts[0].x) return pts[0].y
-        if (ux >= pts[pts.length - 1].x) return pts[pts.length - 1].y
-        for (let i = 0; i < pts.length - 1; i++) {
-          if (ux >= pts[i].x && ux <= pts[i + 1].x) {
-            const t = (ux - pts[i].x) / Math.max(1e-4, pts[i + 1].x - pts[i].x)
-            return pts[i].y + (pts[i + 1].y - pts[i].y) * t
+    const sampleCurve4 = (pts: Array<{ x: number; y: number }> | undefined): [number, number, number, number] => {
+      if (!pts || pts.length < 2) return [0, 0.3333, 0.6667, 1]
+      const sorted = [...pts].sort((a, b) => a.x - b.x)
+      const at = (ux: number) => {
+        if (ux <= sorted[0].x) return sorted[0].y
+        if (ux >= sorted[sorted.length - 1].x) return sorted[sorted.length - 1].y
+        for (let i = 0; i < sorted.length - 1; i++) {
+          if (ux >= sorted[i].x && ux <= sorted[i + 1].x) {
+            const t = (ux - sorted[i].x) / Math.max(1e-4, sorted[i + 1].x - sorted[i].x)
+            return sorted[i].y + (sorted[i + 1].y - sorted[i].y) * t
           }
         }
         return ux
       }
-      gl.uniform4f(this.uniforms.uToneCurve, sampleTc(0), sampleTc(0.3333), sampleTc(0.6667), sampleTc(1))
+      return [at(0), at(0.3333), at(0.6667), at(1)]
+    }
+
+    const tc = color.tone_curve
+    if (tc && tc.length >= 2) {
+      const [c0, c1, c2, c3] = sampleCurve4(tc)
+      gl.uniform4f(this.uniforms.uToneCurve, c0, c1, c2, c3)
       gl.uniform1f(this.uniforms.uHasToneCurve, 1.0)
     } else {
       gl.uniform4f(this.uniforms.uToneCurve, 0, 0.3333, 0.6667, 1)
       gl.uniform1f(this.uniforms.uHasToneCurve, 0.0)
     }
 
+    const hasRgb =
+      (color.tone_curve_r && color.tone_curve_r.length >= 2) ||
+      (color.tone_curve_g && color.tone_curve_g.length >= 2) ||
+      (color.tone_curve_b && color.tone_curve_b.length >= 2)
+    if (hasRgb) {
+      const [r0, r1, r2, r3] = sampleCurve4(color.tone_curve_r)
+      const [g0, g1, g2, g3] = sampleCurve4(color.tone_curve_g)
+      const [b0, b1, b2, b3] = sampleCurve4(color.tone_curve_b)
+      gl.uniform4f(this.uniforms.uToneCurveR, r0, r1, r2, r3)
+      gl.uniform4f(this.uniforms.uToneCurveG, g0, g1, g2, g3)
+      gl.uniform4f(this.uniforms.uToneCurveB, b0, b1, b2, b3)
+      gl.uniform1f(this.uniforms.uHasRgbCurves, 1.0)
+    } else {
+      gl.uniform4f(this.uniforms.uToneCurveR, 0, 0.3333, 0.6667, 1)
+      gl.uniform4f(this.uniforms.uToneCurveG, 0, 0.3333, 0.6667, 1)
+      gl.uniform4f(this.uniforms.uToneCurveB, 0, 0.3333, 0.6667, 1)
+      gl.uniform1f(this.uniforms.uHasRgbCurves, 0.0)
+    }
+
+    const wsy = color.wheel_shadows_y ?? 0
+    const wmy = color.wheel_mids_y ?? 0
+    const why = color.wheel_highs_y ?? 0
     gl.uniform3f(
       this.uniforms.uWheelShadows,
-      color.wheel_shadows_r ?? 0,
-      color.wheel_shadows_g ?? 0,
-      color.wheel_shadows_b ?? 0,
+      (color.wheel_shadows_r ?? 0) + wsy,
+      (color.wheel_shadows_g ?? 0) + wsy,
+      (color.wheel_shadows_b ?? 0) + wsy,
     )
     gl.uniform3f(
       this.uniforms.uWheelMids,
-      color.wheel_mids_r ?? 0,
-      color.wheel_mids_g ?? 0,
-      color.wheel_mids_b ?? 0,
+      (color.wheel_mids_r ?? 0) + wmy,
+      (color.wheel_mids_g ?? 0) + wmy,
+      (color.wheel_mids_b ?? 0) + wmy,
     )
     gl.uniform3f(
       this.uniforms.uWheelHighs,
-      color.wheel_highs_r ?? 0,
-      color.wheel_highs_g ?? 0,
-      color.wheel_highs_b ?? 0,
+      (color.wheel_highs_r ?? 0) + why,
+      (color.wheel_highs_g ?? 0) + why,
+      (color.wheel_highs_b ?? 0) + why,
     )
 
     gl.uniform1f(this.uniforms.uSplitCompare, splitCompare ? 1.0 : 0.0)

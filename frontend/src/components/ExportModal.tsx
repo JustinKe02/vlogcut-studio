@@ -1,38 +1,66 @@
 import React, { useEffect, useState } from 'react'
-import { CheckCircle2, Clapperboard, Download, ExternalLink, Film, FolderOpen, Loader2, X } from 'lucide-react'
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Clapperboard,
+  Download,
+  ExternalLink,
+  Film,
+  FolderOpen,
+  Layers,
+  Loader2,
+  X,
+} from 'lucide-react'
 import { api } from '../api/client'
 import { useEditorStore } from '../store/editorStore'
-import { isTauriDesktop, launchJianyingApp, resolveApiUrl, revealInExplorer } from '../utils/nativeBridge'
+import {
+  isTauriDesktop,
+  launchJianyingApp,
+  pickNativeFiles,
+  resolveApiUrl,
+  revealInExplorer,
+} from '../utils/nativeBridge'
+
+function clampExportFps(raw?: number): 24 | 30 | 60 {
+  if (!raw) return 60
+  if (raw <= 25) return 24
+  if (raw <= 40) return 30
+  return 60
+}
 
 export const ExportModal: React.FC = () => {
-  const {
-    project,
-    systemInfo,
-    tasks,
-    timelineIn,
-    timelineOut,
-    exportModalOpen,
-    setExportModalOpen,
-    pushTaskUpdate,
-    showToast,
-  } = useEditorStore()
+  const project = useEditorStore((s) => s.project)
+  const systemInfo = useEditorStore((s) => s.systemInfo)
+  const tasks = useEditorStore((s) => s.tasks)
+  const timelineIn = useEditorStore((s) => s.timelineIn)
+  const timelineOut = useEditorStore((s) => s.timelineOut)
+  const exportModalOpen = useEditorStore((s) => s.exportModalOpen)
+  const exportModalTab = useEditorStore((s) => s.exportModalTab)
+  const setExportModalOpen = useEditorStore((s) => s.setExportModalOpen)
+  const flushPendingSave = useEditorStore((s) => s.flushPendingSave)
+  const pushTaskUpdate = useEditorStore((s) => s.pushTaskUpdate)
+  const showToast = useEditorStore((s) => s.showToast)
 
-  const [tab, setTab] = useState<'jianying' | 'mp4'>('mp4')
+  const [tab, setTab] = useState<'jianying' | 'mp4'>(exportModalTab || 'mp4')
 
   // Jianying Draft export options
   const [draftName, setDraftName] = useState('')
   const [draftDir, setDraftDir] = useState('')
   const [logMode, setLogMode] = useState<'raw_log' | 'lut_baked'>('raw_log')
   const [jySubs, setJySubs] = useState(true)
+  const [registerInJianying, setRegisterInJianying] = useState(true)
 
-  // Direct export options (MP4 / MP3 / WAV / GIF + I/O Range!)
+  // Direct export options (MP4 / MP3 / WAV / GIF + I/O Range + Codec/Audio/OutputDir)
   const [mp4Name, setMp4Name] = useState('')
+  const [outputDir, setOutputDir] = useState('')
   const [exportFormat, setExportFormat] = useState<'mp4' | 'mp3' | 'wav' | 'gif'>('mp4')
   const [exportIoOnly, setExportIoOnly] = useState(false)
   const [resolution, setResolution] = useState<'1080p' | '4k' | '720p'>('1080p')
   const [fps, setFps] = useState<24 | 30 | 60>(60)
   const [quality, setQuality] = useState<'high' | 'medium' | 'low'>('high')
   const [bitDepth, setBitDepth] = useState<8 | 10>(8)
+  const [codec, setCodec] = useState<'auto' | 'h264' | 'hevc' | 'prores'>('auto')
+  const [audioBitrate, setAudioBitrate] = useState<'128k' | '192k' | '256k' | '320k'>('256k')
   const [burnSubtitles, setBurnSubtitles] = useState(true)
   const [exportSrt, setExportSrt] = useState(true)
   const [useHwAccel, setUseHwAccel] = useState(true)
@@ -41,27 +69,45 @@ export const ExportModal: React.FC = () => {
 
   useEffect(() => {
     if (exportModalOpen && project) {
+      setTab(exportModalTab || 'mp4')
       setDraftName(project.name)
       setMp4Name(project.name)
+      setFps(clampExportFps(project.fps))
       if (systemInfo?.jianying_draft_dir && !draftDir) {
         setDraftDir(systemInfo.jianying_draft_dir)
       }
       setActiveTaskId(null)
     }
-  }, [exportModalOpen, project, systemInfo, draftDir])
+  }, [exportModalOpen, exportModalTab, project?.id, systemInfo?.jianying_draft_dir])
 
   if (!exportModalOpen || !project) return null
 
   const activeTask = activeTaskId ? tasks.find((t) => t.id === activeTaskId) ?? null : null
+  const isTaskBusy = activeTask?.status === 'running' || activeTask?.status === 'queued'
+  const sequences = project.sequences || []
+  const gpuLabel = systemInfo?.gpu_name || 'GPU'
+
+  const handlePickOutputDir = async () => {
+    const picked = await pickNativeFiles({
+      title: '选择成片导出目录',
+      directory: true,
+      multiple: false,
+    })
+    if (picked && picked[0]) {
+      setOutputDir(picked[0])
+    }
+  }
 
   const handleExportJianying = async () => {
     try {
+      await flushPendingSave()
       const task = await api.exportJianying(project.id, {
         draft_name: draftName || project.name,
         draft_root_dir: draftDir || undefined,
         log_mode: logMode,
         include_subtitles: jySubs,
         export_srt_copy: true,
+        register_in_jianying: registerInJianying,
       })
       pushTaskUpdate(task)
       setActiveTaskId(task.id)
@@ -70,19 +116,41 @@ export const ExportModal: React.FC = () => {
     }
   }
 
+  const handleLaunchJianying = async () => {
+    try {
+      const res = await api.launchJianying()
+      showToast(res.message || '已启动剪映专业版', 'success')
+    } catch (e) {
+      if (isTauriDesktop()) {
+        try {
+          const msg = await launchJianyingApp()
+          showToast(msg, 'success')
+          return
+        } catch {
+          // fall through
+        }
+      }
+      showToast(`启动剪映失败: ${String(e)}`, 'error')
+    }
+  }
+
   const hasIoRange = timelineIn !== null && timelineOut !== null && timelineOut > timelineIn + 0.05
 
   const handleExportMp4 = async () => {
     try {
+      await flushPendingSave()
       const task = await api.exportMp4(project.id, {
         filename: mp4Name || project.name,
+        output_dir: outputDir.trim() || null,
         resolution,
         fps,
         quality,
-        bit_depth: bitDepth,
-        burn_subtitles: burnSubtitles,
+        bit_depth: codec === 'prores' ? 10 : bitDepth,
+        codec,
+        audio_bitrate: audioBitrate,
+        burn_subtitles: exportFormat === 'mp4' || exportFormat === 'gif' ? burnSubtitles : false,
         export_srt: exportSrt,
-        use_hw_accel: useHwAccel,
+        use_hw_accel: exportFormat === 'mp4' ? useHwAccel : false,
         export_format: exportFormat,
         range_start: exportIoOnly && hasIoRange ? timelineIn : null,
         range_end: exportIoOnly && hasIoRange ? timelineOut : null,
@@ -94,16 +162,53 @@ export const ExportModal: React.FC = () => {
     }
   }
 
+  const handleBatchExportSequences = async () => {
+    if (sequences.length <= 1) return
+    try {
+      await flushPendingSave()
+      const task = await api.exportBatchSequences(
+        project.id,
+        sequences.map((s) => s.id),
+        {
+          filename: mp4Name || project.name,
+          output_dir: outputDir.trim() || null,
+          resolution,
+          fps,
+          quality,
+          bit_depth: codec === 'prores' ? 10 : bitDepth,
+          codec,
+          audio_bitrate: audioBitrate,
+          burn_subtitles: exportFormat === 'mp4' || exportFormat === 'gif' ? burnSubtitles : false,
+          export_srt: exportSrt,
+          use_hw_accel: exportFormat === 'mp4' ? useHwAccel : false,
+          export_format: exportFormat,
+        },
+      )
+      pushTaskUpdate(task)
+      setActiveTaskId(task.id)
+      showToast(`已启动全部 ${sequences.length} 个序列批量导出队列`, 'info')
+    } catch (e) {
+      showToast(`批量导出序列失败: ${String(e)}`, 'error')
+    }
+  }
+
+  const resultWarnings = Array.isArray(activeTask?.result?.warnings)
+    ? (activeTask!.result!.warnings as string[])
+    : []
+  const batchOutputs = Array.isArray(activeTask?.result?.outputs)
+    ? (activeTask!.result!.outputs as Array<{ sequence_name?: string; mp4_path?: string; mp4_url?: string }>)
+    : []
+
   return (
     <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-      <div className="w-full max-w-xl bg-[#181A1F] border border-[#2D313B] rounded-xl shadow-2xl overflow-hidden">
+      <div className="w-full max-w-xl max-h-[90vh] bg-[#181A1F] border border-[#2D313B] rounded-xl shadow-2xl overflow-hidden flex flex-col">
         {/* Header */}
-        <div className="px-4 py-3 border-b border-[#262930] flex items-center justify-between">
+        <div className="px-4 py-3 border-b border-[#262930] flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2">
             <Download className="w-4 h-4 text-[#00D4DA]" />
             <span className="font-semibold text-sm text-white">导出工程</span>
             <span className="text-[11px] px-1.5 py-0.5 rounded bg-[#23262F] text-zinc-400">
-              {project.aspect_ratio}
+              {project.aspect_ratio} · {project.fps || 30}fps
             </span>
           </div>
           <button
@@ -114,8 +219,8 @@ export const ExportModal: React.FC = () => {
           </button>
         </div>
 
-        {/* Tab Selector (Direct Independent MP4 Export First, Jianying Optional) */}
-        <div className="p-3 pb-0 flex gap-2">
+        {/* Tab Selector */}
+        <div className="p-3 pb-0 flex gap-2 shrink-0">
           <button
             onClick={() => setTab('mp4')}
             className={`flex-1 py-2 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
@@ -125,7 +230,7 @@ export const ExportModal: React.FC = () => {
             }`}
           >
             <Film className="w-4 h-4" />
-            <span>直接导出 MP4 成片 / SRT</span>
+            <span>直接渲染导出（成片 / 音频 / 动图）</span>
           </button>
           <button
             onClick={() => setTab('jianying')}
@@ -136,12 +241,12 @@ export const ExportModal: React.FC = () => {
             }`}
           >
             <Clapperboard className="w-4 h-4" />
-            <span>导出剪映草稿（辅助路径）</span>
+            <span>一键导入剪映精剪</span>
           </button>
         </div>
 
         {/* Body */}
-        <div className="p-4 space-y-3.5">
+        <div className="p-4 space-y-3.5 overflow-y-auto flex-1">
           {tab === 'jianying' ? (
             <>
               <div>
@@ -165,7 +270,7 @@ export const ExportModal: React.FC = () => {
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-[11px] text-zinc-400">Action 5 Pro / 手机 Log 素材处理方式</label>
+                <label className="block text-[11px] text-zinc-400">Log / HDR 相机素材处理方式</label>
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     onClick={() => setLogMode('raw_log')}
@@ -190,16 +295,22 @@ export const ExportModal: React.FC = () => {
                   >
                     <div className="text-xs font-semibold text-zinc-100">10-bit 色彩预还原</div>
                     <div className="text-[10px] text-zinc-400 mt-0.5 leading-relaxed">
-                      仅将保留片段用 10-bit LUT 渲染成 Rec.709，进剪映画面直接正常色彩
+                      将保留片段烘焙 10-bit 3D LUT / 调色后导出为 Rec.709，进剪映即见成色
                     </div>
                   </button>
                 </div>
               </div>
 
               <div className="bg-[#121316] border border-[#262930] rounded-lg p-2.5 text-[11px] text-zinc-400 space-y-1">
-                <div className="text-zinc-200 font-medium">导出草稿将完整保留：</div>
-                <div>• 主轨切点、片段顺序与倍速 + V2 空镜轨</div>
-                <div>• <span className="text-cyan-300">A1 纯人声轨</span> 与 <span className="text-amber-300">A2 背景环境音轨</span> 双轨独立导入，进剪映可随时二次微调音量</div>
+                <div className="text-zinc-200 font-medium">导出草稿将完整保留（无缝进剪映精剪）：</div>
+                <div>
+                  • 主轨切点（含非磁吸间隙与复合片段展开）、倍速、转场、V2~V8 多视频轨 +{' '}
+                  <span className="text-[#00D4DA]">照片原生裁剪比例</span>
+                </div>
+                <div>
+                  • <span className="text-cyan-300">A1 纯人声轨</span> 与{' '}
+                  <span className="text-amber-300">A2 背景音轨</span> 及 A1~A8 独立音频轨，进剪映随时微调
+                </div>
                 <label className="flex items-center gap-2 pt-1 text-zinc-200 cursor-pointer">
                   <input
                     type="checkbox"
@@ -208,6 +319,15 @@ export const ExportModal: React.FC = () => {
                     className="accent-[#00D4DA]"
                   />
                   <span>同步导入可编辑原生文字字幕轨（并附带 .srt 文件）</span>
+                </label>
+                <label className="flex items-center gap-2 text-emerald-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={registerInJianying}
+                    onChange={(e) => setRegisterInJianying(e.target.checked)}
+                    className="accent-emerald-400"
+                  />
+                  <span>自动注册到剪映草稿首页并生成封面（打开剪映直接可见）</span>
                 </label>
               </div>
             </>
@@ -242,10 +362,41 @@ export const ExportModal: React.FC = () => {
                 </div>
               </div>
 
+              {/* Custom Output Directory */}
+              <div>
+                <label className="block text-[11px] text-zinc-400 mb-1">
+                  输出目录（留空则保存至当前工程 exports 文件夹）
+                </label>
+                <div className="flex gap-1.5">
+                  <input
+                    value={outputDir}
+                    onChange={(e) => setOutputDir(e.target.value)}
+                    placeholder={
+                      systemInfo?.projects_dir
+                        ? `${systemInfo.projects_dir}\\${project.id}\\exports`
+                        : '默认工程导出目录'
+                    }
+                    className="flex-1 bg-[#121316] border border-[#2D313B] focus:border-[#00D4DA] rounded-md px-2.5 py-1.5 text-[11px] font-mono text-zinc-200 outline-none"
+                  />
+                  {isTauriDesktop() && (
+                    <button
+                      onClick={handlePickOutputDir}
+                      className="px-2.5 py-1.5 rounded-md bg-[#23262F] hover:bg-[#2E323D] border border-[#323642] text-zinc-200 text-xs flex items-center gap-1 shrink-0"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      <span>选择目录</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
               {/* I/O Range Selection Toggle */}
               <div className="flex items-center justify-between px-2.5 py-1.5 rounded-md bg-[#121316] border border-[#262930] text-[11px]">
                 <span className="text-zinc-300">
-                  导出范围：{hasIoRange ? `已设 I/O 选区 (${timelineIn!.toFixed(1)}s → ${timelineOut!.toFixed(1)}s)` : '整条时间线（按 I / O 键可设选区）'}
+                  导出范围：
+                  {hasIoRange
+                    ? `已设 I/O 选区 (${timelineIn!.toFixed(1)}s → ${timelineOut!.toFixed(1)}s)`
+                    : '整条时间线（按 I / O 键可设选区）'}
                 </span>
                 {hasIoRange && (
                   <label className="flex items-center gap-1.5 text-amber-300 cursor-pointer">
@@ -261,80 +412,136 @@ export const ExportModal: React.FC = () => {
               </div>
 
               {exportFormat === 'mp4' ? (
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[11px] text-zinc-400 mb-1">分辨率（无水印）</label>
-                  <select
-                    value={resolution}
-                    onChange={(e) => setResolution(e.target.value as '1080p' | '4k' | '720p')}
-                    className="w-full bg-[#121316] border border-[#2D313B] rounded-md px-2 py-1.5 text-xs text-zinc-100"
-                  >
-                    <option value="1080p">1080P 高清（推荐）</option>
-                    <option value="4k">4K 超清 (SVIP 免费解锁)</option>
-                    <option value="720p">720P 极速预览版</option>
-                  </select>
-                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1">分辨率（无水印）</label>
+                    <select
+                      value={resolution}
+                      onChange={(e) => setResolution(e.target.value as '1080p' | '4k' | '720p')}
+                      className="w-full bg-[#121316] border border-[#2D313B] rounded-md px-2 py-1.5 text-xs text-zinc-100"
+                    >
+                      <option value="1080p">1080P 高清（推荐）</option>
+                      <option value="4k">4K 超清 (2160p)</option>
+                      <option value="720p">720P 极速预览版</option>
+                    </select>
+                  </div>
 
-                <div>
-                  <label className="block text-[11px] text-zinc-400 mb-1">帧率（支持 60fps）</label>
-                  <select
-                    value={fps}
-                    onChange={(e) => setFps(parseInt(e.target.value, 10) as 24 | 30 | 60)}
-                    className="w-full bg-[#121316] border border-[#2D313B] rounded-md px-2 py-1.5 text-xs text-zinc-100"
-                  >
-                    <option value={60}>60fps 丝滑高帧 (SVIP 免费)</option>
-                    <option value={30}>30fps 标准 Vlog</option>
-                    <option value={24}>24fps 电影感</option>
-                  </select>
-                </div>
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1">帧率</label>
+                    <select
+                      value={fps}
+                      onChange={(e) => setFps(parseInt(e.target.value, 10) as 24 | 30 | 60)}
+                      className="w-full bg-[#121316] border border-[#2D313B] rounded-md px-2 py-1.5 text-xs text-zinc-100"
+                    >
+                      <option value={60}>60fps 丝滑高帧</option>
+                      <option value={30}>30fps 标准 Vlog</option>
+                      <option value={24}>24fps 电影感</option>
+                    </select>
+                  </div>
 
-                <div>
-                  <label className="block text-[11px] text-zinc-400 mb-1">色彩位深</label>
-                  <select
-                    value={bitDepth}
-                    onChange={(e) => setBitDepth(parseInt(e.target.value, 10) as 8 | 10)}
-                    className="w-full bg-[#121316] border border-[#2D313B] rounded-md px-2 py-1.5 text-xs text-zinc-100"
-                  >
-                    <option value={8}>8-bit H.264（全平台兼容）</option>
-                    <option value={10}>10-bit HEVC（保留 Log 高动态）</option>
-                  </select>
-                </div>
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1">编码格式 (Codec)</label>
+                    <select
+                      value={codec}
+                      onChange={(e) => {
+                        const v = e.target.value as 'auto' | 'h264' | 'hevc' | 'prores'
+                        setCodec(v)
+                        if (v === 'prores') setBitDepth(10)
+                      }}
+                      className="w-full bg-[#121316] border border-[#2D313B] rounded-md px-2 py-1.5 text-xs text-zinc-100"
+                    >
+                      <option value="auto">自动（8-bit H.264 / 10-bit HEVC）</option>
+                      <option value="h264">H.264 (AVC 全平台通用)</option>
+                      <option value="hevc">H.265 (HEVC 高压缩/10-bit)</option>
+                      <option value="prores">Apple ProRes 422 HQ (.mov 10-bit 母版)</option>
+                    </select>
+                  </div>
 
-                <div>
-                  <label className="block text-[11px] text-zinc-400 mb-1">码率画质档位</label>
-                  <select
-                    value={quality}
-                    onChange={(e) => setQuality(e.target.value as 'high' | 'medium' | 'low')}
-                    className="w-full bg-[#121316] border border-[#2D313B] rounded-md px-2 py-1.5 text-xs text-zinc-100"
-                  >
-                    <option value="high">高码率母版画质 (CQ 17)</option>
-                    <option value="medium">标准均衡画质 (CQ 21)</option>
-                    <option value="low">轻量小体积 (CQ 26)</option>
-                  </select>
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1">色彩位深</label>
+                    <select
+                      value={codec === 'prores' ? 10 : bitDepth}
+                      disabled={codec === 'prores'}
+                      onChange={(e) => setBitDepth(parseInt(e.target.value, 10) as 8 | 10)}
+                      className="w-full bg-[#121316] border border-[#2D313B] disabled:opacity-60 rounded-md px-2 py-1.5 text-xs text-zinc-100"
+                    >
+                      <option value={8}>8-bit Rec.709（全平台兼容）</option>
+                      <option value={10}>10-bit 高色深（减少渐变断层）</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1">码率画质档位</label>
+                    <select
+                      value={quality}
+                      onChange={(e) => setQuality(e.target.value as 'high' | 'medium' | 'low')}
+                      className="w-full bg-[#121316] border border-[#2D313B] rounded-md px-2 py-1.5 text-xs text-zinc-100"
+                    >
+                      <option value="high">高码率母版画质 (CQ 17)</option>
+                      <option value="medium">标准均衡画质 (CQ 21)</option>
+                      <option value="low">轻量小体积 (CQ 26)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] text-zinc-400 mb-1">音频码率 (AAC)</label>
+                    <select
+                      value={audioBitrate}
+                      onChange={(e) =>
+                        setAudioBitrate(e.target.value as '128k' | '192k' | '256k' | '320k')
+                      }
+                      className="w-full bg-[#121316] border border-[#2D313B] rounded-md px-2 py-1.5 text-xs text-zinc-100"
+                    >
+                      <option value="320k">320 kbps 旗舰音质</option>
+                      <option value="256k">256 kbps 高保真（推荐）</option>
+                      <option value="192k">192 kbps 标准 Vlog</option>
+                      <option value="128k">128 kbps 轻量体积</option>
+                    </select>
+                  </div>
                 </div>
-              </div>
               ) : (
-                <div className="bg-[#121316] border border-[#262930] rounded-lg p-2.5 text-[11px] text-zinc-300">
-                  {exportFormat === 'mp3'
-                    ? '🎵 纯音频 MP3 (320kbps 高音质立体声，含人声/BGM 混音、变声、音量关键帧与响度标准化)'
-                    : exportFormat === 'wav'
-                      ? '🎼 无损母带 WAV (48kHz 16-bit PCM 立体声，适合播客与后期母带)'
-                      : '🖼️ 高清动图 GIF (15fps 640px 自适应调色板，含滤镜、字幕与贴纸)'}
+                <div className="space-y-2">
+                  <div className="bg-[#121316] border border-[#262930] rounded-lg p-2.5 text-[11px] text-zinc-300">
+                    {exportFormat === 'mp3'
+                      ? `🎵 纯音频极速导出 MP3 (${audioBitrate} 立体声，跳过视频解码，完整保留人声/BGM 混音、调音台声像、音量关键帧与响度标准化)`
+                      : exportFormat === 'wav'
+                        ? '🎼 无损母带极速导出 WAV (48kHz 16-bit PCM 立体声，适合播客与后期母带)'
+                        : '🖼️ 高清动图 GIF (15fps 640px 自适应调色板，含全链路调色、字幕与贴纸)'}
+                  </div>
+                  {exportFormat === 'mp3' && (
+                    <div>
+                      <label className="block text-[11px] text-zinc-400 mb-1">MP3 音频码率</label>
+                      <select
+                        value={audioBitrate}
+                        onChange={(e) =>
+                          setAudioBitrate(e.target.value as '128k' | '192k' | '256k' | '320k')
+                        }
+                        className="w-full bg-[#121316] border border-[#2D313B] rounded-md px-2 py-1.5 text-xs text-zinc-100"
+                      >
+                        <option value="320k">320 kbps 极高音质</option>
+                        <option value="256k">256 kbps 高音质</option>
+                        <option value="192k">192 kbps 标准</option>
+                        <option value="128k">128 kbps 轻量</option>
+                      </select>
+                    </div>
+                  )}
                 </div>
               )}
 
               <div className="space-y-2 text-xs text-zinc-300 pt-1">
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={burnSubtitles}
-                    onChange={(e) => setBurnSubtitles(e.target.checked)}
-                    className="accent-[#00D4DA]"
-                  />
-                  <span>
-                    将当前样式字幕烧录进视频画面（取消勾选可导出「无字幕干净底片」）
-                  </span>
-                </label>
+                {(exportFormat === 'mp4' || exportFormat === 'gif') && (
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={burnSubtitles}
+                      onChange={(e) => setBurnSubtitles(e.target.checked)}
+                      className="accent-[#00D4DA]"
+                    />
+                    <span>
+                      将当前样式字幕（含卡拉OK逐词高亮与双语样式）烧录进画面
+                    </span>
+                  </label>
+                )}
                 <label className="flex items-center gap-2 cursor-pointer">
                   <input
                     type="checkbox"
@@ -344,15 +551,17 @@ export const ExportModal: React.FC = () => {
                   />
                   <span>同时输出外挂 .srt 字幕文件</span>
                 </label>
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={useHwAccel}
-                    onChange={(e) => setUseHwAccel(e.target.checked)}
-                    className="accent-[#00D4DA]"
-                  />
-                  <span>使用 RTX 4060 NVENC 硬件加速编码</span>
-                </label>
+                {exportFormat === 'mp4' && codec !== 'prores' && (
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={useHwAccel}
+                      onChange={(e) => setUseHwAccel(e.target.checked)}
+                      className="accent-[#00D4DA]"
+                    />
+                    <span>使用 {gpuLabel} NVENC 硬件加速编码</span>
+                  </label>
+                )}
               </div>
             </>
           )}
@@ -364,7 +573,7 @@ export const ExportModal: React.FC = () => {
                 <span className="flex items-center gap-1.5 font-medium text-zinc-100">
                   {activeTask.status === 'done' ? (
                     <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                  ) : activeTask.status === 'running' || activeTask.status === 'queued' ? (
+                  ) : isTaskBusy ? (
                     <Loader2 className="w-4 h-4 animate-spin text-[#00D4DA]" />
                   ) : null}
                   {activeTask.message || activeTask.title}
@@ -396,30 +605,71 @@ export const ExportModal: React.FC = () => {
                       输出文件: {activeTask.result.mp4_path}
                     </div>
                   )}
+                  {batchOutputs.length > 0 && (
+                    <div className="space-y-1 pt-1">
+                      <div className="text-zinc-200 font-medium">
+                        已批量导出 {batchOutputs.length} 个序列：
+                      </div>
+                      {batchOutputs.map((out, idx) => (
+                        <div
+                          key={idx}
+                          className="flex items-center justify-between gap-2 bg-[#181B22] rounded px-2 py-1 text-[10px]"
+                        >
+                          <span className="truncate text-zinc-300">
+                            {out.sequence_name || `序列 ${idx + 1}`}: {out.mp4_path}
+                          </span>
+                          {isTauriDesktop() && out.mp4_path ? (
+                            <button
+                              onClick={() => revealInExplorer(out.mp4_path!)}
+                              className="text-emerald-300 hover:underline shrink-0"
+                            >
+                              定位
+                            </button>
+                          ) : out.mp4_url ? (
+                            <a
+                              href={resolveApiUrl(out.mp4_url)}
+                              download
+                              className="text-emerald-300 hover:underline shrink-0"
+                            >
+                              下载
+                            </a>
+                          ) : null}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {resultWarnings.length > 0 && (
+                    <div className="bg-amber-500/10 border border-amber-500/35 rounded-md p-2 text-[10px] text-amber-200 space-y-1">
+                      <div className="flex items-center gap-1 font-semibold">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                        <span>剪映格式兼容提示 ({resultWarnings.length})</span>
+                      </div>
+                      <ul className="list-disc pl-4 space-y-0.5 text-amber-200/90">
+                        {resultWarnings.map((w, i) => (
+                          <li key={i}>{w}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                   <div className="flex flex-wrap gap-2 pt-1">
-                    {isTauriDesktop() && typeof activeTask.result.draft_dir === 'string' && (
+                    {typeof activeTask.result.draft_dir === 'string' && (
                       <>
                         <button
-                          onClick={async () => {
-                            try {
-                              const msg = await launchJianyingApp()
-                              showToast(msg, 'success')
-                            } catch (e) {
-                              showToast(String(e), 'error')
-                            }
-                          }}
+                          onClick={handleLaunchJianying}
                           className="px-2.5 py-1 rounded bg-[#00D4DA] text-[#090B0E] font-semibold flex items-center gap-1 hover:bg-[#22E5EA]"
                         >
                           <ExternalLink className="w-3 h-3" />
-                          <span>立即打开剪映查看草稿</span>
+                          <span>立即启动剪映精剪</span>
                         </button>
-                        <button
-                          onClick={() => revealInExplorer(String(activeTask.result?.draft_dir || ''))}
-                          className="px-2.5 py-1 rounded bg-[#232732] border border-[#363B4A] text-zinc-200 flex items-center gap-1 hover:bg-[#2D3240]"
-                        >
-                          <FolderOpen className="w-3 h-3" />
-                          <span>打开草稿目录</span>
-                        </button>
+                        {isTauriDesktop() && (
+                          <button
+                            onClick={() => revealInExplorer(String(activeTask.result?.draft_dir || ''))}
+                            className="px-2.5 py-1 rounded bg-[#232732] border border-[#363B4A] text-zinc-200 flex items-center gap-1 hover:bg-[#2D3240]"
+                          >
+                            <FolderOpen className="w-3 h-3" />
+                            <span>打开草稿目录</span>
+                          </button>
+                        )}
                       </>
                     )}
                     {isTauriDesktop() && typeof activeTask.result.mp4_path === 'string' && (
@@ -428,7 +678,7 @@ export const ExportModal: React.FC = () => {
                         className="px-2.5 py-1 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-200 flex items-center gap-1 hover:bg-emerald-500/30"
                       >
                         <FolderOpen className="w-3 h-3" />
-                        <span>在资源管理器中定位成片</span>
+                        <span>在资源管理器中定位文件</span>
                       </button>
                     )}
                     {!isTauriDesktop() && typeof activeTask.result.mp4_url === 'string' && (
@@ -437,7 +687,7 @@ export const ExportModal: React.FC = () => {
                         download
                         className="inline-block px-2.5 py-1 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-200 hover:bg-emerald-500/30"
                       >
-                        下载成片 MP4
+                        下载 {exportFormat === 'mp4' && codec === 'prores' ? 'MOV' : exportFormat.toUpperCase()} 文件
                       </a>
                     )}
                   </div>
@@ -454,36 +704,53 @@ export const ExportModal: React.FC = () => {
         </div>
 
         {/* Footer */}
-        <div className="px-4 py-3 border-t border-[#262930] bg-[#141519] flex items-center justify-end gap-2">
-          {(activeTask?.status === 'running' || activeTask?.status === 'queued') && (
+        <div className="px-4 py-3 border-t border-[#262930] bg-[#141519] flex items-center justify-between gap-2 shrink-0">
+          <div>
+            {tab === 'mp4' && sequences.length > 1 && (
+              <button
+                onClick={handleBatchExportSequences}
+                disabled={isTaskBusy}
+                className="px-2.5 py-1.5 rounded-md bg-violet-500/15 hover:bg-violet-500/25 border border-violet-500/40 disabled:opacity-50 text-violet-200 text-xs font-medium flex items-center gap-1.5 transition"
+                title="依次渲染并导出当前工程下的全部多序列"
+              >
+                <Layers className="w-3.5 h-3.5" />
+                <span>批量导出全部 {sequences.length} 个序列</span>
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            {isTaskBusy && activeTask && (
+              <button
+                onClick={async () => {
+                  try {
+                    const res = await api.cancelTask(activeTask.id)
+                    pushTaskUpdate(res)
+                    showToast('已取消导出任务（工程草稿不受影响）', 'info')
+                  } catch (e) {
+                    showToast(`取消失败: ${String(e)}`, 'error')
+                  }
+                }}
+                className="px-3 py-1.5 rounded-md bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-200 text-xs font-medium transition"
+              >
+                取消导出
+              </button>
+            )}
             <button
-              onClick={async () => {
-                try {
-                  const res = await api.cancelTask(activeTask.id)
-                  pushTaskUpdate(res)
-                  showToast('已取消导出任务（工程草稿不受影响）', 'info')
-                } catch (e) {
-                  showToast(`取消失败: ${String(e)}`, 'error')
-                }
-              }}
-              className="px-3 py-1.5 rounded-md bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-200 text-xs font-medium transition"
+              onClick={() => setExportModalOpen(false)}
+              className="px-3 py-1.5 rounded-md text-xs text-zinc-400 hover:text-white"
             >
-              取消导出
+              关闭
             </button>
-          )}
-          <button
-            onClick={() => setExportModalOpen(false)}
-            className="px-3 py-1.5 rounded-md text-xs text-zinc-400 hover:text-white"
-          >
-            关闭
-          </button>
-          <button
-            onClick={tab === 'jianying' ? handleExportJianying : handleExportMp4}
-            disabled={activeTask?.status === 'running' || activeTask?.status === 'queued'}
-            className="px-4 py-1.5 rounded-md bg-[#00D4DA] hover:bg-[#22E5EA] disabled:opacity-50 text-[#090B0E] font-semibold text-xs transition"
-          >
-            {tab === 'jianying' ? '立即生成剪映草稿' : '开始渲染导出 MP4'}
-          </button>
+            <button
+              onClick={tab === 'jianying' ? handleExportJianying : handleExportMp4}
+              disabled={isTaskBusy}
+              className="px-4 py-1.5 rounded-md bg-[#00D4DA] hover:bg-[#22E5EA] disabled:opacity-50 text-[#090B0E] font-semibold text-xs transition"
+            >
+              {tab === 'jianying'
+                ? '立即生成剪映草稿'
+                : `开始渲染导出 ${exportFormat === 'mp4' && codec === 'prores' ? 'MOV' : exportFormat.toUpperCase()}`}
+            </button>
+          </div>
         </div>
       </div>
     </div>

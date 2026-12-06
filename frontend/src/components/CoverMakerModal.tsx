@@ -1,11 +1,34 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { Download, FolderOpen, Image as ImageIcon, X } from 'lucide-react'
+import { Download, FolderOpen, Image as ImageIcon, Save, X } from 'lucide-react'
 import { api } from '../api/client'
 import { useEditorStore } from '../store/editorStore'
 import { isTauriDesktop, revealInExplorer } from '../utils/nativeBridge'
 
+function wrapCanvasText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
+  const rawLines = text.split(/\r?\n/)
+  const lines: string[] = []
+  for (const raw of rawLines) {
+    let cur = ''
+    for (const ch of Array.from(raw)) {
+      const next = cur + ch
+      if (ctx.measureText(next).width > maxWidth && cur.length > 0) {
+        lines.push(cur)
+        cur = ch
+      } else {
+        cur = next
+      }
+    }
+    if (cur) lines.push(cur)
+  }
+  return lines.length ? lines : ['']
+}
+
 export const CoverMakerModal: React.FC = () => {
-  const { project, coverModalOpen, coverFrameDataUrl, closeCoverMaker, showToast } = useEditorStore()
+  const project = useEditorStore((s) => s.project)
+  const coverModalOpen = useEditorStore((s) => s.coverModalOpen)
+  const coverFrameDataUrl = useEditorStore((s) => s.coverFrameDataUrl)
+  const closeCoverMaker = useEditorStore((s) => s.closeCoverMaker)
+  const showToast = useEditorStore((s) => s.showToast)
   const canvasRef = useRef<HTMLCanvasElement>(null)
 
   const [title, setTitle] = useState('')
@@ -20,10 +43,10 @@ export const CoverMakerModal: React.FC = () => {
   useEffect(() => {
     if (coverModalOpen && project) {
       setTitle(project.name || '我的日常 Vlog')
-      setSubtitle('Action 5 Pro · 本地剪辑')
+      setSubtitle('VlogCut Studio · 本地制作')
       setSavedPath(null)
     }
-  }, [coverModalOpen, project])
+  }, [coverModalOpen, project?.id])
 
   useEffect(() => {
     if (!coverModalOpen || !coverFrameDataUrl || !canvasRef.current) return
@@ -33,26 +56,26 @@ export const CoverMakerModal: React.FC = () => {
 
     const img = new Image()
     img.onload = () => {
-      const targetW = project?.aspect_ratio === '9:16' ? 1080 : 1920
-      const targetH = project?.aspect_ratio === '9:16' ? 1920 : 1080
+      const ar = project?.aspect_ratio || '16:9'
+      const targetW = ar === '9:16' ? 1080 : ar === '4:3' ? 1440 : 1920
+      const targetH = ar === '9:16' ? 1920 : 1080
       canvas.width = targetW
       canvas.height = targetH
 
       ctx.fillStyle = '#090B0E'
       ctx.fillRect(0, 0, targetW, targetH)
 
-      // Cover-fit image cleanly
       const scale = Math.max(targetW / img.width, targetH / img.height)
       const dw = img.width * scale
       const dh = img.height * scale
       ctx.drawImage(img, (targetW - dw) / 2, (targetH - dh) / 2, dw, dh)
 
       // Subtle bottom gradient scrim for legible Vlog cover typography
-      const grad = ctx.createLinearGradient(0, targetH * 0.45, 0, targetH)
+      const grad = ctx.createLinearGradient(0, targetH * 0.42, 0, targetH)
       grad.addColorStop(0, 'rgba(0,0,0,0)')
-      grad.addColorStop(1, 'rgba(0,0,0,0.72)')
+      grad.addColorStop(1, 'rgba(0,0,0,0.74)')
       ctx.fillStyle = grad
-      ctx.fillRect(0, targetH * 0.45, targetW, targetH * 0.55)
+      ctx.fillRect(0, targetH * 0.42, targetW, targetH * 0.58)
 
       // Top-left corner badge
       if (badge.trim()) {
@@ -69,7 +92,7 @@ export const CoverMakerModal: React.FC = () => {
         ctx.restore()
       }
 
-      // Main Cover Title
+      // Main Cover Title with automatic multi-line wrapping
       if (title.trim()) {
         ctx.save()
         ctx.textAlign = 'center'
@@ -78,17 +101,27 @@ export const CoverMakerModal: React.FC = () => {
         ctx.lineWidth = Math.max(8, fontSize * 0.14)
         ctx.strokeStyle = 'rgba(0,0,0,0.88)'
         ctx.lineJoin = 'round'
-        const ty = targetH * posY
-        ctx.strokeText(title.trim(), targetW / 2, ty)
-        ctx.fillStyle = titleColor
-        ctx.fillText(title.trim(), targetW / 2, ty)
+
+        const maxTextW = targetW * 0.88
+        const lines = wrapCanvasText(ctx, title.trim(), maxTextW)
+        const lineH = fontSize * 1.18
+        const baseY = targetH * posY - ((lines.length - 1) * lineH) / 2
+
+        lines.forEach((ln, idx) => {
+          const ly = baseY + idx * lineH
+          ctx.strokeText(ln, targetW / 2, ly)
+          ctx.fillStyle = titleColor
+          ctx.fillText(ln, targetW / 2, ly)
+        })
 
         if (subtitle.trim()) {
-          ctx.font = `600 ${Math.round(fontSize * 0.42)}px "Microsoft YaHei", sans-serif`
+          const subSize = Math.round(fontSize * 0.42)
+          ctx.font = `600 ${subSize}px "Microsoft YaHei", sans-serif`
           ctx.lineWidth = 5
-          ctx.strokeText(subtitle.trim(), targetW / 2, ty + fontSize * 0.78)
+          const subY = baseY + (lines.length - 1) * lineH + fontSize * 0.78
+          ctx.strokeText(subtitle.trim(), targetW / 2, subY)
           ctx.fillStyle = '#FFFFFF'
-          ctx.fillText(subtitle.trim(), targetW / 2, ty + fontSize * 0.78)
+          ctx.fillText(subtitle.trim(), targetW / 2, subY)
         }
         ctx.restore()
       }
@@ -105,12 +138,20 @@ export const CoverMakerModal: React.FC = () => {
       const dataUrl = canvasRef.current.toDataURL('image/png')
       const res = await api.saveCoverImage(project.id, dataUrl)
       setSavedPath(res.cover_path)
-      showToast('封面图已保存到工程 exports 目录！', 'success')
+      showToast('高清封面图已保存到工程 exports 目录！', 'success')
     } catch (e) {
       showToast(`保存封面失败: ${String(e)}`, 'error')
     } finally {
       setSaving(false)
     }
+  }
+
+  const handleBrowserDownload = () => {
+    if (!canvasRef.current) return
+    const a = document.createElement('a')
+    a.href = canvasRef.current.toDataURL('image/png')
+    a.download = `${(project.name || 'Vlog_Cover').replace(/[\\/:*?"<>|]+/g, '_')}_Cover.png`
+    a.click()
   }
 
   return (
@@ -119,7 +160,9 @@ export const CoverMakerModal: React.FC = () => {
         <div className="px-4 py-3 border-b border-[#262930] flex items-center justify-between">
           <div className="flex items-center gap-2">
             <ImageIcon className="w-4 h-4 text-[#00D4DA]" />
-            <span className="font-semibold text-sm text-white">Vlog 封面制作器（从当前 LUT 画面选帧）</span>
+            <span className="font-semibold text-sm text-white">
+              Vlog 封面制作器（{project.aspect_ratio} 全画面合成帧）
+            </span>
           </div>
           <button onClick={closeCoverMaker} className="p-1 rounded hover:bg-[#262A33] text-zinc-400 hover:text-white">
             <X className="w-4 h-4" />
@@ -133,11 +176,12 @@ export const CoverMakerModal: React.FC = () => {
 
           <div className="col-span-5 space-y-3 text-xs">
             <div>
-              <label className="block text-[11px] text-zinc-400 mb-1">封面主标题</label>
-              <input
+              <label className="block text-[11px] text-zinc-400 mb-1">封面主标题（过长自动换行）</label>
+              <textarea
+                rows={2}
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                className="w-full bg-[#121316] border border-[#2D313B] focus:border-[#00D4DA] rounded px-2.5 py-1.5 text-zinc-100 outline-none"
+                className="w-full bg-[#121316] border border-[#2D313B] focus:border-[#00D4DA] rounded px-2.5 py-1.5 text-zinc-100 outline-none resize-none"
               />
             </div>
             <div>
@@ -210,12 +254,19 @@ export const CoverMakerModal: React.FC = () => {
             关闭
           </button>
           <button
+            onClick={handleBrowserDownload}
+            className="px-3 py-1.5 rounded bg-[#232630] hover:bg-[#2E3240] text-zinc-200 text-xs flex items-center gap-1.5"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>另存为 PNG</span>
+          </button>
+          <button
             onClick={handleSave}
             disabled={saving}
             className="px-4 py-1.5 rounded bg-[#00D4DA] hover:bg-[#22E5EA] text-[#090B0E] font-semibold text-xs flex items-center gap-1.5"
           >
-            <Download className="w-3.5 h-3.5" />
-            <span>{saving ? '保存中...' : '保存高清封面 PNG 到 F 盘'}</span>
+            <Save className="w-3.5 h-3.5" />
+            <span>{saving ? '保存中...' : '保存到工程导出目录'}</span>
           </button>
         </div>
       </div>

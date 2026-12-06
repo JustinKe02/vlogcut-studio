@@ -1,5 +1,6 @@
 import gc
 import math
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -12,26 +13,7 @@ from config import MODELS_DIR
 from models import MediaAsset
 from services.media import save_waveform_json
 from services.storage import project_dir
-
-
-def _crossfade_concat(chunks: list[np.ndarray], overlap_samples: int) -> np.ndarray:
-    """Seamlessly stitch overlapping audio chunks with linear crossfade."""
-    if not chunks:
-        return np.zeros((0, 2), dtype=np.float32)
-    if len(chunks) == 1:
-        return chunks[0]
-
-    out = chunks[0].copy()
-    for nxt in chunks[1:]:
-        ov = min(overlap_samples, len(out), len(nxt))
-        if ov <= 0:
-            out = np.concatenate([out, nxt], axis=0)
-            continue
-        fade_out = np.linspace(1.0, 0.0, ov, dtype=np.float32)[:, None]
-        fade_in = np.linspace(0.0, 1.0, ov, dtype=np.float32)[:, None]
-        blended = out[-ov:] * fade_out + nxt[:ov] * fade_in
-        out = np.concatenate([out[:-ov], blended, nxt[ov:]], axis=0)
-    return out
+from services.vram_manager import acquire_vram_slot
 
 
 def _separate_with_demucs(
@@ -39,12 +21,17 @@ def _separate_with_demucs(
     vocals_out: Path,
     bg_out: Path,
     progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> str:
-    """Chunked Demucs htdemucs separation on CUDA (safe for 8GB VRAM on 2-hour vlogs)."""
+    """
+    Streaming low-RAM chunked Demucs htdemucs separation on CUDA.
+    Uses preallocated float32 buffers instead of O(N^2) concatenation so 2-hour Vlogs stay lean!
+    """
     import torch
     from demucs.apply import apply_model
     from demucs.pretrained import get_model
 
+    acquire_vram_slot("demucs", evict_others=True)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if progress_cb:
         progress_cb(12, f"加载 Demucs (htdemucs) 模型 ({device.upper()})...")
@@ -68,7 +55,7 @@ def _separate_with_demucs(
         sr = target_sr
 
     total_samples = len(wav)
-    chunk_sec = 180  # 3 minutes per chunk -> tiny VRAM footprint on RTX 4060
+    chunk_sec = 120  # 2 minutes per chunk -> tiny VRAM footprint on 8GB RTX 4060
     overlap_sec = 2
     chunk_len = chunk_sec * sr
     overlap_len = overlap_sec * sr
@@ -78,56 +65,66 @@ def _separate_with_demucs(
     if len(starts) > 1 and total_samples - starts[-1] < sr * 2:
         starts.pop()
 
-    voc_chunks: list[np.ndarray] = []
-    bg_chunks: list[np.ndarray] = []
+    # Preallocate output buffers ONCE (O(N) memory, no repeated concat copies!)
+    vocals_full = np.zeros((total_samples, 2), dtype=np.float32)
+    bg_full = np.zeros((total_samples, 2), dtype=np.float32)
     vocals_idx = model.sources.index("vocals")
 
-    with torch.no_grad():
-        for i, st in enumerate(starts):
-            en = min(total_samples, st + chunk_len)
-            if i == len(starts) - 1:
-                en = total_samples
-            seg = wav[st:en]
-            if progress_cb:
-                pct = 20.0 + (i / max(1, len(starts))) * 70.0
-                progress_cb(pct, f"人声/背景分离分段 {i + 1}/{len(starts)} ({device.upper()})...")
+    try:
+        with torch.no_grad():
+            for i, st in enumerate(starts):
+                if cancel_check and cancel_check():
+                    raise RuntimeError("任务已取消")
+                en = total_samples if i == len(starts) - 1 else min(total_samples, st + chunk_len)
+                seg = wav[st:en]
+                if progress_cb:
+                    pct = 20.0 + (i / max(1, len(starts))) * 70.0
+                    progress_cb(pct, f"人声/背景分离分段 {i + 1}/{len(starts)} ({device.upper()})...")
 
-            tensor = torch.from_numpy(seg.T).unsqueeze(0).to(device)  # [1, 2, T]
-            ref = tensor.mean(0)
-            mean = ref.mean()
-            std = ref.std() + 1e-8
-            norm_in = (tensor - mean) / std
-            estimates = apply_model(
-                model,
-                norm_in,
-                shifts=1,
-                split=True,
-                overlap=0.25,
-                progress=False,
-                device=device,
-            )[0]  # [sources, 2, T]
-            estimates = estimates * std + mean
+                tensor = torch.from_numpy(seg.T).unsqueeze(0).to(device)
+                ref = tensor.mean(0)
+                mean = ref.mean()
+                std = ref.std() + 1e-8
+                norm_in = (tensor - mean) / std
+                estimates = apply_model(
+                    model,
+                    norm_in,
+                    shifts=1,
+                    split=True,
+                    overlap=0.25,
+                    progress=False,
+                    device=device,
+                )[0]
+                estimates = estimates * std + mean
 
-            voc_t = estimates[vocals_idx].cpu().numpy().T  # [T, 2]
-            bg_t = (
-                estimates.sum(dim=0) - estimates[vocals_idx]
-            ).cpu().numpy().T  # drums+bass+other = full background/ambient!
-            voc_chunks.append(voc_t.astype(np.float32))
-            bg_chunks.append(bg_t.astype(np.float32))
-            del tensor, norm_in, estimates
-            if device == "cuda":
-                torch.cuda.empty_cache()
+                voc_t = estimates[vocals_idx].cpu().numpy().T.astype(np.float32)
+                bg_t = (estimates.sum(dim=0) - estimates[vocals_idx]).cpu().numpy().T.astype(np.float32)
 
-    vocals_full = _crossfade_concat(voc_chunks, overlap_len)[:total_samples]
-    bg_full = _crossfade_concat(bg_chunks, overlap_len)[:total_samples]
+                if i == 0:
+                    vocals_full[st:en] = voc_t
+                    bg_full[st:en] = bg_t
+                else:
+                    ov = min(overlap_len, len(voc_t), en - st)
+                    fade_out = np.linspace(1.0, 0.0, ov, dtype=np.float32)[:, None]
+                    fade_in = np.linspace(0.0, 1.0, ov, dtype=np.float32)[:, None]
+                    vocals_full[st : st + ov] = vocals_full[st : st + ov] * fade_out + voc_t[:ov] * fade_in
+                    bg_full[st : st + ov] = bg_full[st : st + ov] * fade_out + bg_t[:ov] * fade_in
+                    if en > st + ov:
+                        vocals_full[st + ov : en] = voc_t[ov:]
+                        bg_full[st + ov : en] = bg_t[ov:]
 
-    sf.write(str(vocals_out), np.clip(vocals_full, -1.0, 1.0), sr, subtype="PCM_16")
-    sf.write(str(bg_out), np.clip(bg_full, -1.0, 1.0), sr, subtype="PCM_16")
+                del tensor, norm_in, estimates, voc_t, bg_t
+                if device == "cuda":
+                    torch.cuda.empty_cache()
 
-    del model
-    gc.collect()
-    if device == "cuda":
-        torch.cuda.empty_cache()
+        sf.write(str(vocals_out), np.clip(vocals_full, -1.0, 1.0), sr, subtype="PCM_16")
+        sf.write(str(bg_out), np.clip(bg_full, -1.0, 1.0), sr, subtype="PCM_16")
+    finally:
+        del model, wav, vocals_full, bg_full
+        gc.collect()
+        if device == "cuda":
+            torch.cuda.empty_cache()
+
     return f"htdemucs ({device})"
 
 
@@ -140,14 +137,17 @@ def _separate_with_audio_separator(
     """High-fidelity BS-RoFormer vocal/background separation via python-audio-separator."""
     from audio_separator.separator import Separator
 
+    acquire_vram_slot("bs_roformer", evict_others=True)
     model_dir = MODELS_DIR / "audio_separator"
     model_dir.mkdir(parents=True, exist_ok=True)
     model_name = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+    if os.environ.get("HF_HUB_OFFLINE", "0") == "1" and not (model_dir / model_name).exists():
+        raise RuntimeError("严格离线模式已开启且未缓存 BS-RoFormer 模型，自动回退至本地 Demucs")
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="vlogcut_sep_"))
     try:
         if progress_cb:
-            progress_cb(15, "加载 BS-RoFormer 高保真分离模型（首次需下载权重至 F 盘）...")
+            progress_cb(15, "加载 BS-RoFormer 高保真分离模型...")
         sep = Separator(
             model_file_dir=str(model_dir),
             output_dir=str(tmp_dir),
@@ -176,6 +176,7 @@ def _separate_with_audio_separator(
         return "BS-RoFormer"
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+        gc.collect()
 
 
 def separate_asset_audio(
@@ -183,6 +184,7 @@ def separate_asset_audio(
     asset: MediaAsset,
     quality: str = "fast",
     progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> Tuple[Path, Path, str]:
     """Separate asset audio into independent vocals.wav and background.wav tracks."""
     if not asset.has_audio or not asset.audio_wav_path:
@@ -203,11 +205,13 @@ def separate_asset_audio(
         try:
             used_model = _separate_with_audio_separator(src_wav, vocals_out, bg_out, progress_cb)
         except Exception as exc:
+            if cancel_check and cancel_check():
+                raise
             if progress_cb:
                 progress_cb(20, f"BS-RoFormer 不可用({exc})，自动切换 Demucs htdemucs...")
-            used_model = _separate_with_demucs(src_wav, vocals_out, bg_out, progress_cb)
+            used_model = _separate_with_demucs(src_wav, vocals_out, bg_out, progress_cb, cancel_check)
     else:
-        used_model = _separate_with_demucs(src_wav, vocals_out, bg_out, progress_cb)
+        used_model = _separate_with_demucs(src_wav, vocals_out, bg_out, progress_cb, cancel_check)
 
     if progress_cb:
         progress_cb(93, "正在更新人声/背景双轨波形数据...")

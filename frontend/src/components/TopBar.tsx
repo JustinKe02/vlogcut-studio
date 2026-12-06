@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import {
   Activity,
+  AlertCircle,
   Check,
   Clapperboard,
   Cpu,
@@ -10,10 +11,10 @@ import {
   Keyboard,
   Loader2,
   Monitor,
+  Sliders,
   Smartphone,
   Square,
   XCircle,
-  AlertCircle,
 } from 'lucide-react'
 import { api } from '../api/client'
 import { useEditorStore } from '../store/editorStore'
@@ -21,20 +22,20 @@ import type { AspectRatio } from '../types'
 import { isTauriDesktop } from '../utils/nativeBridge'
 
 export const TopBar: React.FC = () => {
-  const {
-    project,
-    systemInfo,
-    tasks,
-    saveStatus,
-    setProjectName,
-    setAspectRatio,
-    setExportModalOpen,
-    setProjectModalOpen,
-    setShortcutsModalOpen,
-    setCacheModalOpen,
-    pushTaskUpdate,
-    showToast,
-  } = useEditorStore()
+  const project = useEditorStore((s) => s.project)
+  const systemInfo = useEditorStore((s) => s.systemInfo)
+  const tasks = useEditorStore((s) => s.tasks)
+  const saveStatus = useEditorStore((s) => s.saveStatus)
+  const audioMixerOpen = useEditorStore((s) => s.audioMixerOpen)
+  const setProjectName = useEditorStore((s) => s.setProjectName)
+  const setAspectRatio = useEditorStore((s) => s.setAspectRatio)
+  const openExportModal = useEditorStore((s) => s.openExportModal)
+  const setProjectModalOpen = useEditorStore((s) => s.setProjectModalOpen)
+  const setShortcutsModalOpen = useEditorStore((s) => s.setShortcutsModalOpen)
+  const setCacheModalOpen = useEditorStore((s) => s.setCacheModalOpen)
+  const setAudioMixerOpen = useEditorStore((s) => s.setAudioMixerOpen)
+  const pushTaskUpdate = useEditorStore((s) => s.pushTaskUpdate)
+  const showToast = useEditorStore((s) => s.showToast)
 
   const [showTasks, setShowTasks] = useState(false)
   const runningTasks = tasks.filter((t) => t.status === 'running' || t.status === 'queued')
@@ -42,7 +43,7 @@ export const TopBar: React.FC = () => {
 
   const ratios: Array<{ id: AspectRatio; label: string; icon: React.ReactNode }> = [
     { id: '16:9', label: '16:9 横屏', icon: <Monitor className="w-3.5 h-3.5" /> },
-    { id: '9:16', label: '9:16 抖音', icon: <Smartphone className="w-3.5 h-3.5" /> },
+    { id: '9:16', label: '9:16 竖屏', icon: <Smartphone className="w-3.5 h-3.5" /> },
     { id: '4:3', label: '4:3', icon: <Square className="w-3.5 h-3.5" /> },
   ]
 
@@ -63,7 +64,7 @@ export const TopBar: React.FC = () => {
         <button
           onClick={() => setProjectModalOpen(true)}
           className="flex items-center gap-1.5 px-2 py-1 rounded hover:bg-[#22252C] text-zinc-300 hover:text-white transition text-xs"
-          title="切换或新建工程草稿"
+          title="切换、复制或新建工程草稿"
         >
           <FolderOpen className="w-3.5 h-3.5 text-zinc-400" />
           <span>草稿箱</span>
@@ -123,7 +124,7 @@ export const TopBar: React.FC = () => {
         </div>
       )}
 
-      {/* Right: GPU Indicator + Task Progress + Primary Export Button */}
+      {/* Right: GPU Indicator + Task Progress + Audio Mixer + Model Hub + Primary Export */}
       <div className="flex items-center gap-2 relative">
         {systemInfo && (
           <div
@@ -239,12 +240,25 @@ export const TopBar: React.FC = () => {
         )}
 
         <button
+          onClick={() => setAudioMixerOpen(!audioMixerOpen)}
+          className={`px-2 py-1 rounded-md border text-[11px] flex items-center gap-1 transition ${
+            audioMixerOpen
+              ? 'bg-[#00D4DA]/15 border-[#00D4DA] text-[#00D4DA]'
+              : 'bg-[#1A1C21] border-[#2A2D34] text-zinc-300 hover:text-[#00D4DA] hover:bg-[#22252C]'
+          }`}
+          title="打开 / 关闭多轨调音台（各轨独立音量、声像、总输出母线）"
+        >
+          <Sliders className="w-3.5 h-3.5" />
+          <span className="hidden lg:inline">调音台</span>
+        </button>
+
+        <button
           onClick={() => setCacheModalOpen(true)}
           className="px-2 py-1 rounded-md bg-[#1A1C21] border border-[#2A2D34] text-zinc-300 hover:text-[#00D4DA] hover:bg-[#22252C] text-[11px] flex items-center gap-1 transition"
-          title="查看离线模型就绪状态与 F 盘缓存管理"
+          title="查看离线 AI 模型中心、GPU 显存与缓存管理"
         >
           <HardDrive className="w-3.5 h-3.5" />
-          <span className="hidden lg:inline">离线/缓存</span>
+          <span className="hidden lg:inline">模型/缓存</span>
         </button>
 
         <button
@@ -256,11 +270,20 @@ export const TopBar: React.FC = () => {
         </button>
 
         <button
-          onClick={() => setExportModalOpen(true)}
+          onClick={() => openExportModal('jianying')}
+          className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-gradient-to-r from-violet-500/25 to-cyan-500/25 hover:from-violet-500/35 hover:to-cyan-500/35 border border-cyan-400/50 text-cyan-200 font-semibold text-xs shadow-sm transition"
+          title="将初剪工程（含图片裁剪、多轨视频、人声分离、原生字幕）一键导入剪映专业版精剪"
+        >
+          <Clapperboard className="w-3.5 h-3.5 text-[#00D4DA]" />
+          <span>导入剪映</span>
+        </button>
+
+        <button
+          onClick={() => openExportModal('mp4')}
           className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#00D4DA] hover:bg-[#22E5EA] text-[#090B0E] font-semibold text-xs shadow-sm shadow-cyan-500/20 transition"
         >
           <Download className="w-3.5 h-3.5 stroke-[2.4]" />
-          <span>导出 / 进剪映</span>
+          <span>导出成片</span>
         </button>
       </div>
     </header>

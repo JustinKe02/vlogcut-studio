@@ -6,15 +6,16 @@ const SHORTCUT_GROUPS = [
   {
     title: '核心粗剪（对齐剪映 PC 习惯）',
     items: [
-      ['A', '切换「选择工具」（选中、排序、悬停边缘直接裁剪）'],
+      ['A', '切换「选择工具」（选中、框选、排序、悬停边缘裁剪）'],
       ['B', '切换「剃刀分割工具」（悬停预览切口，点哪切哪）'],
       ['Ctrl + B', '在当前播放头位置精准分割片段'],
       ['Ctrl + Shift + B', '在当前播放头位置批量分割全轨道'],
       ['Q', '向左裁剪删除（一刀切掉播放头左侧并磁吸闭合）'],
       ['W', '向右裁剪删除（一刀切掉播放头右侧并磁吸闭合）'],
-      ['Delete / Backspace', '删除选中片段或选中字幕'],
+      ['Delete / Backspace', '删除选中片段、音轨或字幕'],
       ['T', '在播放头位置直接添加独立字幕到独立字幕轨'],
       ['V', '禁用 / 恢复选中片段（非破坏性跳过）'],
+      ['Alt + G', '将当前多选的视频片段合并为复合片段'],
     ],
   },
   {
@@ -23,18 +24,20 @@ const SHORTCUT_GROUPS = [
       ['Space / K', '播放 / 暂停'],
       ['L', '加速正放穿梭（连按 1x → 2x → 4x → 8x，刷长 Vlog 神器）'],
       ['J', '倒放穿梭（连按 -1x → -2x → -4x）'],
-      ['← / →', '上一帧 / 下一帧（按住 Shift 跳 1 秒）'],
+      ['← / →', '上一帧 / 下一帧（按工程帧率步进，按住 Shift 跳 1 秒）'],
       ['↑ / ↓', '跳转到上一个 / 下一个片段分割点或标记点'],
       ['Home / End', '跳转到片头 / 片尾'],
       ['I / O', '设置素材预剪入点/出点，或设置时间轴选区（Alt+X 清除）'],
       ['Enter', '素材预剪模式下：将选定前后片段一键加入 V1 主轨'],
       ['~ (波浪键)', '切换预览监视器全屏 / 还原'],
+      ['Escape', '关闭当前弹窗 / 退出全屏或画面选点模式'],
     ],
   },
   {
     title: '编辑、时间轴与工程',
     items: [
-      ['Ctrl + Z / Ctrl + Shift + Z', '撤销 / 重做'],
+      ['Ctrl + Z / Ctrl + Y / Ctrl + Shift + Z', '撤销 / 重做'],
+      ['Ctrl + S', '立即保存当前工程并更新滚动备份'],
       ['Ctrl + C / Ctrl + V / Ctrl + D', '复制 / 粘贴 / 克隆选中片段'],
       ['Ctrl + Shift + S', '一键对当前片段素材启动 AI 人声/背景分离'],
       ['Enter（字幕文本框内）', '在光标处将一句字幕拆分为两条字幕（Shift+Enter 换行）'],
@@ -42,16 +45,17 @@ const SHORTCUT_GROUPS = [
       ['P', '开启 / 关闭主轨磁吸'],
       ['N', '开启 / 关闭多轨自动吸附对齐'],
       ['Shift + Z', '一键缩放时间轴以适配全片长度'],
-      ['Ctrl + + / Ctrl + - / Ctrl+滚轮', '放大 / 缩小时间轴（普通滚轮横向滚动）'],
+      ['Ctrl + + / Ctrl + - / Ctrl+滚轮', '以指针/播放头为锚点缩放时间轴（Shift + 滚轮横向滚动）'],
       ['Ctrl + R', '快速打开右侧「画面与变速」面板'],
-      ['Ctrl + E', '打开导出 MP4 / 一键导出剪映草稿窗口'],
+      ['Ctrl + E', '打开导出成片 / 一键导出剪映草稿窗口'],
       ['?', '打开 / 关闭本快捷键对照表'],
     ],
   },
 ]
 
 export const ShortcutsModal: React.FC = () => {
-  const { shortcutsModalOpen, setShortcutsModalOpen } = useEditorStore()
+  const shortcutsModalOpen = useEditorStore((s) => s.shortcutsModalOpen)
+  const setShortcutsModalOpen = useEditorStore((s) => s.setShortcutsModalOpen)
   if (!shortcutsModalOpen) return null
 
   return (

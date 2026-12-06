@@ -3,6 +3,7 @@ import math
 import os
 import re
 import subprocess
+import uuid
 import wave
 from datetime import datetime
 from pathlib import Path
@@ -20,11 +21,18 @@ from models import (
     SubtitleStyle,
     TimelineClip,
 )
-from services.lut_manager import get_lut_path
+from services.color_lut_baker import bake_color_settings_to_cube, needs_baked_color_lut
+from services.overlay_renderer import (
+    render_subtitle_png,
+    render_text_overlay_png,
+    resolve_font_path,
+)
 from services.storage import (
     clip_effective_duration,
     clip_has_speed_curve,
+    compute_transition_overlap,
     evaluate_speed_curve_at,
+    expand_compound_clips,
     map_subtitles_to_timeline,
     project_dir,
     recompute_v1_timeline,
@@ -32,6 +40,8 @@ from services.storage import (
 
 _nvenc_support_cache: Optional[Dict[str, bool]] = None
 _ass_filter_cache: Optional[bool] = None
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
 
 def check_ass_filter() -> bool:
@@ -47,24 +57,47 @@ def check_ass_filter() -> bool:
 
 
 def _resolve_windows_cjk_font(font_family: str = "Microsoft YaHei") -> Optional[Path]:
-    fam = (font_family or "").lower()
-    preferred: List[Path] = []
-    if "hei" in fam or "黑" in fam:
-        preferred.append(Path("C:/Windows/Fonts/simhei.ttf"))
-    elif "kai" in fam or "楷" in fam:
-        preferred.append(Path("C:/Windows/Fonts/simkai.ttf"))
-    elif "song" in fam or "宋" in fam:
-        preferred.append(Path("C:/Windows/Fonts/simsun.ttc"))
-    candidates = preferred + [
-        Path("C:/Windows/Fonts/msyhbd.ttc"),
-        Path("C:/Windows/Fonts/msyh.ttc"),
-        Path("C:/Windows/Fonts/simhei.ttf"),
-        Path("C:/Windows/Fonts/arial.ttf"),
-    ]
-    for p in candidates:
-        if p.exists():
-            return p
-    return None
+    return resolve_font_path(font_family, bold=True)
+
+
+def _eval_easing(raw_t: float, easing: str) -> float:
+    t = max(0.0, min(1.0, raw_t))
+    if easing == "linear":
+        return t
+    if easing == "ease_in":
+        return t * t
+    if easing == "ease_out":
+        return 1.0 - (1.0 - t) * (1.0 - t)
+    # ease_in_out (quadratic, matching frontend timeline.ts)
+    return 2.0 * t * t if t < 0.5 else 1.0 - ((-2.0 * t + 2.0) ** 2) / 2.0
+
+
+def _sample_eased_kfs(
+    kfs,
+    getter: Callable[[object], float],
+    time_offset: float = 0.0,
+    steps_per_seg: int = 5,
+) -> List[Tuple[float, float]]:
+    """Sample keyframe segments with their easing curves into compact piecewise-linear points for FFmpeg."""
+    ordered = sorted(kfs, key=lambda k: k.time)
+    if not ordered:
+        return []
+    if len(ordered) == 1:
+        return [(time_offset + float(ordered[0].time), float(getter(ordered[0])))]
+    pts: List[Tuple[float, float]] = [(time_offset + float(ordered[0].time), float(getter(ordered[0])))]
+    for i in range(len(ordered) - 1):
+        a, b = ordered[i], ordered[i + 1]
+        ta, tb = float(a.time), float(b.time)
+        va, vb = float(getter(a)), float(getter(b))
+        easing = getattr(a, "easing", "ease_in_out") or "ease_in_out"
+        if easing == "linear" or abs(vb - va) < 1e-4 or tb - ta < 0.02:
+            pts.append((time_offset + tb, vb))
+        else:
+            for s in range(1, steps_per_seg + 1):
+                u = s / float(steps_per_seg)
+                eu = _eval_easing(u, easing)
+                pts.append((time_offset + ta + (tb - ta) * u, va + (vb - va) * eu))
+    return pts
 
 
 def _build_pwl_expr(pts: List[Tuple[float, float]]) -> str:
@@ -74,7 +107,6 @@ def _build_pwl_expr(pts: List[Tuple[float, float]]) -> str:
     ordered = sorted(pts, key=lambda p: p[0])
     if len(ordered) == 1:
         return f"{ordered[0][1]:.4f}"
-    # Build from last segment backwards: if(lt(t, t_{i+1}), interp, rest)
     expr = f"{ordered[-1][1]:.4f}"
     for i in range(len(ordered) - 2, -1, -1):
         t0, v0 = ordered[i]
@@ -98,7 +130,7 @@ def _build_drawtext_subtitles(
     h: int,
     tmp_dir: Path,
 ) -> Tuple[str, List[Path]]:
-    """Burn styled UTF-8 (Chinese/English) subtitles via FFmpeg drawtext when libass is absent."""
+    """Burn styled UTF-8 (Chinese/English) subtitles via FFmpeg drawtext (used for huge 120+ subtitle counts)."""
     font_path = _resolve_windows_cjk_font(style.font_family)
     font_arg = f"fontfile='{ff_filter_path(font_path)}':" if font_path else ""
     scaled_size = max(18, int(style.font_size * (h / 1080.0)))
@@ -134,9 +166,28 @@ def _build_drawtext_subtitles(
     return f"{in_label}{','.join(chain)}[{out_label}]", tmp_files
 
 
-def _run_cmd(cmd: List[str], check: bool = True) -> subprocess.CompletedProcess:
+def _run_cmd(
+    cmd: List[str],
+    check: bool = True,
+    proc_cb: Optional[Callable[[subprocess.Popen], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> subprocess.CompletedProcess:
     creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    proc = subprocess.run(
+    if proc_cb is None and cancel_check is None:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=creationflags,
+        )
+        if check and proc.returncode != 0:
+            raise RuntimeError(f"命令执行失败 ({proc.returncode}): {' '.join(cmd[:6])}\n{proc.stderr[-1200:]}")
+        return proc
+
+    p = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -145,9 +196,15 @@ def _run_cmd(cmd: List[str], check: bool = True) -> subprocess.CompletedProcess:
         errors="replace",
         creationflags=creationflags,
     )
-    if check and proc.returncode != 0:
-        raise RuntimeError(f"命令执行失败 ({proc.returncode}): {' '.join(cmd[:6])}\n{proc.stderr[-1200:]}")
-    return proc
+    if proc_cb:
+        proc_cb(p)
+    out, err = p.communicate()
+    if cancel_check and cancel_check():
+        raise RuntimeError("任务已取消")
+    res = subprocess.CompletedProcess(cmd, p.returncode, out, err)
+    if check and res.returncode != 0:
+        raise RuntimeError(f"命令执行失败 ({res.returncode}): {' '.join(cmd[:6])}\n{err[-1200:]}")
+    return res
 
 
 def check_nvenc_support() -> Dict[str, bool]:
@@ -159,7 +216,6 @@ def check_nvenc_support() -> Dict[str, bool]:
         out = _run_cmd([FFMPEG_BIN, "-hide_banner", "-encoders"], check=False).stdout
         for enc in ("h264_nvenc", "hevc_nvenc"):
             if enc in out:
-                # Verify NVENC actually initializes on the GPU
                 test = _run_cmd(
                     [
                         FFMPEG_BIN,
@@ -229,25 +285,38 @@ def _detect_device_and_log(
             return "dji_action5_log", "Action 5 Pro · 10-bit D-Log M"
         return "dji_action5_log", "DJI Action · 建议检查 LUT"
 
-    # Phone Log (Apple Log / Android Log / 10-bit Log)
+    # Explicit HDR (HLG / PQ) phone videos: do NOT misclassify as Log requiring a Log LUT!
+    if color_trc == "arib-std-b67" and "log" not in name_low:
+        return "standard", f"手机 {bit_depth}-bit HLG HDR"
+    if color_trc == "smpte2084" and "log" not in name_low:
+        return "standard", f"手机 {bit_depth}-bit PQ HDR"
+
+    # Phone Log (Apple Log / Android Log / S-Log)
     if (
-        "apple" in tags_str
-        or "iphone" in tags_str
-        or "apple_log" in name_low
+        "apple_log" in name_low
+        or "applelog" in name_low
         or "slog" in name_low
+        or "flog" in name_low
         or "log" in name_low
-        or color_trc in ("arib-std-b67", "smpte2084")
-        or (bit_depth >= 10 and (name_low.startswith("img_") or name_low.startswith("pxl_") or name_low.startswith("vid_")))
+        or (
+            bit_depth >= 10
+            and color_trc not in ("bt709", "iec61966-2-1")
+            and (
+                "apple" in tags_str
+                or "iphone" in tags_str
+                or name_low.startswith(("img_", "pxl_", "vid_"))
+            )
+        )
     ):
         return "phone_log", f"手机 {bit_depth}-bit Log"
 
+    # Re-imported 10-bit Rec.709 exports should NOT be misclassified as DJI Log
     if bit_depth >= 10:
+        if color_trc in ("bt709", "iec61966-2-1"):
+            return "standard", f"{bit_depth}-bit Rec.709 视频"
         return "dji_action5_log", f"{bit_depth}-bit Log 素材"
 
     return "standard", "标准 8-bit 视频"
-
-
-IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
 
 def probe_media(path: Path) -> Dict:
@@ -271,6 +340,7 @@ def probe_media(path: Path) -> Dict:
             "device_type": "standard",
             "device_label": "静态图片",
             "media_type": "image",
+            "hdr_tone_map": "none",
         }
 
     proc = _run_cmd(
@@ -295,7 +365,6 @@ def probe_media(path: Path) -> Dict:
 
     width = int(v_stream.get("width", 1920))
     height = int(v_stream.get("height", 1080))
-    # Handle rotation metadata (common in phone videos)
     rot = 0
     for sd in v_stream.get("side_data_list", []):
         if "rotation" in sd:
@@ -320,6 +389,12 @@ def probe_media(path: Path) -> Dict:
         or datetime.fromtimestamp(path.stat().st_mtime).isoformat(timespec="seconds")
     )
     device_type, device_label = _detect_device_and_log(path, fmt_tags, v_stream, bit_depth)
+    color_trc = str(v_stream.get("color_transfer", "")).lower()
+    hdr_tone_map = "none"
+    if color_trc == "arib-std-b67":
+        hdr_tone_map = "hlg_to_709"
+    elif color_trc == "smpte2084":
+        hdr_tone_map = "pq_to_709"
 
     return {
         "duration": round(duration, 4),
@@ -334,6 +409,7 @@ def probe_media(path: Path) -> Dict:
         "device_type": device_type,
         "device_label": device_label,
         "media_type": "video",
+        "hdr_tone_map": hdr_tone_map,
     }
 
 
@@ -354,34 +430,41 @@ def probe_audio_duration(path: Path) -> float:
 
 
 def compute_wav_peaks(wav_path: Path, points_per_sec: int = 20) -> List[float]:
-    """Compute normalized [0..1] amplitude peaks for fast Canvas waveform rendering."""
+    """Streaming O(1)-RAM normalized [0..1] amplitude peaks for fast Canvas waveform rendering."""
     if not wav_path.exists():
         return []
+    peaks_out: List[float] = []
     with wave.open(str(wav_path), "rb") as wf:
         sr = wf.getframerate()
         channels = wf.getnchannels()
         sampwidth = wf.getsampwidth()
-        nframes = wf.getnframes()
-        raw = wf.readframes(nframes)
-
-    if sampwidth == 2:
-        data = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    elif sampwidth == 4:
-        data = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
-    else:
-        return []
-
-    if channels > 1:
-        data = data.reshape(-1, channels).mean(axis=1)
-
-    step = max(1, int(sr / points_per_sec))
-    n_bins = max(1, int(math.ceil(len(data) / step)))
-    padded = np.pad(data, (0, n_bins * step - len(data)))
-    blocks = np.abs(padded.reshape(n_bins, step))
-    peaks = blocks.max(axis=1)
-    # Slight compression so quiet speech stays clearly visible
-    peaks = np.power(np.clip(peaks, 0.0, 1.0), 0.72)
-    return [round(float(x), 3) for x in peaks]
+        if sampwidth not in (2, 4) or sr <= 0:
+            return []
+        step = max(1, int(sr / points_per_sec))
+        # Read 20 seconds of frames aligned to `step` (~3.5MB RAM even for 2-hour stereo WAVs)
+        chunk_bins = max(1, points_per_sec * 20)
+        chunk_frames = chunk_bins * step
+        while True:
+            raw = wf.readframes(chunk_frames)
+            if not raw:
+                break
+            if sampwidth == 2:
+                data = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            else:
+                data = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+            if channels > 1:
+                usable = (len(data) // channels) * channels
+                data = data[:usable].reshape(-1, channels).mean(axis=1)
+            if len(data) == 0:
+                break
+            n_bins = max(1, int(math.ceil(len(data) / step)))
+            rem = n_bins * step - len(data)
+            if rem > 0:
+                data = np.pad(data, (0, rem))
+            blocks = np.abs(data.reshape(n_bins, step))
+            p = np.power(np.clip(blocks.max(axis=1), 0.0, 1.0), 0.72)
+            peaks_out.extend(round(float(x), 3) for x in p)
+    return peaks_out
 
 
 def save_waveform_json(
@@ -407,7 +490,9 @@ def save_waveform_json(
     waveform_path.write_text(json.dumps(existing), encoding="utf-8")
 
 
-def compute_audio_waveform_json(audio_path: Path, out_json: Path, dur: float, points_per_sec: int = 20) -> bool:
+def compute_audio_waveform_json(
+    audio_path: Path, out_json: Path, dur: float = 0.0, points_per_sec: int = 20
+) -> bool:
     """Fast FFmpeg PCM decode to compact [0..1] waveform peaks JSON for any MP3/WAV/M4A/AAC file."""
     if not audio_path.exists():
         return False
@@ -439,7 +524,7 @@ def compute_audio_waveform_json(audio_path: Path, out_json: Path, dur: float, po
     peaks = np.abs(padded.reshape(n_bins, step)).max(axis=1)
     peaks = np.power(np.clip(peaks, 0.0, 1.0), 0.72)
     payload = {
-        "duration": round(max(dur, len(data) / float(sr)), 3),
+        "duration": round(max(float(dur or 0.0), len(data) / float(sr)), 3),
         "points_per_sec": points_per_sec,
         "original": [round(float(x), 3) for x in peaks],
         "vocals": [],
@@ -481,27 +566,36 @@ def extract_clip_audio_to_wav(
     uid = datetime.now().strftime("%H%M%S") + "_" + clip.id[-5:]
     out_wav = audio_dir / f"ext_{kind}_{uid}.wav"
     out_wf = audio_dir / f"ext_{kind}_{uid}_wf.json"
-    spd = max(0.25, min(8.0, clip.speed))
-    atempo = _atempo_chain(spd)
-    af = f"atrim=start={s:.4f}:end={e:.4f},asetpts=PTS-STARTPTS" + (f",{atempo}" if atempo != "anull" else "")
-    _run_cmd(
-        [
-            FFMPEG_BIN,
-            "-y",
-            "-i",
-            str(src_file),
-            "-vn",
-            "-af",
-            af,
-            "-acodec",
-            "pcm_s16le",
-            "-ar",
-            "44100",
-            "-ac",
-            "2",
-            str(out_wav),
-        ]
-    )
+
+    if clip_has_speed_curve(clip):
+        src_dur = e - s
+        seg_n = min(10, max(4, int(round(src_dur * 2.0))))
+        parts = []
+        lbls = []
+        for k in range(seg_n):
+            u0, u1 = k / seg_n, (k + 1) / seg_n
+            t0, t1 = s + u0 * src_dur, s + u1 * src_dur
+            sp_k = max(0.25, min(6.0, evaluate_speed_curve_at(clip.speed_curve, (u0 + u1) * 0.5)))
+            parts.append(f"[0:a]atrim=start={t0:.4f}:end={t1:.4f},asetpts=PTS-STARTPTS,{_atempo_chain(sp_k)}[as{k}]")
+            lbls.append(f"[as{k}]")
+        fc = ";".join(parts) + f";{''.join(lbls)}concat=n={len(lbls)}:v=0:a=1[aout]"
+        _run_cmd(
+            [
+                FFMPEG_BIN, "-y", "-i", str(src_file), "-vn",
+                "-filter_complex", fc, "-map", "[aout]",
+                "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2", str(out_wav),
+            ]
+        )
+    else:
+        spd = max(0.25, min(8.0, clip.speed))
+        atempo = _atempo_chain(spd)
+        af = f"atrim=start={s:.4f}:end={e:.4f},asetpts=PTS-STARTPTS" + (f",{atempo}" if atempo != "anull" else "")
+        _run_cmd(
+            [
+                FFMPEG_BIN, "-y", "-i", str(src_file), "-vn", "-af", af,
+                "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2", str(out_wav),
+            ]
+        )
     dur = probe_audio_duration(out_wav)
     wf_url = None
     if compute_audio_waveform_json(out_wav, out_wf, dur):
@@ -566,10 +660,10 @@ def save_cropped_image_file(
     with Image.open(src) as raw_im:
         im = ImageOps.exif_transpose(raw_im)
         w, h = im.size
-        cl = max(0.0, min(0.45, float(left)))
-        cr = max(0.0, min(0.45, float(right)))
-        ct = max(0.0, min(0.45, float(top)))
-        cb = max(0.0, min(0.45, float(bottom)))
+        cl = max(0.0, min(0.48, float(left)))
+        cr = max(0.0, min(0.48, float(right)))
+        ct = max(0.0, min(0.48, float(top)))
+        cb = max(0.0, min(0.48, float(bottom)))
         x0 = int(round(w * cl))
         y0 = int(round(h * ct))
         x1 = max(x0 + 16, int(round(w * (1.0 - cr))))
@@ -579,7 +673,6 @@ def save_cropped_image_file(
             im = ImageOps.mirror(im)
         rot = float(rotation or 0.0) % 360.0
         if abs(rot) > 0.2 and abs(rot - 360.0) > 0.2:
-            # PIL rotates counter-clockwise, CSS/FFmpeg clockwise -> negate angle
             im = im.rotate(-rot, resample=Image.Resampling.BICUBIC, expand=True)
         if keep_png:
             im.save(str(out_path), "PNG")
@@ -594,6 +687,8 @@ def generate_proxy_and_assets(
     project_id: str,
     asset: MediaAsset,
     progress_cb: Optional[Callable[[float, str], None]] = None,
+    proc_cb: Optional[Callable[[subprocess.Popen], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> MediaAsset:
     pdir = project_dir(project_id)
     src = Path(asset.source_path)
@@ -615,7 +710,6 @@ def generate_proxy_and_assets(
         try:
             prev_img = ensure_image_preview_file(project_id, asset)
             asset.image_url = f"/api/projects/{project_id}/assets/{asset.id}/image"
-            # Generate crisp EXIF-oriented thumbnail from preview image
             from PIL import Image
 
             with Image.open(prev_img) as im:
@@ -628,40 +722,23 @@ def generate_proxy_and_assets(
             _run_cmd(
                 [FFMPEG_BIN, "-y", "-i", str(src), "-vf", "scale=320:-2", "-q:v", "4", str(thumb_path)],
                 check=False,
+                proc_cb=proc_cb,
+                cancel_check=cancel_check,
             )
             asset.image_url = f"/api/projects/{project_id}/assets/{asset.id}/image"
 
-        # Also create clean TV-range yuv420p proxy MP4 as secondary fallback
         src_for_proxy = ensure_image_preview_file(project_id, asset) if src.exists() else src
         _run_cmd(
             [
-                FFMPEG_BIN,
-                "-y",
-                "-loop",
-                "1",
-                "-i",
-                str(src_for_proxy),
-                "-t",
-                "12",
-                "-r",
-                "15",
-                "-vf",
-                "scale='if(gte(iw,ih),min(1280,iw),-2)':'if(gte(iw,ih),-2,min(1280,ih))',scale=trunc(iw/2)*2:trunc(ih/2)*2,scale=in_range=full:out_range=tv,format=yuv420p",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "20",
-                "-g",
-                "15",
-                "-pix_fmt",
-                "yuv420p",
-                "-movflags",
-                "+faststart",
-                str(proxy_path),
+                FFMPEG_BIN, "-y", "-loop", "1", "-i", str(src_for_proxy),
+                "-t", "12", "-r", "15",
+                "-vf", "scale='if(gte(iw,ih),min(1280,iw),-2)':'if(gte(iw,ih),-2,min(1280,ih))',scale=trunc(iw/2)*2:trunc(ih/2)*2,scale=in_range=full:out_range=tv,format=yuv420p",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-g", "15",
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(proxy_path),
             ],
             check=False,
+            proc_cb=proc_cb,
+            cancel_check=cancel_check,
         )
         if proxy_path.exists():
             asset.proxy_url = f"/api/projects/{project_id}/files/proxies/{proxy_path.name}"
@@ -676,7 +753,6 @@ def generate_proxy_and_assets(
     if progress_cb:
         progress_cb(10, f"正在生成 {asset.name} 缩略图与轨道帧条...")
 
-    # 1. Cover thumbnail
     seek_t = min(1.0, max(0.0, asset.duration * 0.15))
     frame_count = 16
     thumb_vf = "crop=iw:ih/2:0:0,scale=320:-2" if getattr(asset, "alpha_packed", False) else "scale=320:-2"
@@ -686,73 +762,35 @@ def generate_proxy_and_assets(
         else f"fps={frame_count / max(asset.duration, 0.5):.4f},scale=120:68:force_original_aspect_ratio=increase,crop=120:68,tile={frame_count}x1"
     )
     _run_cmd(
-        [
-            FFMPEG_BIN,
-            "-y",
-            "-ss",
-            f"{seek_t:.2f}",
-            "-i",
-            str(src),
-            "-vframes",
-            "1",
-            "-vf",
-            thumb_vf,
-            "-q:v",
-            "4",
-            str(thumb_path),
-        ],
+        [FFMPEG_BIN, "-y", "-ss", f"{seek_t:.2f}", "-i", str(src), "-vframes", "1", "-vf", thumb_vf, "-q:v", "4", str(thumb_path)],
         check=False,
+        proc_cb=proc_cb,
+        cancel_check=cancel_check,
     )
-
-    # 2. Horizontal filmstrip (16 frames) for CapCut-style timeline preview
     _run_cmd(
-        [
-            FFMPEG_BIN,
-            "-y",
-            "-i",
-            str(src),
-            "-vf",
-            strip_vf,
-            "-frames:v",
-            "1",
-            "-q:v",
-            "5",
-            str(strip_path),
-        ],
+        [FFMPEG_BIN, "-y", "-i", str(src), "-vf", strip_vf, "-frames:v", "1", "-q:v", "5", str(strip_path)],
         check=False,
+        proc_cb=proc_cb,
+        cancel_check=cancel_check,
     )
 
-    # 3. Extract 44.1kHz stereo WAV audio + waveform peaks
     if asset.has_audio:
         if progress_cb:
             progress_cb(30, f"正在提取 {asset.name} 高质量音轨与波形...")
         _run_cmd(
-            [
-                FFMPEG_BIN,
-                "-y",
-                "-i",
-                str(src),
-                "-vn",
-                "-acodec",
-                "pcm_s16le",
-                "-ar",
-                "44100",
-                "-ac",
-                "2",
-                str(audio_wav),
-            ]
+            [FFMPEG_BIN, "-y", "-i", str(src), "-vn", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2", str(audio_wav)],
+            proc_cb=proc_cb,
+            cancel_check=cancel_check,
         )
         save_waveform_json(waveform_path, asset.duration, original_wav=audio_wav)
         asset.audio_wav_path = str(audio_wav)
         asset.audio_url = f"/api/projects/{project_id}/files/audio/{audio_wav.name}"
         asset.waveform_url = f"/api/projects/{project_id}/files/audio/{waveform_path.name}"
 
-    # 4. Generate smooth low-latency proxy (720p H.264, short GOP -g 15 for instant scrubbing)
     if progress_cb:
-        progress_cb(55, f"正在转码 {asset.name} 流畅预览代理 (Proxy)...")
+        progress_cb(55, f"正在转码 {asset.name} 流畅 CFR 预览代理 (Proxy)...")
 
     nvenc = check_nvenc_support()
-    # Keep aspect ratio capped at 1280px max dimension, even dims (for alpha_packed keep exact half-even dims!)
     if getattr(asset, "alpha_packed", False):
         pw = min(960, max(64, (asset.width // 2) * 2))
         ph_half = max(32, int(round(asset.height * (pw / max(1, asset.width)))) // 2 * 2)
@@ -764,23 +802,20 @@ def generate_proxy_and_assets(
     else:
         v_enc = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-g", "15"]
 
+    # Normalize VFR phone clips to smooth CFR in proxy for zero-drift scrubbing
+    proxy_fps = min(60.0, max(24.0, round(float(asset.fps or 30.0))))
     cmd = [
-        FFMPEG_BIN,
-        "-y",
-        "-i",
-        str(src),
-        "-vf",
-        scale_expr,
-        *v_enc,
-        "-movflags",
-        "+faststart",
+        FFMPEG_BIN, "-y", "-i", str(src),
+        "-vf", scale_expr,
+        "-fps_mode", "cfr", "-r", f"{proxy_fps:.2f}",
+        *v_enc, "-movflags", "+faststart",
     ]
     if asset.has_audio:
         cmd += ["-c:a", "aac", "-b:a", "128k"]
     else:
         cmd += ["-an"]
     cmd.append(str(proxy_path))
-    _run_cmd(cmd)
+    _run_cmd(cmd, proc_cb=proc_cb, cancel_check=cancel_check)
 
     asset.proxy_url = f"/api/projects/{project_id}/files/proxies/{proxy_path.name}"
     if thumb_path.exists():
@@ -830,18 +865,28 @@ def _build_audio_eq_filter(preset: str) -> str:
     }.get(preset or "none", "")
 
 
-def _build_audio_vol_filter(base_vol: float, kfs) -> str:
+def _build_audio_pan_filter(pan: float) -> str:
+    p = max(-1.0, min(1.0, float(pan or 0.0)))
+    if abs(p) < 0.02:
+        return ""
+    # Equal-power stereo balance
+    lg = min(1.0, 1.0 - max(0.0, p))
+    rg = min(1.0, 1.0 + min(0.0, p))
+    return f"pan=stereo|c0={lg:.3f}*c0|c1={rg:.3f}*c1"
+
+
+def _build_audio_vol_filter(base_vol: float, kfs, gain_mult: float = 1.0) -> str:
+    m = max(0.0, float(gain_mult))
     if kfs and len(kfs) >= 2:
-        pts = sorted([(max(0.0, float(k.time)), max(0.0, min(2.0, float(k.volume)))) for k in kfs], key=lambda x: x[0])
+        pts = sorted([(max(0.0, float(k.time)), max(0.0, min(3.0, float(k.volume) * m))) for k in kfs], key=lambda x: x[0])
         expr = _build_pwl_expr(pts)
         return f"volume='{expr}':eval=frame"
     if kfs and len(kfs) == 1:
-        return f"volume={max(0.0, min(2.0, float(kfs[0].volume))):.3f}"
-    return f"volume={max(0.0, min(2.0, float(base_vol))):.3f}"
+        return f"volume={max(0.0, min(3.0, float(kfs[0].volume) * m)):.3f}"
+    return f"volume={max(0.0, min(3.0, float(base_vol) * m)):.3f}"
 
 
 def _render_emoji_sticker_png(text: str, out_path: Path, size: int = 256) -> Path:
-    """Render an emoji or badge text sticker onto a transparent RGBA PNG using Pillow."""
     from PIL import Image, ImageDraw, ImageFont
 
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -882,111 +927,34 @@ def _build_color_filter(
     out_label: str,
     color: ColorSettings,
     target_pix_fmt: str = "yuv420p",
+    tmp_dir: Optional[Path] = None,
+    tmp_files: Optional[List[Path]] = None,
 ) -> str:
-    """Build 10-bit accurate LUT + basic color grading filter graph."""
-    lut_path = get_lut_path(color.lut_id) if (color.lut_enabled and color.lut_id) else None
+    """
+    Build true 10-bit accurate color grading filter graph:
+      - All point-wise grading (LUT + HDR tone map + highlights/shadows + Master & RGB Tone Curves
+        + brightness/contrast/sat/temp/tint + 6-channel HSL + 3-way wheels + filter presets)
+        is baked into ONE 33x33x33 3D LUT and executed in `gbrp10le` via `lut3d=interp=tetrahedral`!
+      - Spatial filters (hqdn3d, unsharp, vignette, skin-masked beauty) run afterwards while preserving target_pix_fmt.
+    """
     parts: List[str] = []
     cur = in_label
 
-    if lut_path:
-        esc = ff_filter_path(lut_path)
-        intensity = max(0.0, min(1.0, float(color.lut_intensity)))
-        if intensity >= 0.995:
-            nxt = f"{out_label}_lut"
-            parts.append(f"{cur}format=gbrp10le,lut3d=file='{esc}'[{nxt}]")
-            cur = f"[{nxt}]"
-        elif intensity > 0.005:
-            a_lbl = f"{out_label}_luta"
-            b_lbl = f"{out_label}_lutb"
-            c_lbl = f"{out_label}_lutc"
-            m_lbl = f"{out_label}_lutm"
-            parts.append(f"{cur}format=gbrp10le,split=2[{a_lbl}][{b_lbl}]")
-            parts.append(f"[{a_lbl}]lut3d=file='{esc}'[{c_lbl}]")
-            parts.append(
-                f"[{c_lbl}][{b_lbl}]blend=all_expr='A*{intensity:.3f}+B*{1.0 - intensity:.3f}'[{m_lbl}]"
-            )
-            cur = f"[{m_lbl}]"
-
-    # Basic grading (eq + temperature + highlights/shadows + presets + quality enhance + vignette)
-    eq_args: List[str] = []
-    if abs(color.brightness) > 0.001:
-        eq_args.append(f"brightness={color.brightness:.3f}")
-    eff_contrast = color.contrast + (0.06 if color.enhance_quality else 0.0)
-    if abs(eff_contrast - 1.0) > 0.001:
-        eq_args.append(f"contrast={eff_contrast:.3f}")
-    eff_sat = color.saturation
-    if color.filter_preset == "bw_doc":
-        eff_sat = 0.0
-    elif color.filter_preset == "jp_fresh":
-        eff_sat *= 0.92
-    elif color.filter_preset == "fuji_film":
-        eff_sat *= 1.14
-    elif color.filter_preset == "black_gold":
-        eff_sat *= 0.85
-    if abs(eff_sat - 1.0) > 0.001:
-        eq_args.append(f"saturation={eff_sat:.3f}")
+    if needs_baked_color_lut(color):
+        lut_dir = tmp_dir or (Path.cwd() / ".tmp_luts")
+        lut_dir.mkdir(parents=True, exist_ok=True)
+        cube_file = lut_dir / f".baked_lut_{out_label}_{uuid.uuid4().hex[:6]}.cube"
+        bake_color_settings_to_cube(color, cube_file)
+        if tmp_files is not None:
+            tmp_files.append(cube_file)
+        esc = ff_filter_path(cube_file)
+        nxt = f"{out_label}_lut"
+        parts.append(f"{cur}format=gbrp10le,lut3d=file='{esc}':interp=tetrahedral[{nxt}]")
+        cur = f"[{nxt}]"
 
     grade_chain: List[str] = []
-    if eq_args:
-        grade_chain.append("eq=" + ":".join(eq_args))
 
-    if abs(color.temperature) > 0.01:
-        rs = max(-0.4, min(0.4, color.temperature * 0.25))
-        bs = max(-0.4, min(0.4, -color.temperature * 0.25))
-        grade_chain.append(f"colorbalance=rm={rs:.3f}:bm={bs:.3f}")
-
-    # SVIP Filter Presets color balance
-    preset_cb = {
-        "teal_orange": "colorbalance=rs=-0.08:bs=0.12:rh=0.14:bh=-0.10",
-        "jp_fresh": "colorbalance=bs=0.06:gs=0.04:bm=0.05",
-        "fuji_film": "colorbalance=gs=0.06:bs=0.04:rh=0.08:gh=0.03",
-        "black_gold": "colorbalance=rs=-0.04:bs=-0.06:rh=0.18:gh=0.08:bh=-0.16",
-        "warm_retro": "colorbalance=rs=0.06:rm=0.10:bm=-0.10:rh=0.12",
-    }.get(color.filter_preset)
-    if preset_cb:
-        grade_chain.append(preset_cb)
-
-    # 3-Way Color Wheels (Shadows / Midtones / Highlights RGB colorbalance)
-    ws_r = float(getattr(color, "wheel_shadows_r", 0.0) or 0.0)
-    ws_g = float(getattr(color, "wheel_shadows_g", 0.0) or 0.0)
-    ws_b = float(getattr(color, "wheel_shadows_b", 0.0) or 0.0)
-    wm_r = float(getattr(color, "wheel_mids_r", 0.0) or 0.0)
-    wm_g = float(getattr(color, "wheel_mids_g", 0.0) or 0.0)
-    wm_b = float(getattr(color, "wheel_mids_b", 0.0) or 0.0)
-    wh_r = float(getattr(color, "wheel_highs_r", 0.0) or 0.0)
-    wh_g = float(getattr(color, "wheel_highs_g", 0.0) or 0.0)
-    wh_b = float(getattr(color, "wheel_highs_b", 0.0) or 0.0)
-    if any(abs(v) > 0.005 for v in (ws_r, ws_g, ws_b, wm_r, wm_g, wm_b, wh_r, wh_g, wh_b)):
-        grade_chain.append(
-            f"colorbalance=rs={ws_r:.3f}:gs={ws_g:.3f}:bs={ws_b:.3f}:"
-            f"rm={wm_r:.3f}:gm={wm_g:.3f}:bm={wm_b:.3f}:"
-            f"rh={wh_r:.3f}:gh={wh_g:.3f}:bh={wh_b:.3f}"
-        )
-
-    # Highlights / Shadows tonal curve + Custom Tone Curve (curves=all='...')
-    t_curve = getattr(color, "tone_curve", None) or []
-    if len(t_curve) >= 2:
-        pts_sorted = sorted(t_curve, key=lambda p: p.x)
-        # Ensure distinct monotonically increasing X points
-        cleaned_pts: List[Tuple[float, float]] = []
-        for pt in pts_sorted:
-            cx = max(0.0, min(1.0, float(pt.x)))
-            cy = max(0.0, min(1.0, float(pt.y)))
-            if not cleaned_pts or cx - cleaned_pts[-1][0] >= 0.02:
-                cleaned_pts.append((cx, cy))
-        if len(cleaned_pts) >= 2 and any(abs(x - y) > 0.015 for x, y in cleaned_pts):
-            if cleaned_pts[0][0] > 0.01:
-                cleaned_pts.insert(0, (0.0, cleaned_pts[0][1]))
-            if cleaned_pts[-1][0] < 0.99:
-                cleaned_pts.append((1.0, cleaned_pts[-1][1]))
-            c_str = " ".join(f"{x:.3f}/{y:.3f}" for x, y in cleaned_pts)
-            grade_chain.append(f"curves=all='{c_str}'")
-    elif abs(color.highlights) > 0.02 or abs(color.shadows) > 0.02:
-        sh = max(0.05, min(0.45, 0.25 + color.shadows * 0.14))
-        hi = max(0.55, min(0.95, 0.75 + color.highlights * 0.14))
-        grade_chain.append(f"curves=all='0/0 0.25/{sh:.3f} 0.75/{hi:.3f} 1/1'")
-
-    # Honest Video Denoise (hqdn3d) & Edge Sharpness (unsharp) — distinct from AI super-resolution
+    # Video Denoise (hqdn3d) & Edge Sharpness (unsharp)
     v_denoise = getattr(color, "video_denoise", 0.0) or 0.0
     if v_denoise > 0.02 or color.enhance_quality:
         lvl = max(v_denoise, 0.45 if color.enhance_quality else 0.0)
@@ -1004,7 +972,6 @@ def _build_color_filter(
         ang = max(0.15, min(1.3, color.vignette * 1.15))
         grade_chain.append(f"vignette=angle={ang:.2f}")
 
-    # Skin-region masked Portrait Beauty (restricts bilateral/brightening/rosy to YCbCr skin tones so background stays crisp!)
     b_smooth = getattr(color, "beauty_smooth", 0.0) or 0.0
     b_whiten = getattr(color, "beauty_whiten", 0.0) or 0.0
     b_rosy = getattr(color, "beauty_rosy", 0.0) or 0.0
@@ -1015,18 +982,21 @@ def _build_color_filter(
         parts.append(f"{cur}{','.join(grade_chain)}[{out_label}]")
         return ";".join(parts)
 
-    # First apply base color grade into intermediate yuv420p stream
+    # Skin-region masked Portrait Beauty (keeps 10-bit when target_pix_fmt is 10-bit!)
     base_lbl = f"{out_label}_bbase"
-    grade_chain.append("format=yuv420p")
+    work_fmt = "yuv420p"  # maskedmerge + geq YCbCr 8-bit thresholds operate cleanly on 8-bit mask
+    grade_chain.append(f"format={work_fmt}")
     parts.append(f"{cur}{','.join(grade_chain)}[{base_lbl}]")
 
-    bo = f"{out_label}_bo"
-    bp = f"{out_label}_bp"
-    bm = f"{out_label}_bm"
-    bsm = f"{out_label}_bsm"
-    bms = f"{out_label}_bms"
-    bmk = f"{out_label}_bmk"
-    bo2 = f"{out_label}_bo2"
+    bo, bp, bm, bsm, bms, bmk, bo2 = (
+        f"{out_label}_bo",
+        f"{out_label}_bp",
+        f"{out_label}_bm",
+        f"{out_label}_bsm",
+        f"{out_label}_bms",
+        f"{out_label}_bmk",
+        f"{out_label}_bo2",
+    )
 
     beauty_ops: List[str] = []
     if b_smooth > 0.02:
@@ -1040,11 +1010,10 @@ def _build_color_filter(
         rm = min(0.18, b_rosy * 0.12)
         bm_v = -min(0.12, b_rosy * 0.06)
         beauty_ops.append(f"colorbalance=rm={rm:.3f}:bm={bm_v:.3f}")
-    beauty_ops.append("format=yuv420p")
+    beauty_ops.append(f"format={work_fmt}")
 
     parts.append(f"[{base_lbl}]split=3[{bo}][{bp}][{bm}]")
     parts.append(f"[{bp}]{','.join(beauty_ops)}[{bsm}]")
-    # Build feathered YCbCr skin-tone mask at 1/4 res (16x faster & smooth edges), then match ref dims
     parts.append(
         f"[{bm}]scale=max(32\\,iw/4):max(32\\,ih/4),"
         f"geq=lum='if(between(cb(X,Y),80,126)*between(cr(X,Y),132,174),225,0)':cb=128:cr=128,"
@@ -1053,6 +1022,87 @@ def _build_color_filter(
     parts.append(f"[{bms}][{bo}]scale2ref=flags=bilinear[{bmk}][{bo2}]")
     parts.append(f"[{bo2}][{bsm}][{bmk}]maskedmerge,format={target_pix_fmt}[{out_label}]")
     return ";".join(parts)
+
+
+def _build_mask_and_chromakey_filter(
+    in_label: str,
+    prefix: str,
+    mask,
+    chroma_key,
+    alpha_packed: bool,
+    aspect_ratio_val: float,
+    filters: List[str],
+) -> Tuple[str, bool]:
+    """
+    Shared ChromaKey + Parametric Mask (linear/circle/rect/mirror with true angle rotation
+    & aspect-ratio-corrected circle!) usable on BOTH V1 and V2..V8.
+    Returns (new_label, has_alpha).
+    """
+    cur = in_label
+    has_alpha = alpha_packed
+
+    if chroma_key and chroma_key.enabled and not alpha_packed:
+        ck_hex = chroma_key.color.lstrip("#")
+        if len(ck_hex) != 6:
+            ck_hex = "00B140"
+        ck_lbl = f"{prefix}_ck"
+        filters.append(
+            f"{cur}chromakey=0x{ck_hex}:{chroma_key.similarity:.2f}:{chroma_key.smoothness:.2f}[{ck_lbl}]"
+        )
+        cur = f"[{ck_lbl}]"
+        has_alpha = True
+
+    if mask and mask.type != "none":
+        cx = float(mask.center_x)
+        cy = float(mask.center_y)
+        msz = float(mask.size)
+        rad = math.radians(float(getattr(mask, "angle", 0.0) or 0.0))
+        ca = math.cos(rad)
+        sa = math.sin(rad)
+        # Rotated UV relative to mask center: rx, ry
+        dx = f"(X/W-{cx:.4f})"
+        dy = f"(Y/H-{cy:.4f})"
+        if abs(rad) > 1e-3:
+            rx = f"({dx}*{ca:.5f}-{dy}*{sa:.5f})"
+            ry = f"({dx}*{sa:.5f}+{dy}*{ca:.5f})"
+        else:
+            rx, ry = dx, dy
+
+        ar = max(0.3, min(3.0, float(aspect_ratio_val)))
+        if mask.type == "circle":
+            # True aspect-ratio corrected circle (no ellipse squash on 16:9 / 9:16!)
+            if ar >= 1.0:
+                cond = f"lte(hypot({rx}*{ar:.4f},{ry}),{msz * 0.5:.4f})"
+            else:
+                cond = f"lte(hypot({rx},{ry}/{ar:.4f}),{msz * 0.5:.4f})"
+        elif mask.type == "rect":
+            cond = f"lte(max(abs({rx}),abs({ry})),{msz * 0.5:.4f})"
+        elif mask.type == "linear":
+            cond = f"gte({ry}+{msz - 0.5:.4f},0)"
+        else:
+            cond = f"lte(abs({ry}),{msz * 0.45:.4f})"
+
+        val_expr = f"if({cond},0,255)" if mask.invert else f"if({cond},255,0)"
+        blur_rad = max(1, int(round(mask.feather * 24)))
+        m_rgb, m_src, m_sm, m_full, m_r2, m_out = (
+            f"{prefix}_mr",
+            f"{prefix}_ms",
+            f"{prefix}_msm",
+            f"{prefix}_mf",
+            f"{prefix}_mr2",
+            f"{prefix}_mo",
+        )
+        filters.append(f"{cur}format=rgba,split=2[{m_rgb}][{m_src}]")
+        filters.append(
+            f"[{m_src}]scale=max(32\\,iw/4):max(32\\,ih/4),format=gray,"
+            f"geq=lum='{val_expr}',boxblur={blur_rad}:1[{m_sm}]"
+        )
+        filters.append(f"[{m_sm}][{m_rgb}]scale2ref=flags=bilinear[{m_full}][{m_r2}]")
+        filters.append(f"[{m_r2}][{m_full}]alphamerge[{m_out}]")
+        cur = f"[{m_out}]"
+        has_alpha = True
+
+    return cur, has_alpha
 
 
 def _build_fit_filter(
@@ -1065,13 +1115,19 @@ def _build_fit_filter(
     scale_mult: float = 1.0,
     flip_horizontal: bool = False,
     crop=None,
+    pos_x: float = 0.0,
+    pos_y: float = 0.0,
+    apply_static_transform: bool = False,
+    target_fps: float = 30.0,
+    clip_dur: float = 10.0,
+    use_10bit: bool = False,
 ) -> str:
     rot_ops: List[str] = []
     if crop is not None:
-        cl = max(0.0, min(0.45, float(getattr(crop, "left", 0.0) or 0.0)))
-        cr = max(0.0, min(0.45, float(getattr(crop, "right", 0.0) or 0.0)))
-        ct = max(0.0, min(0.45, float(getattr(crop, "top", 0.0) or 0.0)))
-        cb = max(0.0, min(0.45, float(getattr(crop, "bottom", 0.0) or 0.0)))
+        cl = max(0.0, min(0.48, float(getattr(crop, "left", 0.0) or 0.0)))
+        cr = max(0.0, min(0.48, float(getattr(crop, "right", 0.0) or 0.0)))
+        ct = max(0.0, min(0.48, float(getattr(crop, "top", 0.0) or 0.0)))
+        cb = max(0.0, min(0.48, float(getattr(crop, "bottom", 0.0) or 0.0)))
         if cl > 0.001 or cr > 0.001 or ct > 0.001 or cb > 0.001:
             cw = max(0.1, 1.0 - cl - cr)
             ch = max(0.1, 1.0 - ct - cb)
@@ -1092,29 +1148,49 @@ def _build_fit_filter(
         rad = rot * math.pi / 180.0
         rot_ops.append(f"rotate={rad:.5f}:fillcolor=black:ow=rotw({rad:.5f}):oh=roth({rad:.5f})")
     rot_prefix = (",".join(rot_ops) + ",") if rot_ops else ""
+    ov_fmt = ":format=yuv420p10" if use_10bit else ""
+
+    needs_static = apply_static_transform and (
+        abs(scale_mult - 1.0) > 0.005 or abs(pos_x) > 0.003 or abs(pos_y) > 0.003
+    )
+    fit_lbl = f"{out_label}_fit" if needs_static else out_label
 
     if fit_mode == "cover":
-        return (
+        base_str = (
             f"{in_label}{rot_prefix}"
             f"scale={w}:{h}:force_original_aspect_ratio=increase,"
-            f"crop={w}:{h},setsar=1[{out_label}]"
+            f"crop={w}:{h},setsar=1[{fit_lbl}]"
         )
-    if fit_mode == "blur_bg":
-        bg = f"{out_label}_bg"
-        fg = f"{out_label}_fg"
-        bg2 = f"{out_label}_bg2"
-        fg2 = f"{out_label}_fg2"
-        return (
+    elif fit_mode == "blur_bg":
+        bg, fg, bg2, fg2 = f"{fit_lbl}_bg", f"{fit_lbl}_fg", f"{fit_lbl}_bg2", f"{fit_lbl}_fg2"
+        base_str = (
             f"{in_label}{rot_prefix}split=2[{bg}][{fg}];"
             f"[{bg}]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},boxblur=20:5,setsar=1[{bg2}];"
             f"[{fg}]scale={w}:{h}:force_original_aspect_ratio=decrease,setsar=1[{fg2}];"
-            f"[{bg2}][{fg2}]overlay=(W-w)/2:(H-h)/2[{out_label}]"
+            f"[{bg2}][{fg2}]overlay=(W-w)/2:(H-h)/2{ov_fmt}[{fit_lbl}]"
         )
-    # contain (default)
+    else:
+        base_str = (
+            f"{in_label}{rot_prefix}"
+            f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1[{fit_lbl}]"
+        )
+
+    if not needs_static:
+        return base_str
+
+    sw = max(32, int(round(w * max(0.2, min(4.0, scale_mult)))) // 2 * 2)
+    sh = max(32, int(round(h * max(0.2, min(4.0, scale_mult)))) // 2 * 2)
+    ox = int(round(pos_x * w * 0.5))
+    oy = int(round(pos_y * h * 0.5))
+    bg_l = f"{out_label}_sbg"
+    sc_l = f"{out_label}_ssc"
+    pix = "yuv420p10le" if use_10bit else "yuv420p"
     return (
-        f"{in_label}{rot_prefix}"
-        f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
-        f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1[{out_label}]"
+        f"{base_str};"
+        f"color=c=black:s={w}x{h}:r={target_fps:.3f}:d={clip_dur + 0.25:.3f},format={pix}[{bg_l}];"
+        f"[{fit_lbl}]scale={sw}:{sh}:flags=lanczos[{sc_l}];"
+        f"[{bg_l}][{sc_l}]overlay=x='(W-w)/2+{ox}':y='(H-h)/2+{oy}':shortest=1{ov_fmt}[{out_label}]"
     )
 
 
@@ -1152,13 +1228,29 @@ def _hex_to_ass_color(hex_color: str, alpha: int = 0) -> str:
     return f"&H{alpha:02X}{b}{g}{r}"
 
 
-def write_srt_file(mapped_subs: List[Dict], srt_path: Path) -> Path:
+def write_srt_file(
+    mapped_subs: List[Dict],
+    srt_path: Path,
+    range_start: Optional[float] = None,
+    range_end: Optional[float] = None,
+) -> Path:
     lines: List[str] = []
-    for idx, sub in enumerate(mapped_subs, start=1):
+    idx = 1
+    for sub in mapped_subs:
+        s = float(sub["start"])
+        e = float(sub["end"])
+        if range_start is not None and range_end is not None and range_end > range_start + 0.05:
+            if e <= range_start or s >= range_end:
+                continue
+            s = max(0.0, s - range_start)
+            e = min(range_end - range_start, e - range_start)
+            if e - s < 0.05:
+                continue
         lines.append(str(idx))
-        lines.append(f"{_sec_to_srt_ts(sub['start'])} --> {_sec_to_srt_ts(sub['end'])}")
+        lines.append(f"{_sec_to_srt_ts(s)} --> {_sec_to_srt_ts(e)}")
         lines.append(sub["text"])
         lines.append("")
+        idx += 1
     srt_path.write_text("\n".join(lines), encoding="utf-8-sig")
     return srt_path
 
@@ -1172,6 +1264,9 @@ def write_ass_file(
     border_style = 3 if style.bg_enabled else 1
     scaled_font = max(18, int(style.font_size * (h / 1080.0)))
     margin_v = max(20, int((1.0 - style.pos_y) * h))
+    shadow_val = 1 if getattr(style, "shadow_enabled", True) else 0
+    bold_val = 1 if getattr(style, "bold", True) else 0
+    italic_val = 1 if getattr(style, "italic", False) else 0
 
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -1181,7 +1276,7 @@ WrapStyle: 1
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{style.font_family},{scaled_font},{primary},{primary},{outline},{back},1,0,0,0,100,100,0,0,{border_style},{style.outline_width:.1f},1,2,48,48,{margin_v},1
+Style: Default,{style.font_family},{scaled_font},{primary},{primary},{outline},{back},{bold_val},{italic_val},0,0,100,100,{getattr(style, 'letter_spacing', 0)},0,{border_style},{style.outline_width:.1f},{shadow_val},2,48,48,{margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -1189,8 +1284,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     events: List[str] = []
     for sub in mapped_subs:
         txt = sub["text"].replace("\n", "\\N")
+        ti = int(sub.get("track_index", 0) or 0)
+        mv = margin_v + ti * int(scaled_font * 1.4)
         events.append(
-            f"Dialogue: 0,{_sec_to_ass_ts(sub['start'])},{_sec_to_ass_ts(sub['end'])},Default,,0,0,0,,{txt}"
+            f"Dialogue: 0,{_sec_to_ass_ts(sub['start'])},{_sec_to_ass_ts(sub['end'])},Default,,0,0,{mv},,{txt}"
         )
     ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8-sig")
     return ass_path
@@ -1209,55 +1306,39 @@ def render_lut_baked_segment(
     dur = max(0.05, source_end - source_start)
     nvenc = check_nvenc_support() if use_hw_accel else {}
 
-    # 10-bit gbrp10le LUT filter -> yuv420p10le (for HEVC) or yuv420p
     if nvenc.get("hevc_nvenc"):
         target_fmt = "p010le"
-        v_enc = [
-            "-c:v",
-            "hevc_nvenc",
-            "-profile:v",
-            "main10",
-            "-preset",
-            "p4",
-            "-cq",
-            "18",
-        ]
+        v_enc = ["-c:v", "hevc_nvenc", "-profile:v", "main10", "-preset", "p4", "-cq", "18"]
     else:
         target_fmt = "yuv420p10le"
         v_enc = ["-c:v", "libx265", "-crf", "18", "-preset", "medium"]
 
-    vf = _build_color_filter("[0:v]", "vout", color, target_pix_fmt=target_fmt)
-    cmd = [
-        FFMPEG_BIN,
-        "-y",
-        "-ss",
-        f"{source_start:.4f}",
-        "-t",
-        f"{dur:.4f}",
-        "-i",
-        str(src_path),
-        "-filter_complex",
-        vf,
-        "-map",
-        "[vout]",
-        "-map",
-        "0:a?",
+    tmp_files: List[Path] = []
+    vf = _build_color_filter(
+        "[0:v]", "vout", color, target_pix_fmt=target_fmt, tmp_dir=out_path.parent, tmp_files=tmp_files
+    )
+    is_img = src_path.suffix.lower() in IMAGE_EXTS
+    cmd = [FFMPEG_BIN, "-y"]
+    if is_img:
+        cmd += ["-loop", "1", "-framerate", "30", "-t", f"{dur:.4f}", "-i", str(src_path)]
+    else:
+        cmd += ["-ss", f"{source_start:.4f}", "-t", f"{dur:.4f}", "-i", str(src_path)]
+    cmd += [
+        "-filter_complex", vf,
+        "-map", "[vout]",
+        "-map", "0:a?",
         *v_enc,
-        "-color_primaries",
-        "bt709",
-        "-color_trc",
-        "bt709",
-        "-colorspace",
-        "bt709",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-movflags",
-        "+faststart",
-        str(out_path),
+        "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out_path),
     ]
-    _run_cmd(cmd)
+    try:
+        _run_cmd(cmd)
+    finally:
+        for tf in tmp_files:
+            try:
+                tf.unlink()
+            except Exception:
+                pass
     return out_path
 
 
@@ -1267,7 +1348,6 @@ def create_freeze_frame_video(
     source_time: float,
     duration: float = 3.0,
 ) -> Path:
-    """Extract an exact frame from source video and turn it into a freeze-frame MP4 clip."""
     pdir = project_dir(project_id)
     media_dir = pdir / "media"
     media_dir.mkdir(parents=True, exist_ok=True)
@@ -1278,17 +1358,7 @@ def create_freeze_frame_video(
 
     t = max(0.0, min(source_time, max(0.0, src_asset.duration - 0.05)))
     _run_cmd(
-        [
-            FFMPEG_BIN,
-            "-y",
-            "-ss",
-            f"{t:.4f}",
-            "-i",
-            src_asset.source_path,
-            "-vframes",
-            "1",
-            str(png_path),
-        ]
+        [FFMPEG_BIN, "-y", "-ss", f"{t:.4f}", "-i", src_asset.source_path, "-vframes", "1", str(png_path)]
     )
     fps = int(round(src_asset.fps or 30))
     nvenc = check_nvenc_support()
@@ -1299,22 +1369,10 @@ def create_freeze_frame_video(
     )
     _run_cmd(
         [
-            FFMPEG_BIN,
-            "-y",
-            "-loop",
-            "1",
-            "-i",
-            str(png_path),
-            "-t",
-            f"{duration:.2f}",
-            "-r",
-            str(fps),
-            "-vf",
-            "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
-            *v_enc,
-            "-movflags",
-            "+faststart",
-            str(out_mp4),
+            FFMPEG_BIN, "-y", "-loop", "1", "-i", str(png_path),
+            "-t", f"{duration:.2f}", "-r", str(fps),
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+            *v_enc, "-movflags", "+faststart", str(out_mp4),
         ]
     )
     try:
@@ -1325,110 +1383,33 @@ def create_freeze_frame_video(
 
 
 def convert_voiceover_to_wav(src_path: Path, dst_wav: Path) -> float:
-    """Convert uploaded browser WebM/Opus/WAV voiceover into clean 44.1kHz stereo WAV."""
     dst_wav.parent.mkdir(parents=True, exist_ok=True)
     _run_cmd(
-        [
-            FFMPEG_BIN,
-            "-y",
-            "-i",
-            str(src_path),
-            "-vn",
-            "-acodec",
-            "pcm_s16le",
-            "-ar",
-            "44100",
-            "-ac",
-            "2",
-            str(dst_wav),
-        ]
+        [FFMPEG_BIN, "-y", "-i", str(src_path), "-vn", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2", str(dst_wav)]
     )
     return probe_audio_duration(dst_wav)
 
 
-def _build_text_overlays_filter(
-    in_label: str,
-    out_label: str,
-    overlays,
-    w: int,
-    h: int,
-    tmp_dir: Path,
-) -> Tuple[str, List[Path]]:
-    font_path = _resolve_windows_cjk_font()
-    font_arg = f"fontfile='{ff_filter_path(font_path)}':" if font_path else ""
-    tmp_files: List[Path] = []
-    chain: List[str] = []
-
-    for idx, ov in enumerate(overlays):
-        if not ov.text.strip():
-            continue
-        txt_file = tmp_dir / f".ov_{idx:04d}.txt"
-        raw_txt = ov.text.strip() + (f"\n{ov.subtext.strip()}" if ov.subtext.strip() else "")
-        if getattr(ov, "vertical", False):
-            raw_txt = "\n".join(ch for ch in raw_txt.replace("\n", " "))
-        txt_file.write_text(raw_txt, encoding="utf-8")
-        tmp_files.append(txt_file)
-        t_esc = ff_filter_path(txt_file)
-        ov_scale = max(0.3, min(3.0, float(getattr(ov, "scale", 1.0) or 1.0)))
-        scaled_size = max(18, int(ov.font_size * ov_scale * (h / 1080.0)))
-        col = ov.color.lstrip("#")
-        if len(col) != 6:
-            col = "FFFFFF"
-        preset = getattr(ov, "font_preset", "default") or "default"
-        border_col = "000000"
-        border_w = 2
-        if preset == "neon":
-            col = "00F5FF"
-            border_col = "FF2A85"
-            border_w = 3
-        elif preset == "gold":
-            col = "FFD75E"
-            border_col = "5A3300"
-            border_w = 3
-        elif preset == "variety":
-            col = "FFE600"
-            border_col = "D91E18"
-            border_w = 4
-        elif preset == "bubble":
-            col = "FFFFFF"
-            border_col = "FF6FA5"
-            border_w = 4
-        elif preset == "minimal":
-            border_w = 1
-
-        t_s = max(0.0, ov.timeline_start)
-        t_e = t_s + max(0.2, ov.duration)
-        tkfs = getattr(ov, "track_keyframes", None) or []
-
-        if len(tkfs) >= 2:
-            x_pts = [(t_s + kf.time, max(0.0, min(w - 40.0, kf.pos_x * w - scaled_size))) for kf in tkfs]
-            y_pts = [(t_s + kf.time, max(0.0, min(h - 40.0, kf.pos_y * h - scaled_size * 0.5))) for kf in tkfs]
-            x_expr = f"'{_build_pwl_expr(x_pts)}'"
-            y_expr = f"'{_build_pwl_expr(y_pts)}'"
-            box_args = "box=1:boxcolor=0x000000@0.65:boxborderw=12:"
-        elif ov.style in ("chapter_title", "center_big"):
-            x_expr = f"{int(w * ov.pos_x)}" if abs(ov.pos_x - 0.06) > 0.01 else "(w-text_w)/2"
-            y_expr = f"{int(h * ov.pos_y)}" if abs(ov.pos_y - 0.08) > 0.01 else "(h-text_h)/2"
-            box_args = "" if preset == "minimal" else "box=1:boxcolor=0x000000@0.48:boxborderw=18:"
-        elif ov.style == "lower_third":
-            x_expr = f"{int(w * ov.pos_x)}" if abs(ov.pos_x - 0.06) > 0.01 else f"{int(w * 0.06)}"
-            y_expr = f"{int(h * ov.pos_y)}" if abs(ov.pos_y - 0.08) > 0.01 else f"{int(h * 0.78)}"
-            box_args = "" if preset == "minimal" else "box=1:boxcolor=0x000000@0.65:boxborderw=14:"
-        else:
-            # location_badge
-            x_expr = f"{int(w * ov.pos_x)}"
-            y_expr = f"{int(h * ov.pos_y)}"
-            box_args = "" if preset == "minimal" else "box=1:boxcolor=0x000000@0.62:boxborderw=12:"
-
-        chain.append(
-            f"drawtext={font_arg}textfile='{t_esc}':reload=0:"
-            f"fontsize={scaled_size}:fontcolor=0x{col}:borderw={border_w}:bordercolor=0x{border_col}:"
-            f"{box_args}x={x_expr}:y={y_expr}:enable='between(t,{t_s:.3f},{t_e:.3f})'"
-        )
-
-    if not chain:
-        return "", []
-    return f"{in_label}{','.join(chain)}[{out_label}]", tmp_files
+def _resolve_project_sequence(project: ProjectState, sequence_id: Optional[str]) -> ProjectState:
+    """If sequence_id targets a non-active TimelineSequence, project its tracks onto a shallow copy."""
+    if not sequence_id or sequence_id == getattr(project, "active_sequence_id", "seq_main"):
+        return project
+    seq = next((s for s in (getattr(project, "sequences", None) or []) if s.id == sequence_id), None)
+    if not seq:
+        return project
+    return project.model_copy(
+        update={
+            "clips": list(seq.clips),
+            "bgm_clips": list(seq.bgm_clips),
+            "voiceover_clips": list(seq.voiceover_clips),
+            "text_overlays": list(seq.text_overlays),
+            "adjustment_clips": list(seq.adjustment_clips),
+            "effect_clips": list(seq.effect_clips),
+            "sticker_clips": list(seq.sticker_clips),
+            "markers": list(seq.markers),
+            "subtitles": list(seq.subtitles),
+        }
+    )
 
 
 def render_export_mp4(
@@ -1438,13 +1419,26 @@ def render_export_mp4(
     proc_cb: Optional[Callable[[subprocess.Popen], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> Dict:
+    project = _resolve_project_sequence(project, getattr(req, "sequence_id", None))
     pdir = project_dir(project.id)
+    custom_out_dir = getattr(req, "output_dir", None)
     exports_dir = pdir / "exports"
+    if custom_out_dir and str(custom_out_dir).strip():
+        cand_dir = Path(str(custom_out_dir).strip())
+        try:
+            if not cand_dir.is_file():
+                cand_dir.mkdir(parents=True, exist_ok=True)
+                exports_dir = cand_dir
+        except Exception:
+            exports_dir = pdir / "exports"
     exports_dir.mkdir(parents=True, exist_ok=True)
+    work_tmp_dir = pdir / "exports" / f".tmp_render_{uuid.uuid4().hex[:6]}"
+    work_tmp_dir.mkdir(parents=True, exist_ok=True)
 
     magnet_enabled = getattr(project, "magnet_enabled", True)
-    recompute_v1_timeline(project.clips, magnet_enabled)
-    active_v1 = [c for c in project.clips if c.track == "V1" and not c.disabled]
+    expanded_clips = expand_compound_clips(project.clips)
+    recompute_v1_timeline(expanded_clips, magnet_enabled)
+    active_v1 = [c for c in expanded_clips if c.track == "V1" and not c.disabled]
     if not magnet_enabled:
         active_v1.sort(key=lambda c: c.timeline_start)
     if not active_v1:
@@ -1452,45 +1446,81 @@ def render_export_mp4(
 
     assets_by_id = {a.id: a for a in project.assets}
     w, h = _target_dimensions(project.aspect_ratio, req.resolution)
+    ar_val = float(w) / max(1.0, float(h))
     target_fps = float(req.fps or project.fps or 30.0)
     export_fmt = getattr(req, "export_format", "mp4") or "mp4"
+    is_audio_only = export_fmt in ("mp3", "wav")
+    req_codec = getattr(req, "codec", "auto") or "auto"
+    out_ext = "mov" if (export_fmt == "mp4" and req_codec == "prores") else export_fmt
+
     ts_str = datetime.now().strftime("%Y%m%d_%H%M%S")
     safe_name = re.sub(r'[\\/:*?"<>|]+', "_", req.filename or f"{project.name}_{ts_str}")
-    base_stem = re.sub(r"\.(mp4|mp3|wav|gif)$", "", safe_name, flags=re.IGNORECASE)
-    out_mp4 = exports_dir / f"{base_stem}.{export_fmt}"
+    base_stem = re.sub(r"\.(mp4|mov|mp3|wav|gif)$", "", safe_name, flags=re.IGNORECASE)
+    out_mp4 = exports_dir / f"{base_stem}.{out_ext}"
 
-    # Export SRT / ASS subtitles (only for video/gif formats)
+    rng_s = getattr(req, "range_start", None)
+    rng_e = getattr(req, "range_end", None)
+    has_range = rng_s is not None and rng_e is not None and rng_e > rng_s + 0.05
+
     mapped_subs = map_subtitles_to_timeline(project)
     srt_path: Optional[Path] = None
-    ass_path: Optional[Path] = None
-    if export_fmt == "mp4":
-        if req.export_srt and mapped_subs:
-            srt_path = write_srt_file(mapped_subs, out_mp4.with_suffix(".srt"))
-        if req.burn_subtitles and project.subtitle_style.enabled and mapped_subs:
-            ass_path = write_ass_file(
-                mapped_subs, project.subtitle_style, w, h, exports_dir / f".tmp_{ts_str}.ass"
-            )
+    if export_fmt == "mp4" and req.export_srt and mapped_subs:
+        srt_path = write_srt_file(
+            mapped_subs,
+            out_mp4.with_suffix(".srt"),
+            range_start=rng_s if has_range else None,
+            range_end=rng_e if has_range else None,
+        )
 
     if progress_cb:
-        progress_cb(12, "正在构建多轨音视频与 10-bit LUT 渲染管线...")
+        msg = (
+            "正在构建纯音频多轨混音管线..."
+            if is_audio_only
+            else "正在构建多轨音视频与真 10-bit LUT 渲染管线..."
+        )
+        progress_cb(12, msg)
 
-    # Register unique input files (videos, images with -loop 1, audio) to minimize FFmpeg handles
-    input_specs: List[Tuple[str, bool]] = []
-    input_idx: Dict[Tuple[str, bool], int] = {}
+    # Input registry: supports optional fast input seeking (-ss/-t) for large long-Vlog sources!
+    # Spec tuple: (path, is_image, ss_opt, t_opt, use_hwaccel)
+    input_specs: List[Tuple[str, bool, Optional[float], Optional[float], bool]] = []
+    shared_input_idx: Dict[Tuple[str, bool], int] = {}
 
-    def add_input(p: str, is_image: bool = False) -> int:
+    def add_shared_input(p: str, is_image: bool = False) -> int:
         key = (p, is_image)
-        if key not in input_idx:
-            input_idx[key] = len(input_specs)
-            input_specs.append(key)
-        return input_idx[key]
+        if key not in shared_input_idx:
+            shared_input_idx[key] = len(input_specs)
+            input_specs.append((p, is_image, None, None, False))
+        return shared_input_idx[key]
+
+    def add_fast_video_input(p: str, is_image: bool, s: float, e: float, asset_dur: float) -> Tuple[int, float]:
+        """Use input-level -ss seeking when slicing far into a long source video (keeps <= 40 inputs)."""
+        if not is_image and s > 8.0 and asset_dur > 45.0 and len(input_specs) < 40:
+            seek_base = max(0.0, s - 0.15)
+            read_dur = (e - seek_base) + 0.35
+            idx = len(input_specs)
+            input_specs.append((p, False, seek_base, read_dur, False))
+            return idx, seek_base
+        return add_shared_input(p, is_image=is_image), 0.0
 
     nvenc = check_nvenc_support() if req.use_hw_accel else {}
-    use_10bit = req.bit_depth == 10 and export_fmt == "mp4"
+    use_10bit = (req.bit_depth == 10 or req_codec == "prores") and export_fmt == "mp4"
     clip_pix_fmt = "yuv420p10le" if use_10bit else "yuv420p"
+    ov_fmt = ":format=yuv420p10" if use_10bit else ""
+
+    track_vols = getattr(project, "track_volumes", None) or {}
+    track_pans = getattr(project, "track_pans", None) or {}
+    track_muted = getattr(project, "track_muted", None) or {}
+    master_vol = max(0.0, min(2.0, float(getattr(project, "master_volume", 1.0) or 1.0)))
+
+    def _track_gain(key: str) -> float:
+        if track_muted.get(key):
+            return 0.0
+        return max(0.0, min(2.0, float(track_vols.get(key, 1.0))))
 
     filters: List[str] = []
-    v1_segs: List[Tuple[str, str, float, str, float]] = []  # (v_lbl, a_lbl, dur, trans_type, trans_dur)
+    tmp_files: List[Path] = []
+    # (v_lbl, a_lbl, voc_lbl, dur, tr_type, tr_dur, had_gap_before)
+    v1_segs: List[Tuple[str, str, str, float, str, float, bool]] = []
     total_v1_dur = 0.0
     v1_cursor = 0.0
 
@@ -1499,39 +1529,39 @@ def render_export_mp4(
         if not asset:
             continue
         is_img = getattr(asset, "media_type", "video") == "image" or Path(asset.source_path).suffix.lower() in IMAGE_EXTS
-        src_i = add_input(asset.source_path, is_image=is_img)
         s = max(0.0, clip.source_start)
         e = min(asset.duration, clip.source_end) if asset.duration > 0 else clip.source_end
         if e - s < 0.04:
             continue
-        # Non-magnetic V1 intentional gap -> black video + silent audio segment
+
+        had_gap_before = False
         if not magnet_enabled and clip.timeline_start > v1_cursor + 0.04:
             gap_d = clip.timeline_start - v1_cursor
             vg = f"vgap_{idx}"
             ag = f"agap_{idx}"
-            filters.append(
-                f"color=c=black:s={w}x{h}:r={target_fps:.3f}:d={gap_d:.4f},format={clip_pix_fmt}[{vg}]"
-            )
-            filters.append(
-                f"anullsrc=r=44100:cl=stereo,atrim=0:{gap_d:.4f},asetpts=PTS-STARTPTS[{ag}]"
-            )
-            v1_segs.append((vg, ag, gap_d, "none", 0.0))
+            avg = f"avgap_{idx}"
+            if not is_audio_only:
+                filters.append(
+                    f"color=c=black:s={w}x{h}:r={target_fps:.3f}:d={gap_d:.4f},format={clip_pix_fmt}[{vg}]"
+                )
+            filters.append(f"anullsrc=r=44100:cl=stereo,atrim=0:{gap_d:.4f},asetpts=PTS-STARTPTS[{ag}]")
+            filters.append(f"anullsrc=r=44100:cl=stereo,atrim=0:{gap_d:.4f},asetpts=PTS-STARTPTS[{avg}]")
+            v1_segs.append((vg, ag, avg, gap_d, "none", 0.0, False))
             total_v1_dur += gap_d
             v1_cursor += gap_d
+            had_gap_before = True
 
         has_curve = clip_has_speed_curve(clip)
         spd = max(0.25, min(8.0, clip.speed))
         src_dur = e - s
         if has_curve:
-            seg_n = min(10, max(4, int(round(src_dur * 2.0))))
+            seg_n = min(12, max(4, int(round(src_dur * 2.5))))
             curve_segs: List[Tuple[float, float, float]] = []
             clip_out_dur = 0.0
             for k in range(seg_n):
-                u0 = k / seg_n
-                u1 = (k + 1) / seg_n
-                t0 = s + u0 * src_dur
-                t1 = s + u1 * src_dur
-                sp_k = max(0.25, min(6.0, evaluate_speed_curve_at(clip.speed_curve, (u0 + u1) * 0.5)))
+                u0, u1 = k / seg_n, (k + 1) / seg_n
+                t0, t1 = s + u0 * src_dur, s + u1 * src_dur
+                sp_k = max(0.15, min(6.0, evaluate_speed_curve_at(clip.speed_curve, (u0 + u1) * 0.5)))
                 curve_segs.append((t0, t1, sp_k))
                 clip_out_dur += (t1 - t0) / sp_k
             avg_spd = src_dur / max(0.05, clip_out_dur)
@@ -1542,94 +1572,191 @@ def render_export_mp4(
         total_v1_dur += clip_out_dur
         v1_cursor += clip_out_dur
 
-        # --- Video branch (supports Speed Curve + Optical Flow Slow-Mo + Free Crop + Animations) ---
-        v_trim = f"vt{idx}"
-        v_fit = f"vf{idx}"
         v_col = f"vc{idx}"
-        if getattr(clip, "optical_flow", False) and (avg_spd < 0.99 or any(x[2] < 0.95 for x in curve_segs)):
-            fps_op = f"minterpolate=fps={target_fps:.3f}:mi_mode=mci:mc_mode=aobmc"
-        else:
-            fps_op = f"fps={target_fps:.3f}"
-        if has_curve:
-            sub_v_labels = []
-            for k, (t0, t1, sp_k) in enumerate(curve_segs):
-                lbl = f"vsc{idx}_{k}"
-                filters.append(
-                    f"[{src_i}:v]trim=start={t0:.4f}:end={t1:.4f},setpts=(PTS-STARTPTS)/{sp_k:.5f}[{lbl}]"
-                )
-                sub_v_labels.append(f"[{lbl}]")
-            filters.append(f"{''.join(sub_v_labels)}concat=n={len(sub_v_labels)}:v=1:a=0,{fps_op}[{v_trim}]")
-        else:
-            pts_expr = f"setpts=(PTS-STARTPTS)/{spd:.5f}" if abs(spd - 1.0) > 0.001 else "setpts=PTS-STARTPTS"
-            filters.append(f"[{src_i}:v]trim=start={s:.4f}:end={e:.4f},{pts_expr},{fps_op}[{v_trim}]")
-        filters.append(
-            _build_fit_filter(
-                f"[{v_trim}]",
-                v_fit,
-                w,
-                h,
-                clip.transform.fit_mode,
-                clip.transform.rotation,
-                clip.transform.scale,
-                clip.transform.flip_horizontal,
-                crop=getattr(clip.transform, "crop", None),
-            )
-        )
-        # Apply Keyframe Animation (Zoom / Pan / 9:16 Auto-Reframe) or Clip In/Out Zoom Animation
-        v_kf_in = f"[{v_fit}]"
-        kfs = getattr(clip, "keyframes", None) or []
-        anim = getattr(clip, "animation", None)
-        if len(kfs) >= 2:
-            # Check if pan/zoom actually varies
-            scales = [max(0.4, min(3.0, kf.scale)) for kf in kfs]
-            xs = [kf.pos_x for kf in kfs]
-            ys = [kf.pos_y for kf in kfs]
-            if (max(scales) - min(scales) > 0.01) or (max(xs) - min(xs) > 0.01) or (max(ys) - min(ys) > 0.01):
-                s_expr = _build_pwl_expr([(kf.time, max(0.4, min(3.0, kf.scale))) for kf in kfs])
-                px_expr = _build_pwl_expr([(kf.time, kf.pos_x) for kf in kfs])
-                py_expr = _build_pwl_expr([(kf.time, kf.pos_y) for kf in kfs])
-                v_bg = f"vkb{idx}"
-                v_sc = f"vks{idx}"
-                v_kf = f"vkf{idx}"
-                filters.append(
-                    f"color=c=black:s={w}x{h}:r={target_fps:.3f}:d={clip_out_dur + 0.2:.3f}[{v_bg}]"
-                )
-                filters.append(
-                    f"[{v_fit}]scale=w='max(32,trunc(iw*({s_expr})/2)*2)':h='max(32,trunc(ih*({s_expr})/2)*2)':eval=frame[{v_sc}]"
-                )
-                filters.append(
-                    f"[{v_bg}][{v_sc}]overlay=x='(W-w)/2+({px_expr})*{w / 2:.1f}':y='(H-h)/2+({py_expr})*{h / 2:.1f}':shortest=1[{v_kf}]"
-                )
-                v_kf_in = f"[{v_kf}]"
-        elif anim and (anim.in_type == "zoom_in" or anim.out_type == "zoom_out"):
-            pts_s: List[Tuple[float, float]] = [(0.0, 0.84 if anim.in_type == "zoom_in" else 1.0)]
-            if anim.in_type == "zoom_in":
-                pts_s.append((min(anim.in_duration, clip_out_dur * 0.45), 1.0))
-            if anim.out_type == "zoom_out":
-                pts_s.append((max(0.05, clip_out_dur - min(anim.out_duration, clip_out_dur * 0.45)), 1.0))
-                pts_s.append((clip_out_dur, 0.84))
-            else:
-                pts_s.append((clip_out_dur, 1.0))
-            s_expr = _build_pwl_expr(pts_s)
-            v_bg, v_sc, v_kf = f"vkb{idx}", f"vks{idx}", f"vkf{idx}"
-            filters.append(f"color=c=black:s={w}x{h}:r={target_fps:.3f}:d={clip_out_dur + 0.2:.3f}[{v_bg}]")
-            filters.append(
-                f"[{v_fit}]scale=w='max(32,trunc(iw*({s_expr})/2)*2)':h='max(32,trunc(ih*({s_expr})/2)*2)':eval=frame[{v_sc}]"
-            )
-            filters.append(f"[{v_bg}][{v_sc}]overlay=x='(W-w)/2':y='(H-h)/2':shortest=1[{v_kf}]")
-            v_kf_in = f"[{v_kf}]"
+        if not is_audio_only:
+            src_i, seek_base = add_fast_video_input(asset.source_path, is_img, s, e, asset.duration)
+            rs = max(0.0, s - seek_base)
+            re_t = max(rs + 0.04, e - seek_base)
 
-        filters.append(_build_color_filter(v_kf_in, v_col, clip.color, target_pix_fmt=clip_pix_fmt))
-        # V1 Fade / Blur-In animations
-        if anim and (anim.in_type in ("fade", "blur_in") or anim.out_type == "fade"):
+            v_trim = f"vt{idx}"
+            v_fit = f"vf{idx}"
+            if getattr(clip, "optical_flow", False) and (avg_spd < 0.99 or any(x[2] < 0.95 for x in curve_segs)):
+                fps_op = f"minterpolate=fps={target_fps:.3f}:mi_mode=mci:mc_mode=aobmc"
+            else:
+                fps_op = f"fps={target_fps:.3f}"
+
+            if has_curve:
+                sub_v_labels = []
+                for k, (t0, t1, sp_k) in enumerate(curve_segs):
+                    lbl = f"vsc{idx}_{k}"
+                    filters.append(
+                        f"[{src_i}:v]trim=start={max(0.0, t0 - seek_base):.4f}:end={max(0.01, t1 - seek_base):.4f},"
+                        f"setpts=(PTS-STARTPTS)/{sp_k:.5f}[{lbl}]"
+                    )
+                    sub_v_labels.append(f"[{lbl}]")
+                filters.append(f"{''.join(sub_v_labels)}concat=n={len(sub_v_labels)}:v=1:a=0,{fps_op}[{v_trim}]")
+            else:
+                pts_expr = f"setpts=(PTS-STARTPTS)/{spd:.5f}" if abs(spd - 1.0) > 0.001 else "setpts=PTS-STARTPTS"
+                filters.append(f"[{src_i}:v]trim=start={rs:.4f}:end={re_t:.4f},{pts_expr},{fps_op}[{v_trim}]")
+
+            kfs = getattr(clip, "keyframes", None) or []
+            anim = getattr(clip, "animation", None)
+            has_kfs = len(kfs) >= 2
+            filters.append(
+                _build_fit_filter(
+                    f"[{v_trim}]",
+                    v_fit,
+                    w,
+                    h,
+                    clip.transform.fit_mode,
+                    clip.transform.rotation if not has_kfs else 0.0,
+                    clip.transform.scale,
+                    clip.transform.flip_horizontal,
+                    crop=getattr(clip.transform, "crop", None),
+                    pos_x=clip.transform.pos_x,
+                    pos_y=clip.transform.pos_y,
+                    apply_static_transform=not has_kfs,
+                    target_fps=target_fps,
+                    clip_dur=clip_out_dur,
+                    use_10bit=use_10bit,
+                )
+            )
+
+            # V1 Keyframes (scale, pos_x, pos_y, rotation, opacity with easing!)
+            v_kf_in = f"[{v_fit}]"
+            if has_kfs:
+                scales = [max(0.25, min(4.0, kf.scale)) for kf in kfs]
+                xs = [kf.pos_x for kf in kfs]
+                ys = [kf.pos_y for kf in kfs]
+                rots = [float(kf.rotation) for kf in kfs]
+                opas = [max(0.0, min(1.0, float(kf.opacity))) for kf in kfs]
+                any_motion = (
+                    (max(scales) - min(scales) > 0.005)
+                    or (max(xs) - min(xs) > 0.005)
+                    or (max(ys) - min(ys) > 0.005)
+                    or (max(rots) - min(rots) > 0.2)
+                    or (max(opas) - min(opas) > 0.01)
+                    or any(abs(v - 1.0) > 0.01 for v in scales)
+                    or any(abs(v) > 0.005 for v in xs + ys + rots)
+                )
+                if any_motion:
+                    s_expr = _build_pwl_expr(_sample_eased_kfs(kfs, lambda k: max(0.25, min(4.0, k.scale))))
+                    px_expr = _build_pwl_expr(_sample_eased_kfs(kfs, lambda k: k.pos_x))
+                    py_expr = _build_pwl_expr(_sample_eased_kfs(kfs, lambda k: k.pos_y))
+                    v_bg, v_sc, v_kf = f"vkb{idx}", f"vks{idx}", f"vkf{idx}"
+                    filters.append(
+                        f"color=c=black:s={w}x{h}:r={target_fps:.3f}:d={clip_out_dur + 0.25:.3f},format={clip_pix_fmt}[{v_bg}]"
+                    )
+                    kf_chain = [
+                        f"scale=w='max(32,trunc(iw*({s_expr})/2)*2)':h='max(32,trunc(ih*({s_expr})/2)*2)':eval=frame"
+                    ]
+                    if max(abs(r) for r in rots) > 0.2:
+                        rot_expr = _build_pwl_expr(_sample_eased_kfs(kfs, lambda k: float(k.rotation) * math.pi / 180.0))
+                        kf_chain.append(f"format=rgba,rotate='{rot_expr}':c=none:ow=hypot(iw\\,ih):oh=hypot(iw\\,ih)")
+                    if min(opas) < 0.99:
+                        op_expr = _build_pwl_expr(_sample_eased_kfs(kfs, lambda k: max(0.0, min(1.0, float(k.opacity)))))
+                        kf_chain.append(f"format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*({op_expr})'")
+                    filters.append(f"[{v_fit}]{','.join(kf_chain)}[{v_sc}]")
+                    filters.append(
+                        f"[{v_bg}][{v_sc}]overlay=x='(W-w)/2+({px_expr})*{w / 2:.1f}':y='(H-h)/2+({py_expr})*{h / 2:.1f}':shortest=1{ov_fmt}[{v_kf}]"
+                    )
+                    v_kf_in = f"[{v_kf}]"
+            elif anim and (
+                anim.in_type in ("zoom_in", "slide_left", "slide_right", "slide_up", "slide_down")
+                or anim.out_type in ("zoom_out", "slide_left", "slide_right", "slide_up", "slide_down")
+            ):
+                # V1 Zoom + Slide IN/OUT animations
+                v_bg, v_sc, v_kf = f"vkb{idx}", f"vks{idx}", f"vkf{idx}"
+                filters.append(
+                    f"color=c=black:s={w}x{h}:r={target_fps:.3f}:d={clip_out_dur + 0.25:.3f},format={clip_pix_fmt}[{v_bg}]"
+                )
+                if anim.in_type == "zoom_in" or anim.out_type == "zoom_out":
+                    pts_s: List[Tuple[float, float]] = [(0.0, 0.84 if anim.in_type == "zoom_in" else 1.0)]
+                    if anim.in_type == "zoom_in":
+                        pts_s.append((min(anim.in_duration, clip_out_dur * 0.45), 1.0))
+                    if anim.out_type == "zoom_out":
+                        pts_s.append((max(0.05, clip_out_dur - min(anim.out_duration, clip_out_dur * 0.45)), 1.0))
+                        pts_s.append((clip_out_dur, 0.84))
+                    else:
+                        pts_s.append((clip_out_dur, 1.0))
+                    s_expr = _build_pwl_expr(pts_s)
+                    filters.append(
+                        f"[{v_fit}]scale=w='max(32,trunc(iw*({s_expr})/2)*2)':h='max(32,trunc(ih*({s_expr})/2)*2)':eval=frame[{v_sc}]"
+                    )
+                else:
+                    filters.append(f"[{v_fit}]null[{v_sc}]")
+
+                ox_e = "(W-w)/2"
+                oy_e = "(H-h)/2"
+                if anim.in_type in ("slide_left", "slide_right", "slide_up", "slide_down"):
+                    sd = max(0.1, min(anim.in_duration, clip_out_dur * 0.45))
+                    prog = f"min(1,max(0,t/{sd:.3f}))"
+                    if anim.in_type == "slide_left":
+                        ox_e = f"{ox_e}+(1-{prog})*{w}"
+                    elif anim.in_type == "slide_right":
+                        ox_e = f"{ox_e}-(1-{prog})*{w}"
+                    elif anim.in_type == "slide_up":
+                        oy_e = f"{oy_e}+(1-{prog})*{h}"
+                    elif anim.in_type == "slide_down":
+                        oy_e = f"{oy_e}-(1-{prog})*{h}"
+                if anim.out_type in ("slide_left", "slide_right", "slide_up", "slide_down"):
+                    sd = max(0.1, min(anim.out_duration, clip_out_dur * 0.45))
+                    ost = max(0.0, clip_out_dur - sd)
+                    prog = f"min(1,max(0,(t-{ost:.3f})/{sd:.3f}))"
+                    if anim.out_type == "slide_left":
+                        ox_e = f"{ox_e}-{prog}*{w}"
+                    elif anim.out_type == "slide_right":
+                        ox_e = f"{ox_e}+{prog}*{w}"
+                    elif anim.out_type == "slide_up":
+                        oy_e = f"{oy_e}-{prog}*{h}"
+                    elif anim.out_type == "slide_down":
+                        oy_e = f"{oy_e}+{prog}*{h}"
+                filters.append(f"[{v_bg}][{v_sc}]overlay=x='{ox_e}':y='{oy_e}':shortest=1{ov_fmt}[{v_kf}]")
+                v_kf_in = f"[{v_kf}]"
+
+            # True 10-bit Color Grade + HSL + Curves + Wheels + Beauty
+            filters.append(
+                _build_color_filter(
+                    v_kf_in, v_col, clip.color,
+                    target_pix_fmt=clip_pix_fmt, tmp_dir=work_tmp_dir, tmp_files=tmp_files,
+                )
+            )
+
+            # V1 Mask & ChromaKey + Static Opacity (composited over black)
+            v1_has_mask = bool(getattr(clip, "mask", None) and clip.mask.type != "none")
+            v1_has_ck = bool(getattr(clip, "chroma_key", None) and clip.chroma_key.enabled)
+            v1_static_op = (not has_kfs) and (float(clip.transform.opacity) < 0.99)
+            if v1_has_mask or v1_has_ck or v1_static_op:
+                cur_m, _ = _build_mask_and_chromakey_filter(
+                    f"[{v_col}]", f"v1m{idx}",
+                    getattr(clip, "mask", None), getattr(clip, "chroma_key", None),
+                    False, ar_val, filters,
+                )
+                if v1_static_op:
+                    op_l = f"v1op{idx}"
+                    filters.append(f"{cur_m}format=rgba,colorchannelmixer=aa={float(clip.transform.opacity):.3f}[{op_l}]")
+                    cur_m = f"[{op_l}]"
+                bg_m = f"v1mbg{idx}"
+                out_m = f"v1mo{idx}"
+                filters.append(
+                    f"color=c=black:s={w}x{h}:r={target_fps:.3f}:d={clip_out_dur + 0.25:.3f},format={clip_pix_fmt}[{bg_m}]"
+                )
+                filters.append(f"[{bg_m}]{cur_m}overlay=x=0:y=0:shortest=1{ov_fmt}[{out_m}]")
+                v_col = out_m
+
+            # V1 Fade / Blur-In animations (plus fade-in from black if preceded by non-magnetic gap with transition)
             anim_ops: List[str] = []
-            if anim.in_type == "blur_in":
+            if anim and anim.in_type == "blur_in":
                 bd = min(anim.in_duration, clip_out_dur * 0.45)
                 anim_ops.append(f"gblur=sigma=8:enable='lt(t,{bd:.3f})'")
                 anim_ops.append(f"fade=t=in:st=0:d={bd:.3f}")
-            elif anim.in_type == "fade":
+            elif anim and anim.in_type == "fade":
                 anim_ops.append(f"fade=t=in:st=0:d={min(anim.in_duration, clip_out_dur * 0.45):.3f}")
-            if anim.out_type == "fade":
+            elif had_gap_before and clip.transition_in and clip.transition_in.type != "none":
+                fd = min(clip.transition_in.duration, clip_out_dur * 0.45)
+                col_fade = "white" if clip.transition_in.type == "fadewhite" else "black"
+                anim_ops.append(f"fade=t=in:st=0:d={fd:.3f}:color={col_fade}")
+            if anim and anim.out_type == "fade":
                 fd = min(anim.out_duration, clip_out_dur * 0.45)
                 anim_ops.append(f"fade=t=out:st={max(0.0, clip_out_dur - fd):.3f}:d={fd:.3f}")
             if anim_ops:
@@ -1637,8 +1764,9 @@ def render_export_mp4(
                 filters.append(f"[{v_col}]{','.join(anim_ops)}[{v_an}]")
                 v_col = v_an
 
-        # --- Audio branch (supports Speed Curve + independent vocals/bg mix + SVIP denoise/enhance!) ---
+        # --- Audio branch (dual stems + speech sidechain bus + denoise/enhance + track mixer!) ---
         a_out = f"ac{idx}"
+        voc_sc_out = f"avsc{idx}"
         mute_speed = clip.audio.mute_on_speedup and (avg_spd >= 1.5)
         has_stems = bool(
             asset.vocals_wav_path
@@ -1647,6 +1775,9 @@ def render_export_mp4(
             and Path(asset.background_wav_path).exists()
         )
         atempo_str = _atempo_chain(spd)
+        v1_track_gain = _track_gain("V1_AUDIO")
+        v1_pan_op = _build_audio_pan_filter(track_pans.get("V1_AUDIO", 0.0))
+
         fade_ops: List[str] = []
         if clip.audio.denoise_enabled:
             nr_db = 10.0 + clip.audio.denoise_strength * 18.0
@@ -1661,9 +1792,12 @@ def render_export_mp4(
         if clip.audio.fade_out > 0.01:
             fo_d = min(clip.audio.fade_out, clip_out_dur * 0.45)
             fade_ops.append(f"afade=t=out:st={max(0.0, clip_out_dur - fo_d):.3f}:d={fo_d:.3f}")
+        if v1_pan_op:
+            fade_ops.append(v1_pan_op)
         fade_suffix = ("," + ",".join(fade_ops)) if fade_ops else ""
 
         def _append_audio_stream(stream_ref: str, vol: float, dst_lbl: str, extra_suffix: str = "") -> None:
+            eff_v = max(0.0, vol * v1_track_gain)
             if has_curve:
                 a_sub_lbls = []
                 for k, (t0, t1, sp_k) in enumerate(curve_segs):
@@ -1673,15 +1807,16 @@ def render_export_mp4(
                     )
                     a_sub_lbls.append(f"[{al}]")
                 filters.append(
-                    f"{''.join(a_sub_lbls)}concat=n={len(a_sub_lbls)}:v=0:a=1,volume={vol:.3f}{extra_suffix}[{dst_lbl}]"
+                    f"{''.join(a_sub_lbls)}concat=n={len(a_sub_lbls)}:v=0:a=1,volume={eff_v:.3f}{extra_suffix}[{dst_lbl}]"
                 )
             else:
                 filters.append(
-                    f"{stream_ref}atrim=start={s:.4f}:end={e:.4f},asetpts=PTS-STARTPTS,{atempo_str},volume={vol:.3f}{extra_suffix}[{dst_lbl}]"
+                    f"{stream_ref}atrim=start={s:.4f}:end={e:.4f},asetpts=PTS-STARTPTS,{atempo_str},volume={eff_v:.3f}{extra_suffix}[{dst_lbl}]"
                 )
 
-        if not asset.has_audio or mute_speed:
+        if not asset.has_audio or mute_speed or v1_track_gain <= 0.001:
             filters.append(f"anullsrc=r=44100:cl=stereo,atrim=0:{clip_out_dur:.4f},asetpts=PTS-STARTPTS[{a_out}]")
+            filters.append(f"anullsrc=r=44100:cl=stereo,atrim=0:{clip_out_dur:.4f},asetpts=PTS-STARTPTS[{voc_sc_out}]")
         elif has_stems and clip.audio.mode != "original":
             v_vol = clip.audio.vocals_volume
             b_vol = clip.audio.background_volume
@@ -1690,97 +1825,106 @@ def render_export_mp4(
             elif clip.audio.mode == "background_only":
                 v_vol = 0.0
 
-            voc_i = add_input(asset.vocals_wav_path)  # type: ignore[arg-type]
-            bg_i = add_input(asset.background_wav_path)  # type: ignore[arg-type]
-            _append_audio_stream(f"[{voc_i}:a]", v_vol, f"av{idx}")
-            _append_audio_stream(f"[{bg_i}:a]", b_vol, f"ab{idx}")
+            voc_i = add_shared_input(asset.vocals_wav_path)  # type: ignore[arg-type]
+            bg_i = add_shared_input(asset.background_wav_path)  # type: ignore[arg-type]
+            _append_audio_stream(f"[{voc_i}:a]", v_vol, f"av{idx}", extra_suffix=",aformat=sample_rates=44100:channel_layouts=stereo")
+            _append_audio_stream(f"[{bg_i}:a]", b_vol, f"ab{idx}", extra_suffix=",aformat=sample_rates=44100:channel_layouts=stereo")
+            # Split vocals so BGM sidechain is driven ONLY by vocals, not ambient noise!
+            filters.append(f"[av{idx}]asplit=2[avm{idx}][{voc_sc_out}]")
             filters.append(
-                f"[av{idx}][ab{idx}]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,"
+                f"[avm{idx}][ab{idx}]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,"
                 f"aformat=sample_rates=44100:channel_layouts=stereo{fade_suffix}[{a_out}]"
             )
         else:
-            # Original audio track
             orig_vol = clip.audio.vocals_volume if clip.audio.mode == "original" else 1.0
             if asset.audio_wav_path and Path(asset.audio_wav_path).exists():
-                ai = add_input(asset.audio_wav_path)
+                ai = add_shared_input(asset.audio_wav_path)
                 a_stream_ref = f"[{ai}:a]"
             else:
-                a_stream_ref = f"[{src_i}:a]"
+                ai = add_shared_input(asset.source_path)
+                a_stream_ref = f"[{ai}:a]"
             _append_audio_stream(
-                a_stream_ref,
-                orig_vol,
-                a_out,
+                a_stream_ref, orig_vol, f"ao{idx}",
                 extra_suffix=f",aformat=sample_rates=44100:channel_layouts=stereo{fade_suffix}",
             )
+            filters.append(f"[ao{idx}]asplit=2[{a_out}][{voc_sc_out}]")
 
-        tr_type = clip.transition_in.type if clip.transition_in else "none"
-        tr_dur = clip.transition_in.duration if clip.transition_in else 0.0
-        v1_segs.append((v_col, a_out, clip_out_dur, tr_type, tr_dur))
+        tr_type = clip.transition_in.type if (clip.transition_in and not had_gap_before) else "none"
+        tr_dur = clip.transition_in.duration if (clip.transition_in and not had_gap_before) else 0.0
+        v1_segs.append((v_col, a_out, voc_sc_out, clip_out_dur, tr_type, tr_dur, had_gap_before))
 
     if not v1_segs:
         raise ValueError("没有足够长度的有效片段可导出")
 
-    has_transitions = any(seg[3] != "none" for seg in v1_segs[1:])
+    # Assemble V1 spine (synchronizing xfade overlap strictly with storage.compute_transition_overlap!)
+    has_transitions = any(seg[4] != "none" for seg in v1_segs[1:])
     if not has_transitions or len(v1_segs) == 1:
-        pairs = "".join(f"[{v}][{a}]" for v, a, _, _, _ in v1_segs)
-        filters.append(f"{pairs}concat=n={len(v1_segs)}:v=1:a=1[v_main][a_main]")
-        v_cur = "[v_main]"
+        if is_audio_only:
+            a_pairs = "".join(f"[{a}]" for _, a, _, _, _, _, _ in v1_segs)
+            sc_pairs = "".join(f"[{sc}]" for _, _, sc, _, _, _, _ in v1_segs)
+            filters.append(f"{a_pairs}concat=n={len(v1_segs)}:v=0:a=1[a_main]")
+            filters.append(f"{sc_pairs}concat=n={len(v1_segs)}:v=0:a=1[a_voc_sc]")
+            v_cur = ""
+        else:
+            pairs = "".join(f"[{v}][{a}]" for v, a, _, _, _, _, _ in v1_segs)
+            sc_pairs = "".join(f"[{sc}]" for _, _, sc, _, _, _, _ in v1_segs)
+            filters.append(f"{pairs}concat=n={len(v1_segs)}:v=1:a=1[v_main][a_main]")
+            filters.append(f"{sc_pairs}concat=n={len(v1_segs)}:v=0:a=1[a_voc_sc]")
+            v_cur = "[v_main]"
         a_cur = "[a_main]"
+        sc_cur = "[a_voc_sc]"
     else:
-        # Chain V1 segments with smooth FFmpeg xfade + acrossfade transitions!
-        v_prev, a_prev, acc_dur, _, _ = v1_segs[0]
+        v_prev, a_prev, sc_prev, acc_dur, _, _, _ = v1_segs[0]
+        prev_seg_dur = acc_dur
         v_prev = f"[{v_prev}]"
         a_prev = f"[{a_prev}]"
+        sc_prev = f"[{sc_prev}]"
+        VALID_XFADES = {
+            "fade", "fadeblack", "fadewhite", "wipeleft", "wiperight",
+            "slideright", "slideleft", "circleopen", "zoomin", "dissolve",
+            "smoothleft", "pixelize",
+        }
         for i in range(1, len(v1_segs)):
-            v_nxt, a_nxt, cur_dur, tr_type, tr_dur = v1_segs[i]
+            v_nxt, a_nxt, sc_nxt, cur_dur, tr_type, tr_dur, _ = v1_segs[i]
             out_v = "v_main" if i == len(v1_segs) - 1 else f"vx_{i}"
             out_a = "a_main" if i == len(v1_segs) - 1 else f"ax_{i}"
-            if tr_type != "none":
-                d = max(0.1, min(tr_dur, acc_dur * 0.45, cur_dur * 0.45))
+            out_sc = "a_voc_sc" if i == len(v1_segs) - 1 else f"scx_{i}"
+            d = compute_transition_overlap(tr_type, tr_dur, prev_seg_dur, cur_dur, acc_dur)
+            if d >= 0.05:
                 offset = max(0.0, acc_dur - d)
-                VALID_XFADES = {
-                    "fade",
-                    "fadeblack",
-                    "fadewhite",
-                    "wipeleft",
-                    "wiperight",
-                    "slideright",
-                    "slideleft",
-                    "circleopen",
-                    "zoomin",
-                    "dissolve",
-                    "smoothleft",
-                    "pixelize",
-                }
                 xf_name = tr_type if tr_type in VALID_XFADES else "fade"
-                vp_tb = f"xfa_{i}"
-                vn_tb = f"xfb_{i}"
-                filters.append(f"{v_prev}settb=AVTB,fps={target_fps:.3f}[{vp_tb}]")
-                filters.append(f"[{v_nxt}]settb=AVTB,fps={target_fps:.3f}[{vn_tb}]")
-                filters.append(
-                    f"[{vp_tb}][{vn_tb}]xfade=transition={xf_name}:duration={d:.3f}:offset={offset:.3f}[{out_v}]"
-                )
-                filters.append(
-                    f"{a_prev}[{a_nxt}]acrossfade=d={d:.3f}:c1=tri:c2=tri[{out_a}]"
-                )
+                if not is_audio_only:
+                    vp_tb, vn_tb = f"xfa_{i}", f"xfb_{i}"
+                    filters.append(f"{v_prev}settb=AVTB,fps={target_fps:.3f}[{vp_tb}]")
+                    filters.append(f"[{v_nxt}]settb=AVTB,fps={target_fps:.3f}[{vn_tb}]")
+                    filters.append(
+                        f"[{vp_tb}][{vn_tb}]xfade=transition={xf_name}:duration={d:.3f}:offset={offset:.3f}[{out_v}]"
+                    )
+                filters.append(f"{a_prev}[{a_nxt}]acrossfade=d={d:.3f}:c1=tri:c2=tri[{out_a}]")
+                filters.append(f"{sc_prev}[{sc_nxt}]acrossfade=d={d:.3f}:c1=tri:c2=tri[{out_sc}]")
                 acc_dur = acc_dur + cur_dur - d
             else:
-                filters.append(f"{v_prev}[{v_nxt}]concat=n=2:v=1:a=0[{out_v}]")
+                if not is_audio_only:
+                    filters.append(f"{v_prev}[{v_nxt}]concat=n=2:v=1:a=0[{out_v}]")
                 filters.append(f"{a_prev}[{a_nxt}]concat=n=2:v=0:a=1[{out_a}]")
+                filters.append(f"{sc_prev}[{sc_nxt}]concat=n=2:v=0:a=1[{out_sc}]")
                 acc_dur = acc_dur + cur_dur
             v_prev = f"[{out_v}]"
             a_prev = f"[{out_a}]"
+            sc_prev = f"[{out_sc}]"
+            prev_seg_dur = cur_dur
         total_v1_dur = acc_dur
-        v_cur = "[v_main]"
+        v_cur = "[v_main]" if not is_audio_only else ""
         a_cur = "[a_main]"
+        sc_cur = "[a_voc_sc]"
 
-    # Multi-track Video Overlays V2..V8 (composited strictly bottom-to-top by track rank!)
+    # Multi-track Video Overlays V2..V8 (composited bottom-to-top with FULL keyframes, speed curve, mask angle, animations & stems!)
     def _v_track_rank(tr: str) -> int:
         m = re.match(r"^V(\d+)$", tr or "")
         return int(m.group(1)) if m else 2
 
     active_overlays_v = sorted(
-        [c for c in project.clips if c.track != "V1" and not c.disabled],
+        [c for c in expanded_clips if c.track != "V1" and not c.disabled],
         key=lambda c: (_v_track_rank(c.track), c.timeline_start),
     )
     ov_audio_labels: List[str] = []
@@ -1792,203 +1936,303 @@ def render_export_mp4(
             getattr(b_asset, "media_type", "video") == "image"
             or Path(b_asset.source_path).suffix.lower() in IMAGE_EXTS
         )
-        bi = add_input(b_asset.source_path, is_image=b_is_img)
         bs = max(0.0, bclip.source_start)
         be = min(b_asset.duration, bclip.source_end) if b_asset.duration > 0 else bclip.source_end
         if be - bs < 0.05:
             continue
+
+        b_has_curve = clip_has_speed_curve(bclip)
         bspd = max(0.25, min(8.0, bclip.speed))
+        b_src_dur = be - bs
+        if b_has_curve:
+            b_seg_n = min(10, max(4, int(round(b_src_dur * 2.0))))
+            b_curve_segs = []
+            tl_dur = 0.0
+            for k in range(b_seg_n):
+                u0, u1 = k / b_seg_n, (k + 1) / b_seg_n
+                t0, t1 = bs + u0 * b_src_dur, bs + u1 * b_src_dur
+                sp_k = max(0.2, min(6.0, evaluate_speed_curve_at(bclip.speed_curve, (u0 + u1) * 0.5)))
+                b_curve_segs.append((t0, t1, sp_k))
+                tl_dur += (t1 - t0) / sp_k
+        else:
+            b_curve_segs = []
+            tl_dur = b_src_dur / bspd
+
         tl_s = max(0.0, bclip.timeline_start)
-        tl_dur = (be - bs) / bspd
         tl_e = tl_s + tl_dur
-        bw = max(64, int(w * bclip.transform.scale) // 2 * 2)
-        bh = max(64, int(h * bclip.transform.scale) // 2 * 2)
-        b_trim = f"bvt{b_idx}"
-        b_col = f"bvc{b_idx}"
-        b_out = f"v_ov_{b_idx}"
-        crop_op = ""
-        bcrop = getattr(bclip.transform, "crop", None)
-        if bcrop is not None:
-            cl = max(0.0, min(0.45, float(getattr(bcrop, "left", 0.0) or 0.0)))
-            cr = max(0.0, min(0.45, float(getattr(bcrop, "right", 0.0) or 0.0)))
-            ct = max(0.0, min(0.45, float(getattr(bcrop, "top", 0.0) or 0.0)))
-            cb = max(0.0, min(0.45, float(getattr(bcrop, "bottom", 0.0) or 0.0)))
-            if cl > 0.001 or cr > 0.001 or ct > 0.001 or cb > 0.001:
-                cw = max(0.1, 1.0 - cl - cr)
-                ch = max(0.1, 1.0 - ct - cb)
-                crop_op = (
-                    f"crop=max(16\\,trunc(iw*{cw:.4f}/2)*2):max(16\\,trunc(ih*{ch:.4f}/2)*2):"
-                    f"trunc(iw*{cl:.4f}):trunc(ih*{ct:.4f}),"
+
+        if not is_audio_only:
+            bi, b_seek = add_fast_video_input(b_asset.source_path, b_is_img, bs, be, b_asset.duration)
+            brs = max(0.0, bs - b_seek)
+            bre = max(brs + 0.04, be - b_seek)
+            bkfs = getattr(bclip, "keyframes", None) or []
+            b_has_kfs = len(bkfs) >= 2
+            banim = getattr(bclip, "animation", None)
+
+            bw = max(64, int(w * (1.0 if b_has_kfs else bclip.transform.scale)) // 2 * 2)
+            bh = max(64, int(h * (1.0 if b_has_kfs else bclip.transform.scale)) // 2 * 2)
+            b_trim, b_col, b_out = f"bvt{b_idx}", f"bvc{b_idx}", f"v_ov_{b_idx}"
+
+            crop_op = ""
+            bcrop = getattr(bclip.transform, "crop", None)
+            if bcrop is not None:
+                cl = max(0.0, min(0.48, float(getattr(bcrop, "left", 0.0) or 0.0)))
+                cr = max(0.0, min(0.48, float(getattr(bcrop, "right", 0.0) or 0.0)))
+                ct = max(0.0, min(0.48, float(getattr(bcrop, "top", 0.0) or 0.0)))
+                cb = max(0.0, min(0.48, float(getattr(bcrop, "bottom", 0.0) or 0.0)))
+                if cl > 0.001 or cr > 0.001 or ct > 0.001 or cb > 0.001:
+                    cw = max(0.1, 1.0 - cl - cr)
+                    ch = max(0.1, 1.0 - ct - cb)
+                    crop_op = (
+                        f"crop=max(16\\,trunc(iw*{cw:.4f}/2)*2):max(16\\,trunc(ih*{ch:.4f}/2)*2):"
+                        f"trunc(iw*{cl:.4f}):trunc(ih*{ct:.4f}),"
+                    )
+            hflip_op = "hflip," if bclip.transform.flip_horizontal else ""
+            b_fps_op = (
+                f"minterpolate=fps={target_fps:.3f}:mi_mode=mci:mc_mode=aobmc"
+                if getattr(bclip, "optical_flow", False) and (bspd < 0.99 or any(x[2] < 0.95 for x in b_curve_segs))
+                else f"fps={target_fps:.3f}"
+            )
+
+            # Build time-shifted trimmed stream
+            b_raw_lbl = f"braw{b_idx}"
+            if b_has_curve:
+                b_sub_lbls = []
+                for k, (t0, t1, sp_k) in enumerate(b_curve_segs):
+                    lbl = f"bsc{b_idx}_{k}"
+                    filters.append(
+                        f"[{bi}:v]trim=start={max(0.0, t0 - b_seek):.4f}:end={max(0.01, t1 - b_seek):.4f},"
+                        f"setpts=(PTS-STARTPTS)/{sp_k:.5f}[{lbl}]"
+                    )
+                    b_sub_lbls.append(f"[{lbl}]")
+                filters.append(
+                    f"{''.join(b_sub_lbls)}concat=n={len(b_sub_lbls)}:v=1:a=0,setpts=PTS+{tl_s:.4f}/TB,{b_fps_op}[{b_raw_lbl}]"
                 )
-        hflip_op = "hflip," if bclip.transform.flip_horizontal else ""
-        if getattr(b_asset, "alpha_packed", False):
-            # Top-Bottom Alpha-Packed AI Portrait Cutout -> True soft RGBA alphamerge overlay!
-            filters.append(
-                f"[{bi}:v]trim=start={bs:.4f}:end={be:.4f},setpts=(PTS-STARTPTS)/{bspd:.5f}+{tl_s:.4f}/TB,"
-                f"fps={target_fps:.3f},{hflip_op}split=2[btop{b_idx}][bbot{b_idx}]"
-            )
-            filters.append(
-                f"[btop{b_idx}]crop=iw:ih/2:0:0,{crop_op}scale={bw}:{bh}:force_original_aspect_ratio=decrease[{b_trim}]"
-            )
-            filters.append(
-                f"[bbot{b_idx}]crop=iw:ih/2:0:ih/2,{crop_op}scale={bw}:{bh}:force_original_aspect_ratio=decrease,format=gray[bmask{b_idx}]"
-            )
-            filters.append(_build_color_filter(f"[{b_trim}]", b_col, bclip.color, target_pix_fmt="yuv420p"))
-            filters.append(f"[{b_col}]format=rgba[brgb{b_idx}]")
-            filters.append(f"[brgb{b_idx}][bmask{b_idx}]alphamerge[bap{b_idx}]")
-            b_src_lbl = f"[bap{b_idx}]"
-        else:
-            filters.append(
-                f"[{bi}:v]trim=start={bs:.4f}:end={be:.4f},setpts=(PTS-STARTPTS)/{bspd:.5f}+{tl_s:.4f}/TB,"
-                f"fps={target_fps:.3f},{crop_op}{hflip_op}scale={bw}:{bh}:force_original_aspect_ratio=decrease[{b_trim}]"
-            )
-            filters.append(_build_color_filter(f"[{b_trim}]", b_col, bclip.color, target_pix_fmt=clip_pix_fmt))
-            b_src_lbl = f"[{b_col}]"
-        if getattr(bclip, "chroma_key", None) and bclip.chroma_key.enabled and not getattr(b_asset, "alpha_packed", False):
-            ck_hex = bclip.chroma_key.color.lstrip("#")
-            if len(ck_hex) != 6:
-                ck_hex = "00B140"
-            b_ck = f"bvck{b_idx}"
-            filters.append(
-                f"{b_src_lbl}chromakey=0x{ck_hex}:{bclip.chroma_key.similarity:.2f}:{bclip.chroma_key.smoothness:.2f}[{b_ck}]"
-            )
-            b_src_lbl = f"[{b_ck}]"
-        # Real-time Mask export parity (linear / circle / rect / mirror with feather & invert!)
-        b_mask = getattr(bclip, "mask", None)
-        if b_mask and b_mask.type != "none":
-            cx, cy, msz = b_mask.center_x, b_mask.center_y, b_mask.size
-            if b_mask.type == "circle":
-                cond = f"lte(hypot(X/W-{cx:.3f},Y/H-{cy:.3f}),{msz * 0.5:.3f})"
-            elif b_mask.type == "rect":
-                cond = f"lte(max(abs(X/W-{cx:.3f}),abs(Y/H-{cy:.3f})),{msz * 0.5:.3f})"
-            elif b_mask.type == "linear":
-                cond = f"gte(Y/H-{cy:.3f}+{msz - 0.5:.3f},0)"
             else:
-                cond = f"lte(abs(Y/H-{cy:.3f}),{msz * 0.45:.3f})"
-            val_expr = f"if({cond},0,255)" if b_mask.invert else f"if({cond},255,0)"
-            blur_rad = max(1, int(round(b_mask.feather * 24)))
-            bm_rgb, bm_src, bm_sm, bm_full, bm_r2, bm_out = (
-                f"bmr{b_idx}",
-                f"bms{b_idx}",
-                f"bmsm{b_idx}",
-                f"bmf{b_idx}",
-                f"bmr2_{b_idx}",
-                f"bmo{b_idx}",
-            )
-            filters.append(f"{b_src_lbl}format=rgba,split=2[{bm_rgb}][{bm_src}]")
-            filters.append(
-                f"[{bm_src}]scale=max(32\\,iw/4):max(32\\,ih/4),format=gray,"
-                f"geq=lum='{val_expr}',boxblur={blur_rad}:1[{bm_sm}]"
-            )
-            filters.append(f"[{bm_sm}][{bm_rgb}]scale2ref=flags=bilinear[{bm_full}][{bm_r2}]")
-            filters.append(f"[{bm_r2}][{bm_full}]alphamerge[{bm_out}]")
-            b_src_lbl = f"[{bm_out}]"
-        # Arbitrary Rotation on V2..V8 overlays (transparent background!)
-        brot = float(getattr(bclip.transform, "rotation", 0.0) or 0.0) % 360.0
-        if abs(brot) > 0.5 and abs(brot - 360.0) > 0.5:
-            rad = brot * math.pi / 180.0
-            b_rot_lbl = f"bvrot{b_idx}"
-            filters.append(
-                f"{b_src_lbl}format=rgba,rotate={rad:.5f}:c=none:ow=rotw({rad:.5f}):oh=roth({rad:.5f})[{b_rot_lbl}]"
-            )
-            b_src_lbl = f"[{b_rot_lbl}]"
-        # V2..V8 In/Out Fade / Blur-In Animation
-        banim = getattr(bclip, "animation", None)
-        if banim and (banim.in_type in ("fade", "blur_in") or banim.out_type == "fade"):
-            ba_ops: List[str] = ["format=rgba"]
-            if banim.in_type in ("fade", "blur_in"):
-                bd = min(banim.in_duration, tl_dur * 0.45)
-                if banim.in_type == "blur_in":
-                    ba_ops.append(f"gblur=sigma=6:enable='between(t,{tl_s:.3f},{tl_s + bd:.3f})'")
-                ba_ops.append(f"fade=t=in:st={tl_s:.3f}:d={bd:.3f}:alpha=1")
-            if banim.out_type == "fade":
-                fd = min(banim.out_duration, tl_dur * 0.45)
-                ba_ops.append(f"fade=t=out:st={max(tl_s, tl_e - fd):.3f}:d={fd:.3f}:alpha=1")
-            b_an_lbl = f"bvan{b_idx}"
-            filters.append(f"{b_src_lbl}{','.join(ba_ops)}[{b_an_lbl}]")
-            b_src_lbl = f"[{b_an_lbl}]"
+                filters.append(
+                    f"[{bi}:v]trim=start={brs:.4f}:end={bre:.4f},setpts=(PTS-STARTPTS)/{bspd:.5f}+{tl_s:.4f}/TB,{b_fps_op}[{b_raw_lbl}]"
+                )
 
-        bmode = getattr(bclip.transform, "blend_mode", "normal") or "normal"
-        if bmode == "normal" and bclip.transform.opacity < 0.99:
-            b_op = f"bvop{b_idx}"
-            filters.append(
-                f"{b_src_lbl}format=rgba,colorchannelmixer=aa={bclip.transform.opacity:.3f}[{b_op}]"
-            )
-            b_src_lbl = f"[{b_op}]"
+            if getattr(b_asset, "alpha_packed", False):
+                filters.append(f"[{b_raw_lbl}]{hflip_op}split=2[btop{b_idx}][bbot{b_idx}]")
+                filters.append(
+                    f"[btop{b_idx}]crop=iw:ih/2:0:0,{crop_op}scale={bw}:{bh}:force_original_aspect_ratio=decrease[{b_trim}]"
+                )
+                filters.append(
+                    f"[bbot{b_idx}]crop=iw:ih/2:0:ih/2,{crop_op}scale={bw}:{bh}:force_original_aspect_ratio=decrease,format=gray[bmask{b_idx}]"
+                )
+                filters.append(
+                    _build_color_filter(
+                        f"[{b_trim}]", b_col, bclip.color,
+                        target_pix_fmt="yuv420p", tmp_dir=work_tmp_dir, tmp_files=tmp_files,
+                    )
+                )
+                filters.append(f"[{b_col}]format=rgba[brgb{b_idx}]")
+                filters.append(f"[brgb{b_idx}][bmask{b_idx}]alphamerge[bap{b_idx}]")
+                b_src_lbl = f"[bap{b_idx}]"
+            else:
+                filters.append(
+                    f"[{b_raw_lbl}]{crop_op}{hflip_op}scale={bw}:{bh}:force_original_aspect_ratio=decrease[{b_trim}]"
+                )
+                filters.append(
+                    _build_color_filter(
+                        f"[{b_trim}]", b_col, bclip.color,
+                        target_pix_fmt=clip_pix_fmt, tmp_dir=work_tmp_dir, tmp_files=tmp_files,
+                    )
+                )
+                b_src_lbl = f"[{b_col}]"
 
-        base_ox = f"(W-w)/2+{int(bclip.transform.pos_x * w / 2)}"
-        base_oy = f"(H-h)/2+{int(bclip.transform.pos_y * h / 2)}"
-        ox = base_ox
-        oy = base_oy
-        if banim and banim.in_type in ("slide_left", "slide_right", "slide_up", "slide_down"):
-            sd = max(0.1, min(banim.in_duration, tl_dur * 0.45))
-            prog = f"min(1\\,max(0\\,(t-{tl_s:.3f})/{sd:.3f}))"
-            if banim.in_type == "slide_left":
-                ox = f"'{base_ox}+(1-{prog})*{w}'"
-            elif banim.in_type == "slide_right":
-                ox = f"'{base_ox}-(1-{prog})*{w}'"
-            elif banim.in_type == "slide_up":
-                oy = f"'{base_oy}+(1-{prog})*{h}'"
-            elif banim.in_type == "slide_down":
-                oy = f"'{base_oy}-(1-{prog})*{h}'"
+            # Shared ChromaKey + Rotated Aspect-Correct Mask
+            b_src_lbl, _ = _build_mask_and_chromakey_filter(
+                b_src_lbl, f"b{b_idx}",
+                getattr(bclip, "mask", None), getattr(bclip, "chroma_key", None),
+                bool(getattr(b_asset, "alpha_packed", False)), ar_val, filters,
+            )
 
-        if bmode != "normal" and bmode in ("screen", "overlay", "multiply", "lighten", "darken"):
-            # Mathematically exact neutral canvas color in RGB space so area outside PiP stays untouched!
-            neutral_col = {
-                "screen": "black",
-                "lighten": "black",
-                "multiply": "white",
-                "darken": "white",
-                "overlay": "0x808080",
-            }[bmode]
-            v_bg1, v_bg2, b_canv, b_placed, b_bl = (
-                f"vbg1_{b_idx}",
-                f"vbg2_{b_idx}",
-                f"bcnv_{b_idx}",
-                f"bplc_{b_idx}",
-                f"bbl_{b_idx}",
-            )
-            filters.append(f"{v_cur}split=2[{v_bg1}][{v_bg2}]")
-            filters.append(
-                f"color=c={neutral_col}:s={w}x{h}:r={target_fps:.3f}:d={max(tl_e + 0.2, total_v1_dur + 0.2):.3f}[{b_canv}]"
-            )
-            filters.append(
-                f"[{b_canv}]{b_src_lbl}overlay=x={ox}:y={oy}:eof_action=pass,format=gbrp[{b_placed}]"
-            )
-            filters.append(
-                f"[{v_bg2}]format=gbrp[{v_bg2}rgb];"
-                f"[{v_bg2}rgb][{b_placed}]blend=all_mode={bmode}:all_opacity={bclip.transform.opacity:.3f}:shortest=1,"
-                f"format={clip_pix_fmt}[{b_bl}]"
-            )
-            filters.append(
-                f"[{v_bg1}][{b_bl}]overlay=x=0:y=0:enable='between(t,{tl_s:.3f},{tl_e:.3f})':eof_action=pass[{b_out}]"
-            )
-        else:
-            filters.append(
-                f"{v_cur}{b_src_lbl}overlay=x={ox}:y={oy}:enable='between(t,{tl_s:.3f},{tl_e:.3f})':eof_action=pass[{b_out}]"
-            )
-        v_cur = f"[{b_out}]"
+            # V2..V8 Keyframes OR Static Rotation / Zoom Anim
+            if b_has_kfs:
+                bs_expr = _build_pwl_expr(_sample_eased_kfs(bkfs, lambda k: max(0.15, min(3.5, k.scale)), time_offset=tl_s))
+                b_sc_lbl = f"bvkfs{b_idx}"
+                kf_ops = [f"scale=w='max(32,trunc(iw*({bs_expr})/2)*2)':h='max(32,trunc(ih*({bs_expr})/2)*2)':eval=frame"]
+                b_rots = [float(k.rotation) for k in bkfs]
+                if max(abs(r) for r in b_rots) > 0.2:
+                    br_expr = _build_pwl_expr(_sample_eased_kfs(bkfs, lambda k: float(k.rotation) * math.pi / 180.0, time_offset=tl_s))
+                    kf_ops.append(f"format=rgba,rotate='{br_expr}':c=none:ow=hypot(iw\\,ih):oh=hypot(iw\\,ih)")
+                b_opas = [max(0.0, min(1.0, float(k.opacity))) for k in bkfs]
+                if min(b_opas) < 0.99:
+                    bo_expr = _build_pwl_expr(_sample_eased_kfs(bkfs, lambda k: max(0.0, min(1.0, float(k.opacity))), time_offset=tl_s))
+                    kf_ops.append(f"format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*({bo_expr})'")
+                filters.append(f"{b_src_lbl}{','.join(kf_ops)}[{b_sc_lbl}]")
+                b_src_lbl = f"[{b_sc_lbl}]"
+            else:
+                if banim and (banim.in_type == "zoom_in" or banim.out_type == "zoom_out"):
+                    pts_bs: List[Tuple[float, float]] = [(tl_s, 0.82 if banim.in_type == "zoom_in" else 1.0)]
+                    if banim.in_type == "zoom_in":
+                        pts_bs.append((tl_s + min(banim.in_duration, tl_dur * 0.45), 1.0))
+                    if banim.out_type == "zoom_out":
+                        pts_bs.append((max(tl_s + 0.05, tl_e - min(banim.out_duration, tl_dur * 0.45)), 1.0))
+                        pts_bs.append((tl_e, 0.82))
+                    else:
+                        pts_bs.append((tl_e, 1.0))
+                    z_expr = _build_pwl_expr(pts_bs)
+                    bz_lbl = f"bvzm{b_idx}"
+                    filters.append(
+                        f"{b_src_lbl}scale=w='max(32,trunc(iw*({z_expr})/2)*2)':h='max(32,trunc(ih*({z_expr})/2)*2)':eval=frame[{bz_lbl}]"
+                    )
+                    b_src_lbl = f"[{bz_lbl}]"
+                brot = float(getattr(bclip.transform, "rotation", 0.0) or 0.0) % 360.0
+                if abs(brot) > 0.5 and abs(brot - 360.0) > 0.5:
+                    rad = brot * math.pi / 180.0
+                    b_rot_lbl = f"bvrot{b_idx}"
+                    filters.append(
+                        f"{b_src_lbl}format=rgba,rotate={rad:.5f}:c=none:ow=rotw({rad:.5f}):oh=roth({rad:.5f})[{b_rot_lbl}]"
+                    )
+                    b_src_lbl = f"[{b_rot_lbl}]"
 
-        # V2..V8 Embedded Audio Mixing (when overlay_audio_enabled & source has audio)
+            if banim and (banim.in_type in ("fade", "blur_in") or banim.out_type == "fade"):
+                ba_ops: List[str] = ["format=rgba"]
+                if banim.in_type in ("fade", "blur_in"):
+                    bd = min(banim.in_duration, tl_dur * 0.45)
+                    if banim.in_type == "blur_in":
+                        ba_ops.append(f"gblur=sigma=6:enable='between(t,{tl_s:.3f},{tl_s + bd:.3f})'")
+                    ba_ops.append(f"fade=t=in:st={tl_s:.3f}:d={bd:.3f}:alpha=1")
+                if banim.out_type == "fade":
+                    fd = min(banim.out_duration, tl_dur * 0.45)
+                    ba_ops.append(f"fade=t=out:st={max(tl_s, tl_e - fd):.3f}:d={fd:.3f}:alpha=1")
+                b_an_lbl = f"bvan{b_idx}"
+                filters.append(f"{b_src_lbl}{','.join(ba_ops)}[{b_an_lbl}]")
+                b_src_lbl = f"[{b_an_lbl}]"
+
+            bmode = getattr(bclip.transform, "blend_mode", "normal") or "normal"
+            if bmode == "normal" and not b_has_kfs and bclip.transform.opacity < 0.99:
+                b_op = f"bvop{b_idx}"
+                filters.append(
+                    f"{b_src_lbl}format=rgba,colorchannelmixer=aa={bclip.transform.opacity:.3f}[{b_op}]"
+                )
+                b_src_lbl = f"[{b_op}]"
+
+            if b_has_kfs:
+                bpx_expr = _build_pwl_expr(_sample_eased_kfs(bkfs, lambda k: k.pos_x, time_offset=tl_s))
+                bpy_expr = _build_pwl_expr(_sample_eased_kfs(bkfs, lambda k: k.pos_y, time_offset=tl_s))
+                base_ox = f"(W-w)/2+({bpx_expr})*{w / 2:.1f}"
+                base_oy = f"(H-h)/2+({bpy_expr})*{h / 2:.1f}"
+            else:
+                base_ox = f"(W-w)/2+{int(bclip.transform.pos_x * w / 2)}"
+                base_oy = f"(H-h)/2+{int(bclip.transform.pos_y * h / 2)}"
+            ox_inner, oy_inner = base_ox, base_oy
+            if banim and banim.in_type in ("slide_left", "slide_right", "slide_up", "slide_down"):
+                sd = max(0.1, min(banim.in_duration, tl_dur * 0.45))
+                prog = f"min(1\\,max(0\\,(t-{tl_s:.3f})/{sd:.3f}))"
+                if banim.in_type == "slide_left":
+                    ox_inner = f"{ox_inner}+(1-{prog})*{w}"
+                elif banim.in_type == "slide_right":
+                    ox_inner = f"{ox_inner}-(1-{prog})*{w}"
+                elif banim.in_type == "slide_up":
+                    oy_inner = f"{oy_inner}+(1-{prog})*{h}"
+                elif banim.in_type == "slide_down":
+                    oy_inner = f"{oy_inner}-(1-{prog})*{h}"
+            if banim and banim.out_type in ("slide_left", "slide_right", "slide_up", "slide_down"):
+                sd = max(0.1, min(banim.out_duration, tl_dur * 0.45))
+                ost = max(tl_s, tl_e - sd)
+                prog = f"min(1\\,max(0\\,(t-{ost:.3f})/{sd:.3f}))"
+                if banim.out_type == "slide_left":
+                    ox_inner = f"{ox_inner}-{prog}*{w}"
+                elif banim.out_type == "slide_right":
+                    ox_inner = f"{ox_inner}+{prog}*{w}"
+                elif banim.out_type == "slide_up":
+                    oy_inner = f"{oy_inner}-{prog}*{h}"
+                elif banim.out_type == "slide_down":
+                    oy_inner = f"{oy_inner}+{prog}*{h}"
+            ox = f"'{ox_inner}'"
+            oy = f"'{oy_inner}'"
+
+            if bmode != "normal" and bmode in ("screen", "overlay", "multiply", "lighten", "darken"):
+                neutral_col = {
+                    "screen": "black",
+                    "lighten": "black",
+                    "multiply": "white",
+                    "darken": "white",
+                    "overlay": "0x808080",
+                }[bmode]
+                v_bg1, v_bg2, b_canv, b_placed, b_bl = (
+                    f"vbg1_{b_idx}", f"vbg2_{b_idx}", f"bcnv_{b_idx}", f"bplc_{b_idx}", f"bbl_{b_idx}",
+                )
+                blend_pix = "gbrp10le" if use_10bit else "gbrp"
+                filters.append(f"{v_cur}split=2[{v_bg1}][{v_bg2}]")
+                filters.append(
+                    f"color=c={neutral_col}:s={w}x{h}:r={target_fps:.3f}:d={max(tl_e + 0.2, total_v1_dur + 0.2):.3f}[{b_canv}]"
+                )
+                filters.append(
+                    f"[{b_canv}]{b_src_lbl}overlay=x={ox}:y={oy}:eof_action=pass,format={blend_pix}[{b_placed}]"
+                )
+                filters.append(
+                    f"[{v_bg2}]format={blend_pix}[{v_bg2}rgb];"
+                    f"[{v_bg2}rgb][{b_placed}]blend=all_mode={bmode}:all_opacity={bclip.transform.opacity:.3f}:shortest=1,"
+                    f"format={clip_pix_fmt}[{b_bl}]"
+                )
+                filters.append(
+                    f"[{v_bg1}][{b_bl}]overlay=x=0:y=0:enable='between(t,{tl_s:.3f},{tl_e:.3f})':eof_action=pass{ov_fmt}[{b_out}]"
+                )
+            else:
+                filters.append(
+                    f"{v_cur}{b_src_lbl}overlay=x={ox}:y={oy}:enable='between(t,{tl_s:.3f},{tl_e:.3f})':eof_action=pass{ov_fmt}[{b_out}]"
+                )
+            v_cur = f"[{b_out}]"
+
+        # V2..V8 Embedded Audio Mixing (supports separated stems, fades, denoise & track mixer!)
+        ov_tr_gain = _track_gain(bclip.track)
         if (
             getattr(bclip, "overlay_audio_enabled", True)
             and b_asset.has_audio
             and not b_is_img
-            and bclip.audio.vocals_volume > 0.01
+            and ov_tr_gain > 0.001
         ):
-            if b_asset.audio_wav_path and Path(b_asset.audio_wav_path).exists():
-                ba_i = add_input(b_asset.audio_wav_path)
-                ba_ref = f"[{ba_i}:a]"
-            else:
-                ba_ref = f"[{bi}:a]"
-            ba_lbl = f"ova_{b_idx}"
-            ba_delay = int(tl_s * 1000)
-            filters.append(
-                f"{ba_ref}atrim=start={bs:.4f}:end={be:.4f},asetpts=PTS-STARTPTS,"
-                f"{_atempo_chain(bspd)},volume={bclip.audio.vocals_volume:.3f},"
-                f"adelay={ba_delay}|{ba_delay},aformat=sample_rates=44100:channel_layouts=stereo[{ba_lbl}]"
+            b_has_stems = bool(
+                b_asset.vocals_wav_path
+                and b_asset.background_wav_path
+                and Path(b_asset.vocals_wav_path).exists()
+                and Path(b_asset.background_wav_path).exists()
             )
-            ov_audio_labels.append(f"[{ba_lbl}]")
+            ba_delay = int(tl_s * 1000)
+            ba_ops: List[str] = []
+            if bclip.audio.denoise_enabled:
+                nr_db = 10.0 + bclip.audio.denoise_strength * 18.0
+                ba_ops.append(f"highpass=f=85,afftdn=nr={nr_db:.1f}:nf=-25")
+            if bclip.audio.voice_enhance:
+                ba_ops.append("equalizer=f=3200:t=q:w=1.4:g=3.0,acompressor=threshold=-18dB:ratio=3")
+            if bclip.audio.fade_in > 0.01:
+                ba_ops.append(f"afade=t=in:st=0:d={min(bclip.audio.fade_in, tl_dur * 0.45):.3f}")
+            if bclip.audio.fade_out > 0.01:
+                fo = min(bclip.audio.fade_out, tl_dur * 0.45)
+                ba_ops.append(f"afade=t=out:st={max(0.0, tl_dur - fo):.3f}:d={fo:.3f}")
+            ba_extra = ("," + ",".join(ba_ops)) if ba_ops else ""
+            ba_lbl = f"ova_{b_idx}"
+
+            if b_has_stems and bclip.audio.mode != "original":
+                vv = (0.0 if bclip.audio.mode == "background_only" else bclip.audio.vocals_volume) * ov_tr_gain
+                bv = (0.0 if bclip.audio.mode == "vocals_only" else bclip.audio.background_volume) * ov_tr_gain
+                vi_s = add_shared_input(b_asset.vocals_wav_path)  # type: ignore[arg-type]
+                bi_s = add_shared_input(b_asset.background_wav_path)  # type: ignore[arg-type]
+                filters.append(f"[{vi_s}:a]atrim=start={bs:.4f}:end={be:.4f},asetpts=PTS-STARTPTS,{_atempo_chain(bspd)},volume={vv:.3f}[ovav{b_idx}]")
+                filters.append(f"[{bi_s}:a]atrim=start={bs:.4f}:end={be:.4f},asetpts=PTS-STARTPTS,{_atempo_chain(bspd)},volume={bv:.3f}[ovab{b_idx}]")
+                filters.append(
+                    f"[ovav{b_idx}][ovab{b_idx}]amix=inputs=2:duration=longest:normalize=0{ba_extra},"
+                    f"adelay={ba_delay}|{ba_delay},aformat=sample_rates=44100:channel_layouts=stereo[{ba_lbl}]"
+                )
+                ov_audio_labels.append(f"[{ba_lbl}]")
+            elif bclip.audio.vocals_volume * ov_tr_gain > 0.01:
+                if b_asset.audio_wav_path and Path(b_asset.audio_wav_path).exists():
+                    ba_i = add_shared_input(b_asset.audio_wav_path)
+                    ba_ref = f"[{ba_i}:a]"
+                else:
+                    ba_i = add_shared_input(b_asset.source_path)
+                    ba_ref = f"[{ba_i}:a]"
+                filters.append(
+                    f"{ba_ref}atrim=start={bs:.4f}:end={be:.4f},asetpts=PTS-STARTPTS,"
+                    f"{_atempo_chain(bspd)},volume={bclip.audio.vocals_volume * ov_tr_gain:.3f}{ba_extra},"
+                    f"adelay={ba_delay}|{ba_delay},aformat=sample_rates=44100:channel_layouts=stereo[{ba_lbl}]"
+                )
+                ov_audio_labels.append(f"[{ba_lbl}]")
 
     if ov_audio_labels:
         filters.append(
@@ -1996,173 +2240,300 @@ def render_export_mp4(
         )
         a_cur = "[a_with_ov]"
 
-    # Adjustment Layers (调节层): apply LUT/grading/tone curve to ALL video underneath in [tl_s, tl_e]
-    for adj_idx, adj in enumerate(getattr(project, "adjustment_clips", None) or []):
-        if getattr(adj, "disabled", False):
-            continue
-        as_t = max(0.0, float(adj.timeline_start))
-        ae_t = as_t + max(0.1, float(adj.duration))
-        a_base, a_branch, a_graded, a_out = (
-            f"adjb_{adj_idx}",
-            f"adjc_{adj_idx}",
-            f"adjg_{adj_idx}",
-            f"v_adj_{adj_idx}",
+    # Video-only post passes (Adjustment Layers, Effects, Stickers, TextOverlays, Subtitles)
+    if not is_audio_only:
+        # Adjustment Layers sorted by track_index
+        adjs = sorted(
+            [a for a in (getattr(project, "adjustment_clips", None) or []) if not getattr(a, "disabled", False)],
+            key=lambda x: (int(getattr(x, "track_index", 0) or 0), x.timeline_start),
         )
-        filters.append(f"{v_cur}split=2[{a_base}][{a_branch}]")
-        filters.append(_build_color_filter(f"[{a_branch}]", a_graded, adj.color, target_pix_fmt=clip_pix_fmt))
-        filters.append(
-            f"[{a_base}][{a_graded}]overlay=x=0:y=0:enable='between(t,{as_t:.3f},{ae_t:.3f})':eof_action=pass[{a_out}]"
-        )
-        v_cur = f"[{a_out}]"
-
-    # Dedicated Effects Track (特效轨): cinema_bars / blur / shake / film_grain / rgb_split / flash / retro_vignette
-    for ef_idx, ef in enumerate(getattr(project, "effect_clips", None) or []):
-        if getattr(ef, "disabled", False):
-            continue
-        es = max(0.0, float(ef.timeline_start))
-        ee = es + max(0.1, float(ef.duration))
-        inten = max(0.05, min(1.0, float(ef.intensity)))
-        ef_out = f"v_ef_{ef_idx}"
-        if ef.effect_type == "cinema_bars":
-            bar_h = max(8, int(h * 0.13 * inten))
-            filters.append(
-                f"{v_cur}drawbox=x=0:y=0:w=iw:h={bar_h}:color=black:t=fill:enable='between(t,{es:.3f},{ee:.3f})',"
-                f"drawbox=x=0:y=ih-{bar_h}:w=iw:h={bar_h}:color=black:t=fill:enable='between(t,{es:.3f},{ee:.3f})'[{ef_out}]"
+        for adj_idx, adj in enumerate(adjs):
+            as_t = max(0.0, float(adj.timeline_start))
+            ae_t = as_t + max(0.1, float(adj.duration))
+            a_base, a_branch, a_graded, a_out_l = (
+                f"adjb_{adj_idx}", f"adjc_{adj_idx}", f"adjg_{adj_idx}", f"v_adj_{adj_idx}",
             )
-        else:
-            eb, ec, eff = f"efb_{ef_idx}", f"efc_{ef_idx}", f"eff_{ef_idx}"
-            filters.append(f"{v_cur}split=2[{eb}][{ec}]")
-            if ef.effect_type == "blur":
-                rad = max(2, int(round(inten * 18)))
-                filters.append(f"[{ec}]boxblur={rad}:2[{eff}]")
-            elif ef.effect_type == "shake":
-                amp = max(4, int(round(inten * 24)))
-                filters.append(
-                    f"[{ec}]scale={w + amp * 2}:{h + amp * 2},"
-                    f"crop={w}:{h}:'{amp}+{amp}*sin(t*28)':'{amp}+{amp}*cos(t*23)'[{eff}]"
+            filters.append(f"{v_cur}split=2[{a_base}][{a_branch}]")
+            filters.append(
+                _build_color_filter(
+                    f"[{a_branch}]", a_graded, adj.color,
+                    target_pix_fmt=clip_pix_fmt, tmp_dir=work_tmp_dir, tmp_files=tmp_files,
                 )
-            elif ef.effect_type == "film_grain":
-                alls = max(6, int(round(inten * 35)))
-                filters.append(f"[{ec}]noise=alls={alls}:allf=t+u[{eff}]")
-            elif ef.effect_type == "rgb_split":
-                sh = max(2, int(round(inten * 14)))
+            )
+            filters.append(
+                f"[{a_base}][{a_graded}]overlay=x=0:y=0:enable='between(t,{as_t:.3f},{ae_t:.3f})':eof_action=pass{ov_fmt}[{a_out_l}]"
+            )
+            v_cur = f"[{a_out_l}]"
+
+        # Dedicated Effects Track sorted by track_index
+        effs = sorted(
+            [e for e in (getattr(project, "effect_clips", None) or []) if not getattr(e, "disabled", False)],
+            key=lambda x: (int(getattr(x, "track_index", 0) or 0), x.timeline_start),
+        )
+        for ef_idx, ef in enumerate(effs):
+            es = max(0.0, float(ef.timeline_start))
+            ee = es + max(0.1, float(ef.duration))
+            inten = max(0.05, min(1.0, float(ef.intensity)))
+            ef_out = f"v_ef_{ef_idx}"
+            if ef.effect_type == "cinema_bars":
+                bar_h = max(8, int(h * 0.13 * inten))
                 filters.append(
-                    f"[{ec}]format=gbrp,rgbashift=rh={sh}:bh=-{sh},format={clip_pix_fmt}[{eff}]"
+                    f"{v_cur}drawbox=x=0:y=0:w=iw:h={bar_h}:color=black:t=fill:enable='between(t,{es:.3f},{ee:.3f})',"
+                    f"drawbox=x=0:y=ih-{bar_h}:w=iw:h={bar_h}:color=black:t=fill:enable='between(t,{es:.3f},{ee:.3f})'[{ef_out}]"
                 )
-            elif ef.effect_type == "flash":
-                br = round(0.15 + inten * 0.35, 3)
-                filters.append(f"[{ec}]eq=brightness='{br}*abs(sin(t*12))':eval=frame[{eff}]")
             else:
-                # retro_vignette
-                ang = round(0.4 + inten * 0.8, 2)
+                eb, ec, eff = f"efb_{ef_idx}", f"efc_{ef_idx}", f"eff_{ef_idx}"
+                filters.append(f"{v_cur}split=2[{eb}][{ec}]")
+                if ef.effect_type == "blur":
+                    rad = max(2, int(round(inten * 18)))
+                    filters.append(f"[{ec}]boxblur={rad}:2[{eff}]")
+                elif ef.effect_type == "shake":
+                    amp = max(4, int(round(inten * 24)))
+                    filters.append(
+                        f"[{ec}]scale={w + amp * 2}:{h + amp * 2},"
+                        f"crop={w}:{h}:'{amp}+{amp}*sin(t*28)':'{amp}+{amp}*cos(t*23)'[{eff}]"
+                    )
+                elif ef.effect_type == "film_grain":
+                    alls = max(6, int(round(inten * 35)))
+                    filters.append(f"[{ec}]noise=alls={alls}:allf=t+u[{eff}]")
+                elif ef.effect_type == "rgb_split":
+                    sh = max(2, int(round(inten * 14)))
+                    rgb_fmt = "gbrp10le" if use_10bit else "gbrp"
+                    filters.append(f"[{ec}]format={rgb_fmt},rgbashift=rh={sh}:bh=-{sh},format={clip_pix_fmt}[{eff}]")
+                elif ef.effect_type == "flash":
+                    br = round(0.15 + inten * 0.35, 3)
+                    filters.append(f"[{ec}]eq=brightness='{br}*abs(sin(t*12))':eval=frame,format={clip_pix_fmt}[{eff}]")
+                else:
+                    ang = round(0.4 + inten * 0.8, 2)
+                    filters.append(f"[{ec}]vignette=angle={ang},colorbalance=rs=0.06:bs=-0.06,format={clip_pix_fmt}[{eff}]")
                 filters.append(
-                    f"[{ec}]vignette=angle={ang},colorbalance=rs=0.06:bs=-0.06[{eff}]"
+                    f"[{eb}][{eff}]overlay=x=0:y=0:enable='between(t,{es:.3f},{ee:.3f})':eof_action=pass{ov_fmt}[{ef_out}]"
                 )
+            v_cur = f"[{ef_out}]"
+
+        # Stickers
+        for stk_idx, stk in enumerate(getattr(project, "sticker_clips", None) or []):
+            if getattr(stk, "disabled", False):
+                continue
+            ss = max(0.0, float(stk.timeline_start))
+            se = ss + max(0.15, float(stk.duration))
+            if stk.kind == "image" and stk.file_path and Path(stk.file_path).exists():
+                stk_path = Path(stk.file_path)
+            else:
+                stk_png = work_tmp_dir / f"stk_{stk_idx}.png"
+                _render_emoji_sticker_png(stk.content, stk_png, size=256)
+                tmp_files.append(stk_png)
+                stk_path = stk_png
+            is_gif_stk = stk_path.suffix.lower() == ".gif"
+            if is_gif_stk:
+                si = len(input_specs)
+                input_specs.append((str(stk_path), False, None, None, False))
+                s_ops = [f"setpts=PTS+{ss:.3f}/TB", f"scale={max(32, int(w * 0.14 * float(stk.scale)) // 2 * 2)}:-2", "format=rgba"]
+            else:
+                si = add_shared_input(str(stk_path), is_image=True)
+                sw = max(32, int(w * 0.14 * float(stk.scale)) // 2 * 2)
+                s_ops = [f"trim=0:{se + 0.15:.3f}", "setpts=PTS-STARTPTS", f"scale={sw}:-2", "format=rgba"]
+            srot = float(getattr(stk, "rotation", 0.0) or 0.0) % 360.0
+            if abs(srot) > 0.5 and abs(srot - 360.0) > 0.5:
+                srad = srot * math.pi / 180.0
+                s_ops.append(f"rotate={srad:.5f}:c=none:ow=rotw({srad:.5f}):oh=roth({srad:.5f})")
+            if float(stk.opacity) < 0.99:
+                s_ops.append(f"colorchannelmixer=aa={float(stk.opacity):.3f}")
+            s_lbl, s_out = f"stk_{stk_idx}", f"v_stk_{stk_idx}"
+            filters.append(f"[{si}:v]{','.join(s_ops)}[{s_lbl}]")
+            sx, sy = f"{int(stk.pos_x * w)}-w/2", f"{int(stk.pos_y * h)}-h/2"
             filters.append(
-                f"[{eb}][{eff}]overlay=x=0:y=0:enable='between(t,{es:.3f},{ee:.3f})':eof_action=pass[{ef_out}]"
+                f"{v_cur}[{s_lbl}]overlay=x={sx}:y={sy}:enable='between(t,{ss:.3f},{se:.3f})':eof_action=pass{ov_fmt}[{s_out}]"
             )
-        v_cur = f"[{ef_out}]"
+            v_cur = f"[{s_out}]"
 
-    # Burn styled subtitles + Stickers + Vlog Title/Location Overlays
-    tmp_sub_files: List[Path] = []
-    for stk_idx, stk in enumerate(getattr(project, "sticker_clips", None) or []):
-        if getattr(stk, "disabled", False):
-            continue
-        ss = max(0.0, float(stk.timeline_start))
-        se = ss + max(0.15, float(stk.duration))
-        stk_path: Optional[Path] = None
-        if stk.kind == "image" and stk.file_path and Path(stk.file_path).exists():
-            stk_path = Path(stk.file_path)
-        else:
-            stk_png = exports_dir / f".tmp_stk_{ts_str}_{stk_idx}.png"
-            _render_emoji_sticker_png(stk.content, stk_png, size=256)
-            tmp_sub_files.append(stk_png)
-            stk_path = stk_png
-        si = add_input(str(stk_path), is_image=True)
-        sw = max(32, int(w * 0.14 * float(stk.scale)) // 2 * 2)
-        s_ops: List[str] = [
-            f"trim=0:{se + 0.15:.3f}",
-            "setpts=PTS-STARTPTS",
-            f"scale={sw}:-2",
-            "format=rgba",
-        ]
-        srot = float(getattr(stk, "rotation", 0.0) or 0.0) % 360.0
-        if abs(srot) > 0.5 and abs(srot - 360.0) > 0.5:
-            srad = srot * math.pi / 180.0
-            s_ops.append(f"rotate={srad:.5f}:c=none:ow=rotw({srad:.5f}):oh=roth({srad:.5f})")
-        if float(stk.opacity) < 0.99:
-            s_ops.append(f"colorchannelmixer=aa={float(stk.opacity):.3f}")
-        s_lbl = f"stk_{stk_idx}"
-        s_out = f"v_stk_{stk_idx}"
-        filters.append(f"[{si}:v]{','.join(s_ops)}[{s_lbl}]")
-        sx = f"{int(stk.pos_x * w)}-w/2"
-        sy = f"{int(stk.pos_y * h)}-h/2"
-        filters.append(
-            f"{v_cur}[{s_lbl}]overlay=x={sx}:y={sy}:enable='between(t,{ss:.3f},{se:.3f})':eof_action=pass[{s_out}]"
-        )
-        v_cur = f"[{s_out}]"
-    if project.text_overlays:
-        ov_filter, ov_tmp = _build_text_overlays_filter(
-            v_cur, "v_txtov", project.text_overlays, w, h, exports_dir
-        )
-        if ov_filter:
-            filters.append(ov_filter)
-            tmp_sub_files.extend(ov_tmp)
-            v_cur = "[v_txtov]"
+        # High-Fidelity Pillow RGBA Text Overlays (supports rotation, letter_spacing, custom bg_color, animations, tracking!)
+        for ov_idx, ov in enumerate(project.text_overlays or []):
+            if not (ov.text or "").strip():
+                continue
+            t_s = max(0.0, float(ov.timeline_start))
+            t_dur = max(0.2, float(ov.duration))
+            t_e = t_s + t_dur
+            ov_png = work_tmp_dir / f"txtov_{ov_idx}.png"
+            _, ow_px, oh_px = render_text_overlay_png(ov, w, h, ov_png)
+            tmp_files.append(ov_png)
+            oi = add_shared_input(str(ov_png), is_image=True)
 
-    if req.burn_subtitles and project.subtitle_style.enabled and mapped_subs:
-        if check_ass_filter() and ass_path and ass_path.exists():
-            esc_ass = ff_filter_path(ass_path)
-            filters.append(f"{v_cur}ass='{esc_ass}'[v_sub]")
-            v_cur = "[v_sub]"
-        else:
-            dt_filter, dt_tmp = _build_drawtext_subtitles(
-                v_cur, "v_sub", mapped_subs, project.subtitle_style, w, h, exports_dir
+            ov_ops = [f"trim=0:{t_e + 0.15:.3f}", "setpts=PTS-STARTPTS", "format=rgba"]
+            oanim = getattr(ov, "animation", None)
+            if oanim and (oanim.in_type in ("fade", "blur_in") or oanim.out_type == "fade"):
+                if oanim.in_type in ("fade", "blur_in"):
+                    bd = min(oanim.in_duration, t_dur * 0.45)
+                    ov_ops.append(f"fade=t=in:st={t_s:.3f}:d={bd:.3f}:alpha=1")
+                if oanim.out_type == "fade":
+                    fd = min(oanim.out_duration, t_dur * 0.45)
+                    ov_ops.append(f"fade=t=out:st={max(t_s, t_e - fd):.3f}:d={fd:.3f}:alpha=1")
+
+            ov_lbl, ov_out = f"tov_{ov_idx}", f"v_tov_{ov_idx}"
+            filters.append(f"[{oi}:v]{','.join(ov_ops)}[{ov_lbl}]")
+
+            tkfs = getattr(ov, "track_keyframes", None) or []
+            if len(tkfs) >= 2:
+                x_pts = [(t_s + kf.time, max(0.0, min(w - ow_px, kf.pos_x * w - ow_px * 0.5))) for kf in tkfs]
+                y_pts = [(t_s + kf.time, max(0.0, min(h - oh_px, kf.pos_y * h - oh_px * 0.5))) for kf in tkfs]
+                ox_e = f"'{_build_pwl_expr(x_pts)}'"
+                oy_e = f"'{_build_pwl_expr(y_pts)}'"
+            elif ov.style in ("chapter_title", "center_big"):
+                bx = f"{int(w * ov.pos_x)}" if abs(ov.pos_x - 0.06) > 0.01 else "(W-w)/2"
+                by = f"{int(h * ov.pos_y)}" if abs(ov.pos_y - 0.08) > 0.01 else "(H-h)/2"
+                ox_e, oy_e = bx, by
+            elif ov.style == "lower_third":
+                bx = f"{int(w * ov.pos_x)}" if abs(ov.pos_x - 0.06) > 0.01 else f"{int(w * 0.06)}"
+                by = f"{int(h * ov.pos_y)}" if abs(ov.pos_y - 0.08) > 0.01 else f"{int(h * 0.78)}"
+                ox_e, oy_e = bx, by
+            else:
+                ox_e, oy_e = f"{int(w * ov.pos_x)}", f"{int(h * ov.pos_y)}"
+
+            if oanim and oanim.in_type in ("slide_left", "slide_right", "slide_up", "slide_down") and len(tkfs) < 2:
+                sd = max(0.1, min(oanim.in_duration, t_dur * 0.45))
+                prog = f"min(1,max(0,(t-{t_s:.3f})/{sd:.3f}))"
+                if oanim.in_type == "slide_left":
+                    ox_e = f"'{ox_e}+(1-{prog})*{w * 0.4:.0f}'"
+                elif oanim.in_type == "slide_right":
+                    ox_e = f"'{ox_e}-(1-{prog})*{w * 0.4:.0f}'"
+                elif oanim.in_type == "slide_up":
+                    oy_e = f"'{oy_e}+(1-{prog})*{h * 0.3:.0f}'"
+                elif oanim.in_type == "slide_down":
+                    oy_e = f"'{oy_e}-(1-{prog})*{h * 0.3:.0f}'"
+
+            filters.append(
+                f"{v_cur}[{ov_lbl}]overlay=x={ox_e}:y={oy_e}:enable='between(t,{t_s:.3f},{t_e:.3f})':eof_action=pass{ov_fmt}[{ov_out}]"
             )
-            filters.append(dt_filter)
-            tmp_sub_files.extend(dt_tmp)
-            v_cur = "[v_sub]"
+            v_cur = f"[{ov_out}]"
 
-    # Mix optional J-Cut / L-Cut audio overhang extensions (audio_lead_in & audio_trail_out)
+        # High-Fidelity Subtitles (Pillow RGBA with karaoke/pop/highlight + bilingual style + per-track overrides!)
+        if req.burn_subtitles and project.subtitle_style.enabled and mapped_subs:
+            sub_anim = getattr(project.subtitle_style, "animation", "none") or "none"
+            track_styles = getattr(project, "subtitle_track_styles", None) or {}
+            use_rich_png = len(mapped_subs) <= 95
+            if use_rich_png:
+                for s_idx, sub in enumerate(mapped_subs):
+                    s_t = max(0.0, float(sub["start"]))
+                    e_t = max(s_t + 0.08, float(sub["end"]))
+                    sdur = e_t - s_t
+                    t_idx = int(sub.get("track_index", 0) or 0)
+                    base_png = work_tmp_dir / f"sub_b_{s_idx:04d}.png"
+                    _, sw_px, sh_px, sy_px = render_subtitle_png(
+                        sub.get("primary_text", sub["text"]),
+                        sub.get("secondary_text", ""),
+                        project.subtitle_style,
+                        w,
+                        h,
+                        base_png,
+                        track_index=t_idx,
+                        track_styles=track_styles,
+                        seg_override=sub.get("style_override"),
+                        highlight_mode=(sub_anim == "highlight"),
+                    )
+                    tmp_files.append(base_png)
+                    si_b = add_shared_input(str(base_png), is_image=True)
+                    sb_lbl, sb_out = f"subb_{s_idx}", f"v_sub_{s_idx}"
+                    sb_ops = [f"trim=0:{e_t + 0.1:.3f}", "setpts=PTS-STARTPTS", "format=rgba"]
+                    if sub_anim == "pop":
+                        pd = min(0.18, sdur * 0.35)
+                        sc_e = f"0.86+0.14*min(1,max(0,(t-{s_t:.3f})/{pd:.3f}))"
+                        sb_ops.append(
+                            f"scale=w='max(16,trunc(iw*({sc_e})/2)*2)':h='max(16,trunc(ih*({sc_e})/2)*2)':eval=frame"
+                        )
+                    filters.append(f"[{si_b}:v]{','.join(sb_ops)}[{sb_lbl}]")
+                    filters.append(
+                        f"{v_cur}[{sb_lbl}]overlay=x=(W-w)/2:y={sy_px}:enable='between(t,{s_t:.3f},{e_t:.3f})':eof_action=pass{ov_fmt}[{sb_out}]"
+                    )
+                    v_cur = f"[{sb_out}]"
+
+                    # Karaoke progressive left-to-right highlight sweep!
+                    if sub_anim == "karaoke":
+                        hi_png = work_tmp_dir / f"sub_h_{s_idx:04d}.png"
+                        render_subtitle_png(
+                            sub.get("primary_text", sub["text"]),
+                            sub.get("secondary_text", ""),
+                            project.subtitle_style,
+                            w,
+                            h,
+                            hi_png,
+                            track_index=t_idx,
+                            track_styles=track_styles,
+                            seg_override=sub.get("style_override"),
+                            highlight_mode=True,
+                        )
+                        tmp_files.append(hi_png)
+                        si_h = add_shared_input(str(hi_png), is_image=True)
+                        sh_lbl, sh_out = f"subh_{s_idx}", f"v_subh_{s_idx}"
+                        prog = f"min(1,max(0.01,(T-{s_t:.3f})/{max(0.08, sdur):.3f}))"
+                        ox_hi = max(0, (w - sw_px) // 2)
+                        filters.append(
+                            f"[{si_h}:v]trim=0:{e_t + 0.1:.3f},setpts=PTS-STARTPTS,format=rgba,"
+                            f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lte(X,W*{prog}),alpha(X,Y),0)'[{sh_lbl}]"
+                        )
+                        filters.append(
+                            f"{v_cur}[{sh_lbl}]overlay=x={ox_hi}:y={sy_px}:enable='between(t,{s_t:.3f},{e_t:.3f})':eof_action=pass{ov_fmt}[{sh_out}]"
+                        )
+                        v_cur = f"[{sh_out}]"
+            else:
+                dt_filter, dt_tmp = _build_drawtext_subtitles(
+                    v_cur, "v_sub", mapped_subs, project.subtitle_style, w, h, work_tmp_dir
+                )
+                filters.append(dt_filter)
+                tmp_files.extend(dt_tmp)
+                v_cur = "[v_sub]"
+
+    # Mix Stem-Aware J-Cut / L-Cut audio overhang extensions (honors audio.mode, denoise, enhance & speed!)
     jl_labels: List[str] = []
     for idx, clip in enumerate(active_v1):
         asset = assets_by_id.get(clip.asset_id)
-        if not asset or not asset.has_audio:
+        if not asset or not asset.has_audio or _track_gain("V1_AUDIO") <= 0.001:
             continue
         lead_in = float(getattr(clip.audio, "audio_lead_in", 0.0) or 0.0)
         trail_out = float(getattr(clip.audio, "audio_trail_out", 0.0) or 0.0)
         if lead_in <= 0.02 and trail_out <= 0.02:
             continue
-        if asset.audio_wav_path and Path(asset.audio_wav_path).exists():
-            ai = add_input(asset.audio_wav_path)
-            a_ref = f"[{ai}:a]"
+
+        # Pick stem source honoring audio.mode
+        if clip.audio.mode == "vocals_only" and asset.vocals_wav_path and Path(asset.vocals_wav_path).exists():
+            ai = add_shared_input(asset.vocals_wav_path)
+            vol = clip.audio.vocals_volume
+        elif clip.audio.mode == "background_only" and asset.background_wav_path and Path(asset.background_wav_path).exists():
+            ai = add_shared_input(asset.background_wav_path)
+            vol = clip.audio.background_volume
+        elif asset.audio_wav_path and Path(asset.audio_wav_path).exists():
+            ai = add_shared_input(asset.audio_wav_path)
+            vol = clip.audio.vocals_volume
         else:
-            ai = add_input(asset.source_path)
-            a_ref = f"[{ai}:a]"
-        vol = max(0.0, min(2.0, clip.audio.vocals_volume))
-        # J-Cut: audio enters before clip.timeline_start using pre-roll source audio
+            ai = add_shared_input(asset.source_path)
+            vol = clip.audio.vocals_volume
+        a_ref = f"[{ai}:a]"
+        vol = max(0.0, min(2.0, vol * _track_gain("V1_AUDIO")))
+        jl_fx: List[str] = []
+        if clip.audio.denoise_enabled:
+            jl_fx.append(f"highpass=f=85,afftdn=nr={10.0 + clip.audio.denoise_strength * 18.0:.1f}:nf=-25")
+        if clip.audio.voice_enhance:
+            jl_fx.append("equalizer=f=3200:t=q:w=1.4:g=3.0,acompressor=threshold=-18dB:ratio=3")
+        jl_fx_str = ("," + ",".join(jl_fx)) if jl_fx else ""
+
         if lead_in > 0.02 and clip.timeline_start > 0.05 and clip.source_start > 0.05:
             actual_lead = min(lead_in, clip.timeline_start, clip.source_start)
-            j_s = clip.source_start - actual_lead
-            j_e = clip.source_start
+            j_s, j_e = clip.source_start - actual_lead, clip.source_start
             j_delay_ms = int(max(0.0, clip.timeline_start - actual_lead) * 1000)
             jl = f"jcut_{idx}"
             filters.append(
                 f"{a_ref}atrim=start={j_s:.4f}:end={j_e:.4f},asetpts=PTS-STARTPTS,"
-                f"volume={vol:.3f},afade=t=in:st=0:d={min(0.25, actual_lead * 0.5):.3f},"
+                f"volume={vol:.3f}{jl_fx_str},afade=t=in:st=0:d={min(0.25, actual_lead * 0.5):.3f},"
                 f"adelay={j_delay_ms}|{j_delay_ms},aformat=sample_rates=44100:channel_layouts=stereo[{jl}]"
             )
             jl_labels.append(f"[{jl}]")
-        # L-Cut: audio trails past clip end into the next shot
         if trail_out > 0.02 and asset.duration > clip.source_end + 0.05:
             actual_trail = min(trail_out, asset.duration - clip.source_end)
-            l_s = clip.source_end
-            l_e = clip.source_end + actual_trail
+            l_s, l_e = clip.source_end, clip.source_end + actual_trail
             l_delay_ms = int(max(0.0, clip.timeline_start + clip_effective_duration(clip)) * 1000)
             ll = f"lcut_{idx}"
             filters.append(
                 f"{a_ref}atrim=start={l_s:.4f}:end={l_e:.4f},asetpts=PTS-STARTPTS,"
-                f"volume={vol:.3f},afade=t=out:st={max(0.0, actual_trail - 0.3):.3f}:d={min(0.3, actual_trail * 0.5):.3f},"
+                f"volume={vol:.3f}{jl_fx_str},afade=t=out:st={max(0.0, actual_trail - 0.3):.3f}:d={min(0.3, actual_trail * 0.5):.3f},"
                 f"adelay={l_delay_ms}|{l_delay_ms},aformat=sample_rates=44100:channel_layouts=stereo[{ll}]"
             )
             jl_labels.append(f"[{ll}]")
@@ -2172,179 +2543,236 @@ def render_export_mp4(
         )
         a_cur = "[a_with_jl]"
 
-    # Mix optional Voiceover recordings (independent multi-track audio with speed / EQ / volume keyframes!)
-    if project.voiceover_clips:
-        vo_labels: List[str] = []
-        for vo_idx, vo in enumerate(project.voiceover_clips):
-            if getattr(vo, "disabled", False) or not Path(vo.file_path).exists():
-                continue
-            vi = add_input(vo.file_path)
-            delay_ms = int(max(0.0, vo.timeline_start) * 1000)
-            v_lbl = f"vo_{vo_idx}"
-            vo_s = max(0.0, float(getattr(vo, "source_start", 0.0) or 0.0))
-            vo_e = float(getattr(vo, "source_end", 0.0) or 0.0)
-            vo_spd = max(0.5, min(3.0, float(getattr(vo, "speed", 1.0) or 1.0)))
-            src_vdur = max(0.1, (vo_e - vo_s) if vo_e > vo_s + 0.05 else vo.duration)
-            vdur = max(0.1, src_vdur / vo_spd)
-            trim_op = f"atrim=start={vo_s:.3f}:end={vo_e:.3f},asetpts=PTS-STARTPTS," if vo_e > vo_s + 0.05 else ""
-            spd_op = f"{_atempo_chain(vo_spd)}," if abs(vo_spd - 1.0) > 0.01 else ""
-            eq_op = _build_audio_eq_filter(getattr(vo, "eq_preset", "none"))
-            eq_str = f",{eq_op}" if eq_op else ""
-            vol_op = _build_audio_vol_filter(vo.volume, getattr(vo, "volume_keyframes", None))
-            vfade = []
-            v_fi = float(getattr(vo, "fade_in", 0.0) or 0.0)
-            v_fo = float(getattr(vo, "fade_out", 0.0) or 0.0)
-            if v_fi > 0.01:
-                vfade.append(f"afade=t=in:st=0:d={min(v_fi, vdur * 0.4):.2f}")
-            if v_fo > 0.01:
-                fo = min(v_fo, vdur * 0.4)
-                vfade.append(f"afade=t=out:st={max(0.0, vdur - fo):.2f}:d={fo:.2f}")
-            vf_str = ("," + ",".join(vfade)) if vfade else ""
+    # Mix Voiceover clips (also feed voiceovers into speech sidechain bus `sc_cur`!)
+    vo_labels: List[str] = []
+    vo_sc_labels: List[str] = []
+    for vo_idx, vo in enumerate(project.voiceover_clips or []):
+        if getattr(vo, "disabled", False) or not Path(vo.file_path).exists():
+            continue
+        tr_key = f"A{int(getattr(vo, 'track_index', 1) or 0) + 1}"
+        tr_g = _track_gain(tr_key)
+        if tr_g <= 0.001:
+            continue
+        vi = add_shared_input(vo.file_path)
+        delay_ms = int(max(0.0, vo.timeline_start) * 1000)
+        vo_s = max(0.0, float(getattr(vo, "source_start", 0.0) or 0.0))
+        vo_e = float(getattr(vo, "source_end", 0.0) or 0.0)
+        vo_spd = max(0.5, min(3.0, float(getattr(vo, "speed", 1.0) or 1.0)))
+        src_vdur = max(0.1, (vo_e - vo_s) if vo_e > vo_s + 0.05 else vo.duration)
+        vdur = max(0.1, src_vdur / vo_spd)
+        trim_op = f"atrim=start={vo_s:.3f}:end={vo_e:.3f},asetpts=PTS-STARTPTS," if vo_e > vo_s + 0.05 else ""
+        spd_op = f"{_atempo_chain(vo_spd)}," if abs(vo_spd - 1.0) > 0.01 else ""
+        eq_op = _build_audio_eq_filter(getattr(vo, "eq_preset", "none"))
+        eq_str = f",{eq_op}" if eq_op else ""
+        pan_op = _build_audio_pan_filter(track_pans.get(tr_key, 0.0))
+        pan_str = f",{pan_op}" if pan_op else ""
+        vol_op = _build_audio_vol_filter(vo.volume, getattr(vo, "volume_keyframes", None), gain_mult=tr_g)
+        vfade = []
+        v_fi = float(getattr(vo, "fade_in", 0.0) or 0.0)
+        v_fo = float(getattr(vo, "fade_out", 0.0) or 0.0)
+        if v_fi > 0.01:
+            vfade.append(f"afade=t=in:st=0:d={min(v_fi, vdur * 0.4):.2f}")
+        if v_fo > 0.01:
+            fo = min(v_fo, vdur * 0.4)
+            vfade.append(f"afade=t=out:st={max(0.0, vdur - fo):.2f}:d={fo:.2f}")
+        vf_str = ("," + ",".join(vfade)) if vfade else ""
+        filters.append(
+            f"[{vi}:a]{trim_op}{spd_op}{vol_op}{eq_str}{vf_str}{pan_str},adelay={delay_ms}|{delay_ms},"
+            f"aformat=sample_rates=44100:channel_layouts=stereo,asplit=2[vo_{vo_idx}][vosc_{vo_idx}]"
+        )
+        vo_labels.append(f"[vo_{vo_idx}]")
+        vo_sc_labels.append(f"[vosc_{vo_idx}]")
+
+    if vo_labels:
+        filters.append(
+            f"{a_cur}{''.join(vo_labels)}amix=inputs={1 + len(vo_labels)}:duration=first:dropout_transition=0:normalize=0[a_with_vo]"
+        )
+        a_cur = "[a_with_vo]"
+        filters.append(
+            f"{sc_cur}{''.join(vo_sc_labels)}amix=inputs={1 + len(vo_sc_labels)}:duration=first:dropout_transition=0:normalize=0[sc_with_vo]"
+        )
+        sc_cur = "[sc_with_vo]"
+
+    # Mix BGM / SFX / Extracted audio tracks with STRICT per-clip ducking isolation & loop support!
+    ducked_bgm_labels: List[str] = []
+    unducked_bgm_labels: List[str] = []
+    ducking_ratios: List[float] = []
+
+    active_bgms = [
+        b for b in (project.bgm_clips or [])
+        if not getattr(b, "disabled", False) and Path(b.file_path).exists()
+    ]
+    for m_idx, bgm in enumerate(active_bgms):
+        tr_key = f"A{int(getattr(bgm, 'track_index', 0) or 0) + 1}"
+        tr_g = _track_gain(tr_key)
+        if tr_g <= 0.001:
+            continue
+        mi = add_shared_input(bgm.file_path)
+        ms = max(0.0, bgm.source_start)
+        me = bgm.source_end if bgm.source_end > ms else bgm.duration
+        m_spd = max(0.5, min(3.0, float(getattr(bgm, "speed", 1.0) or 1.0)))
+        mdur = max(0.1, (me - ms) / m_spd)
+        delay_ms = int(max(0.0, bgm.timeline_start) * 1000)
+        m_lbl = f"bgm_{m_idx}"
+
+        spd_op = f"{_atempo_chain(m_spd)}," if abs(m_spd - 1.0) > 0.01 else ""
+        eq_op = _build_audio_eq_filter(getattr(bgm, "eq_preset", "none"))
+        eq_str = f",{eq_op}" if eq_op else ""
+        pan_op = _build_audio_pan_filter(track_pans.get(tr_key, 0.0))
+        pan_str = f",{pan_op}" if pan_op else ""
+        vol_op = _build_audio_vol_filter(bgm.volume, getattr(bgm, "volume_keyframes", None), gain_mult=tr_g)
+
+        # Optional BGM loop to cover full timeline duration
+        loop_str = ""
+        eff_mdur = mdur
+        if getattr(bgm, "loop", False) and bgm.timeline_start + mdur < total_v1_dur:
+            rem_dur = max(0.2, total_v1_dur - bgm.timeline_start)
+            n_loops = min(30, int(math.ceil(rem_dur / max(0.2, mdur))))
+            loop_str = f",aloop=loop={n_loops}:size=2147483647,atrim=0:{rem_dur:.3f},asetpts=PTS-STARTPTS"
+            eff_mdur = rem_dur
+
+        fade_m = []
+        if bgm.fade_in > 0.01:
+            fade_m.append(f"afade=t=in:st=0:d={min(bgm.fade_in, eff_mdur * 0.4):.2f}")
+        if bgm.fade_out > 0.01:
+            fo = min(bgm.fade_out, eff_mdur * 0.4)
+            fade_m.append(f"afade=t=out:st={max(0.0, eff_mdur - fo):.2f}:d={fo:.2f}")
+        fstr = ("," + ",".join(fade_m)) if fade_m else ""
+
+        filters.append(
+            f"[{mi}:a]atrim=start={ms:.3f}:end={me:.3f},asetpts=PTS-STARTPTS,"
+            f"{spd_op}{vol_op}{eq_str}{loop_str}{fstr}{pan_str},adelay={delay_ms}|{delay_ms},"
+            f"aformat=sample_rates=44100:channel_layouts=stereo[{m_lbl}]"
+        )
+        # Only duck BGM clips that explicitly opt in (NEVER duck SFX or extracted speech!)
+        if bgm.ducking_enabled and getattr(bgm, "kind", "bgm") == "bgm":
+            ducked_bgm_labels.append(f"[{m_lbl}]")
+            # Calibrate sidechain compression ratio from bgm.ducking_volume vs bgm.volume
+            ratio = max(2.0, min(14.0, (max(0.05, bgm.volume) / max(0.03, bgm.ducking_volume)) * 2.2))
+            ducking_ratios.append(ratio)
+        else:
+            unducked_bgm_labels.append(f"[{m_lbl}]")
+
+    final_audio_buses: List[str] = [a_cur]
+    if ducked_bgm_labels:
+        if len(ducked_bgm_labels) > 1:
             filters.append(
-                f"[{vi}:a]{trim_op}{spd_op}{vol_op}{eq_str}{vf_str},adelay={delay_ms}|{delay_ms},"
-                f"aformat=sample_rates=44100:channel_layouts=stereo[{v_lbl}]"
+                f"{''.join(ducked_bgm_labels)}amix=inputs={len(ducked_bgm_labels)}:duration=longest:normalize=0[bgm_duck_sum]"
             )
-            vo_labels.append(f"[{v_lbl}]")
-        if vo_labels:
-            all_in = a_cur + "".join(vo_labels)
-            filters.append(
-                f"{all_in}amix=inputs={1 + len(vo_labels)}:duration=first:dropout_transition=0:normalize=0[a_with_vo]"
-            )
-            a_cur = "[a_with_vo]"
+            d_ref = "[bgm_duck_sum]"
+        else:
+            d_ref = ducked_bgm_labels[0]
+        sc_ratio = round(sum(ducking_ratios) / max(1, len(ducking_ratios)), 2)
+        filters.append(
+            f"{d_ref}{sc_cur}sidechaincompress=threshold=0.025:ratio={sc_ratio}:attack=35:release=380[bgm_ducked]"
+        )
+        final_audio_buses.append("[bgm_ducked]")
+    else:
+        filters.append(f"{sc_cur}anullsink")
 
-    # Mix optional BGM / SFX / Extracted audio tracks (speed / EQ / volume keyframes / ducking!)
-    if project.bgm_clips:
-        bgm_labels: List[str] = []
-        active_bgms = [b for b in project.bgm_clips if not getattr(b, "disabled", False) and Path(b.file_path).exists()]
-        for m_idx, bgm in enumerate(active_bgms):
-            mi = add_input(bgm.file_path)
-            ms = max(0.0, bgm.source_start)
-            me = bgm.source_end if bgm.source_end > ms else bgm.duration
-            m_spd = max(0.5, min(3.0, float(getattr(bgm, "speed", 1.0) or 1.0)))
-            mdur = max(0.1, (me - ms) / m_spd)
-            delay_ms = int(max(0.0, bgm.timeline_start) * 1000)
-            m_lbl = f"bgm_{m_idx}"
-            spd_op = f"{_atempo_chain(m_spd)}," if abs(m_spd - 1.0) > 0.01 else ""
-            eq_op = _build_audio_eq_filter(getattr(bgm, "eq_preset", "none"))
-            eq_str = f",{eq_op}" if eq_op else ""
-            vol_op = _build_audio_vol_filter(bgm.volume, getattr(bgm, "volume_keyframes", None))
-            fade_m = []
-            if bgm.fade_in > 0.01:
-                fade_m.append(f"afade=t=in:st=0:d={min(bgm.fade_in, mdur * 0.4):.2f}")
-            if bgm.fade_out > 0.01:
-                fo = min(bgm.fade_out, mdur * 0.4)
-                fade_m.append(f"afade=t=out:st={max(0.0, mdur - fo):.2f}:d={fo:.2f}")
-            fstr = ("," + ",".join(fade_m)) if fade_m else ""
-            filters.append(
-                f"[{mi}:a]atrim=start={ms:.3f}:end={me:.3f},asetpts=PTS-STARTPTS,"
-                f"{spd_op}{vol_op}{eq_str}{fstr},adelay={delay_ms}|{delay_ms},"
-                f"aformat=sample_rates=44100:channel_layouts=stereo[{m_lbl}]"
-            )
-            bgm_labels.append(f"[{m_lbl}]")
+    if unducked_bgm_labels:
+        final_audio_buses.extend(unducked_bgm_labels)
 
-        if bgm_labels:
-            if len(bgm_labels) > 1:
-                filters.append(
-                    f"{''.join(bgm_labels)}amix=inputs={len(bgm_labels)}:duration=longest:normalize=0[bgm_sum]"
-                )
-                bgm_ref = "[bgm_sum]"
-            else:
-                bgm_ref = bgm_labels[0]
+    if len(final_audio_buses) > 1:
+        filters.append(
+            f"{''.join(final_audio_buses)}amix=inputs={len(final_audio_buses)}:duration=first:dropout_transition=0:normalize=0[a_mixed]"
+        )
+        a_cur = "[a_mixed]"
 
-            any_duck = any(b.ducking_enabled for b in active_bgms)
-            if any_duck:
-                filters.append(f"{a_cur}asplit=2[a_main_dry][a_main_sc]")
-                filters.append(
-                    f"{bgm_ref}[a_main_sc]sidechaincompress=threshold=0.03:ratio=6:attack=40:release=400[bgm_ducked]"
-                )
-                filters.append(
-                    "[a_main_dry][bgm_ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a_mixed]"
-                )
-            else:
-                filters.append(
-                    f"{a_cur}{bgm_ref}amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a_mixed]"
-                )
-            a_cur = "[a_mixed]"
-
-    # Loudness normalization (-14 LUFS)
+    # Master Volume + Loudness Normalization (-14 LUFS) + True-Peak Limiter
+    master_ops: List[str] = []
+    if abs(master_vol - 1.0) > 0.005:
+        master_ops.append(f"volume={master_vol:.3f}")
     if project.normalize_loudness:
-        filters.append(f"{a_cur}loudnorm=I=-14:TP=-1.5:LRA=11[a_norm]")
+        master_ops.append("loudnorm=I=-14:TP=-1.5:LRA=11")
+    else:
+        master_ops.append("alimiter=limit=0.95")
+    if master_ops:
+        filters.append(f"{a_cur}{','.join(master_ops)}[a_norm]")
         a_cur = "[a_norm]"
 
-    # Optional I/O Range Trim (导出 I/O 选区)
-    rng_s = getattr(req, "range_start", None)
-    rng_e = getattr(req, "range_end", None)
-    if rng_s is not None and rng_e is not None and rng_e > rng_s + 0.05:
-        rs = max(0.0, float(rng_s))
-        re_t = float(rng_e)
-        filters.append(f"{v_cur}trim=start={rs:.3f}:end={re_t:.3f},setpts=PTS-STARTPTS[v_rng]")
+    # Optional I/O Range Trim
+    if has_range:
+        rs = max(0.0, float(rng_s))  # type: ignore[arg-type]
+        re_t = float(rng_e)  # type: ignore[arg-type]
+        if not is_audio_only:
+            filters.append(f"{v_cur}trim=start={rs:.3f}:end={re_t:.3f},setpts=PTS-STARTPTS[v_rng]")
+            v_cur = "[v_rng]"
         filters.append(f"{a_cur}atrim=start={rs:.3f}:end={re_t:.3f},asetpts=PTS-STARTPTS[a_rng]")
-        v_cur = "[v_rng]"
         a_cur = "[a_rng]"
         total_v1_dur = max(0.1, re_t - rs)
 
-    cmd: List[str] = [FFMPEG_BIN, "-y"]
-    for inf, is_img in input_specs:
-        if is_img:
-            cmd += ["-loop", "1", "-framerate", f"{target_fps:.3f}", "-i", inf]
-        else:
-            cmd += ["-i", inf]
-
-    if export_fmt in ("mp3", "wav"):
-        filters.append(f"{v_cur}nullsink")
-        a_codec = (
-            ["-c:a", "libmp3lame", "-b:a", "320k"]
-            if export_fmt == "mp3"
-            else ["-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"]
-        )
-        cmd += ["-filter_complex", ";".join(filters), "-map", a_cur, "-vn", *a_codec, str(out_mp4)]
-    elif export_fmt == "gif":
+    # Write filter_complex to script file -> eliminates Windows 32KB WinError 206 crash forever!
+    fc_script_path = work_tmp_dir / "filter_complex.txt"
+    if export_fmt == "gif":
         filters.append(f"{a_cur}anullsink")
         filters.append(
             f"{v_cur}fps=15,scale=min(640\\,iw):-1:flags=lanczos,split[gs0][gs1];"
             f"[gs0]palettegen=stats_mode=diff[gp];[gs1][gp]paletteuse=dither=bayer:bayer_scale=3[v_gif]"
         )
-        cmd += ["-filter_complex", ";".join(filters), "-map", "[v_gif]", "-an", str(out_mp4)]
-    else:
-        # Encoder selection with SVIP quality tier (high / medium / low) & 24/30/60fps
-        cq_val = {"high": "17", "medium": "21", "low": "26"}.get(req.quality, "19")
-        if use_10bit:
-            if nvenc.get("hevc_nvenc"):
-                v_enc = ["-c:v", "hevc_nvenc", "-profile:v", "main10", "-preset", "p4", "-cq", cq_val, "-pix_fmt", "p010le"]
-            else:
-                v_enc = ["-c:v", "libx265", "-crf", cq_val, "-preset", "medium", "-pix_fmt", "yuv420p10le"]
+
+    fc_script_path.write_text(";\n".join(filters), encoding="utf-8")
+    fc_flag = "-/filter_complex"
+
+    cmd: List[str] = [FFMPEG_BIN, "-y"]
+    for inf, is_img, ss_opt, t_opt, _ in input_specs:
+        if is_img:
+            cmd += ["-loop", "1", "-framerate", f"{target_fps:.3f}", "-i", inf]
         else:
-            if nvenc.get("h264_nvenc"):
-                v_enc = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", cq_val, "-pix_fmt", "yuv420p"]
+            if ss_opt is not None:
+                cmd += ["-ss", f"{ss_opt:.4f}"]
+            if t_opt is not None:
+                cmd += ["-t", f"{t_opt:.4f}"]
+            cmd += ["-i", inf]
+
+    a_bitrate = getattr(req, "audio_bitrate", "192k") or "192k"
+
+    if export_fmt in ("mp3", "wav"):
+        a_codec = (
+            ["-c:a", "libmp3lame", "-b:a", "320k"]
+            if export_fmt == "mp3"
+            else ["-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"]
+        )
+        cmd += [fc_flag, str(fc_script_path), "-map", a_cur, "-vn", *a_codec, str(out_mp4)]
+    elif export_fmt == "gif":
+        cmd += [fc_flag, str(fc_script_path), "-map", "[v_gif]", "-an", str(out_mp4)]
+    else:
+        cq_default = {"high": "17", "medium": "21", "low": "26"}.get(req.quality, "19")
+        cq_val = str(req.custom_crf) if getattr(req, "custom_crf", None) is not None else cq_default
+        if req_codec == "prores":
+            v_enc = ["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"]
+        elif req_codec == "hevc" or (req_codec == "auto" and use_10bit):
+            if use_10bit:
+                v_enc = (
+                    ["-c:v", "hevc_nvenc", "-profile:v", "main10", "-preset", "p4", "-cq", cq_val, "-pix_fmt", "p010le"]
+                    if nvenc.get("hevc_nvenc")
+                    else ["-c:v", "libx265", "-crf", cq_val, "-preset", "medium", "-pix_fmt", "yuv420p10le"]
+                )
             else:
-                v_enc = ["-c:v", "libx264", "-crf", cq_val, "-preset", "medium", "-pix_fmt", "yuv420p"]
+                v_enc = (
+                    ["-c:v", "hevc_nvenc", "-preset", "p4", "-cq", cq_val, "-pix_fmt", "yuv420p"]
+                    if nvenc.get("hevc_nvenc")
+                    else ["-c:v", "libx265", "-crf", cq_val, "-preset", "medium", "-pix_fmt", "yuv420p"]
+                )
+        else:
+            v_enc = (
+                ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", cq_val, "-pix_fmt", "yuv420p"]
+                if nvenc.get("h264_nvenc")
+                else ["-c:v", "libx264", "-crf", cq_val, "-preset", "medium", "-pix_fmt", "yuv420p"]
+            )
         cmd += [
-            "-filter_complex",
-            ";".join(filters),
-            "-map",
-            v_cur,
-            "-map",
-            a_cur,
+            fc_flag, str(fc_script_path),
+            "-map", v_cur, "-map", a_cur,
             *v_enc,
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-colorspace",
-            "bt709",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-movflags",
-            "+faststart",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+            "-c:a", "aac", "-b:a", a_bitrate,
+            "-movflags", "+faststart",
             str(out_mp4),
         ]
 
     if progress_cb:
         progress_cb(28, f"FFmpeg 正在渲染导出 {out_mp4.name} ({w}x{h})...")
 
-    # Stream stderr to parse real-time FFmpeg progress
     creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     proc = subprocess.Popen(
         cmd,
@@ -2360,31 +2788,25 @@ def render_export_mp4(
     stderr_lines: List[str] = []
     time_pat = re.compile(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)")
     assert proc.stderr is not None
-    for line in proc.stderr:
-        if cancel_check and cancel_check():
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-            break
-        stderr_lines.append(line)
-        m = time_pat.search(line)
-        if m and total_v1_dur > 0 and progress_cb:
-            cur_s = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
-            pct = 28.0 + min(68.0, (cur_s / total_v1_dur) * 68.0)
-            progress_cb(pct, f"渲染中 {cur_s:.1f}s / {total_v1_dur:.1f}s")
+    try:
+        for line in proc.stderr:
+            if cancel_check and cancel_check():
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                break
+            stderr_lines.append(line)
+            m = time_pat.search(line)
+            if m and total_v1_dur > 0 and progress_cb:
+                cur_s = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+                pct = 28.0 + min(68.0, (cur_s / total_v1_dur) * 68.0)
+                progress_cb(pct, f"渲染中 {cur_s:.1f}s / {total_v1_dur:.1f}s")
+    finally:
+        proc.wait()
+        import shutil
 
-    proc.wait()
-    if ass_path and ass_path.exists():
-        try:
-            ass_path.unlink()
-        except Exception:
-            pass
-    for tf in tmp_sub_files:
-        try:
-            tf.unlink()
-        except Exception:
-            pass
+        shutil.rmtree(work_tmp_dir, ignore_errors=True)
 
     if cancel_check and cancel_check():
         if out_mp4.exists():
@@ -2402,9 +2824,9 @@ def render_export_mp4(
 
     return {
         "mp4_path": str(out_mp4),
-        "mp4_url": f"/api/projects/{project.id}/files/exports/{out_mp4.name}",
+        "mp4_url": f"/api/projects/{project.id}/files/exports/{out_mp4.name}" if out_mp4.parent == (pdir / "exports") else None,
         "srt_path": str(srt_path) if srt_path else None,
-        "srt_url": f"/api/projects/{project.id}/files/exports/{srt_path.name}" if srt_path else None,
+        "srt_url": f"/api/projects/{project.id}/files/exports/{srt_path.name}" if (srt_path and srt_path.parent == (pdir / "exports")) else None,
         "duration": round(total_v1_dur, 2),
         "resolution": f"{w}x{h}",
     }

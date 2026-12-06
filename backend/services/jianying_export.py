@@ -1,16 +1,22 @@
+import json
 import re
+import shutil
+import time
+import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Optional, Tuple
 
 import pyJianYingDraft as draft
+from PIL import Image, ImageOps
 
-from config import DEFAULT_JIANYING_DRAFT_DIR
-from models import ExportJianyingRequest, ProjectState
+from config import detect_jianying_draft_dir, get_jianying_root_meta_path
+from models import ExportJianyingRequest, ProjectState, TimelineClip
 from services.matting import convert_alpha_packed_to_prores4444
 from services.media import render_lut_baked_segment, write_srt_file
 from services.storage import (
     clip_effective_duration,
+    expand_compound_clips,
     map_subtitles_to_timeline,
     project_dir,
     recompute_v1_timeline,
@@ -36,6 +42,209 @@ def _aspect_to_canvas(aspect_ratio: str) -> Tuple[int, int]:
     return 1920, 1080
 
 
+def _build_crop_tuple(clip: TimelineClip) -> Optional[Tuple[float, float, float, float]]:
+    crop = getattr(clip.transform, "crop", None)
+    if crop is None:
+        return None
+    l = round(max(0.0, min(0.48, float(getattr(crop, "left", 0.0) or 0.0))), 4)
+    t = round(max(0.0, min(0.48, float(getattr(crop, "top", 0.0) or 0.0))), 4)
+    r = round(max(0.0, min(0.48, float(getattr(crop, "right", 0.0) or 0.0))), 4)
+    b = round(max(0.0, min(0.48, float(getattr(crop, "bottom", 0.0) or 0.0))), 4)
+    if l < 0.001 and t < 0.001 and r < 0.001 and b < 0.001:
+        return None
+    if l + r >= 0.96 or t + b >= 0.96:
+        return None
+    return (l, t, r, b)
+
+
+def _make_jy_crop_settings(crop_tuple: Optional[Tuple[float, float, float, float]]) -> Optional[draft.CropSettings]:
+    if crop_tuple is None:
+        return None
+    l, t, r, b = crop_tuple
+    return draft.CropSettings(
+        upper_left_x=l,
+        upper_left_y=t,
+        upper_right_x=round(1.0 - r, 4),
+        upper_right_y=t,
+        lower_left_x=l,
+        lower_left_y=round(1.0 - b, 4),
+        lower_right_x=round(1.0 - r, 4),
+        lower_right_y=round(1.0 - b, 4),
+    )
+
+
+def _build_transition_map() -> Dict[str, object]:
+    candidates = {
+        "fade": ("叠化",),
+        "dissolve": ("叠化",),
+        "fadeblack": ("闪黑", "黑场"),
+        "fadewhite": ("闪白", "白场"),
+        "wipeleft": ("向左擦除", "左擦除"),
+        "wiperight": ("向右擦除", "右擦除"),
+        "slideright": ("横向滑动", "向右滑动", "左推"),
+        "slideleft": ("向左滑动", "横向滑动"),
+        "smoothleft": ("横向滑动", "向左擦除"),
+        "circleopen": ("圆形", "圆圈"),
+        "zoomin": ("拉近", "缩放", "叠化"),
+        "pixelize": ("像素", "叠化"),
+    }
+    res: Dict[str, object] = {}
+    for key, names in candidates.items():
+        for name in names:
+            val = getattr(draft.TransitionType, name, None)
+            if val is not None:
+                res[key] = val
+                break
+    return res
+
+
+def _generate_draft_cover(project: ProjectState, active_v1: list, assets_by_id: dict, draft_path: Path) -> Optional[Path]:
+    """Create draft_cover.jpg inside exported Jianying draft folder from first active clip thumbnail or photo."""
+    cover_out = draft_path / "draft_cover.jpg"
+    pdir = project_dir(project.id)
+    for clip in active_v1:
+        asset = assets_by_id.get(clip.asset_id)
+        if not asset:
+            continue
+        cands = [
+            pdir / "thumbs" / f"{asset.id}_preview.jpg",
+            pdir / "thumbs" / f"{asset.id}_thumb.jpg",
+        ]
+        if getattr(asset, "media_type", "video") == "image":
+            cands.append(Path(asset.source_path))
+        for c in cands:
+            if c.exists():
+                try:
+                    with Image.open(c) as im:
+                        im = ImageOps.exif_transpose(im).convert("RGB")
+                        im.thumbnail((960, 540), Image.Resampling.LANCZOS)
+                        im.save(cover_out, format="JPEG", quality=88)
+                    return cover_out
+                except Exception:
+                    continue
+    return None
+
+
+def _sync_draft_meta_and_register(
+    root_dir: Path,
+    draft_path: Path,
+    draft_name: str,
+    duration_sec: float,
+    cover_path: Optional[Path],
+    register_in_jianying: bool,
+) -> bool:
+    """
+    Update draft_meta_info.json inside the exported folder, and (ONLY when exporting into
+    the user's real Jianying draft folder with register_in_jianying=True) safely prepend
+    the draft into Jianying Pro's root_meta_info.json so it appears immediately in Jianying Home!
+    """
+    now_us = int(time.time() * 1_000_000)
+    dur_us = int(max(0.0, duration_sec) * 1_000_000)
+    root_fwd = str(root_dir).replace("\\", "/").rstrip("/")
+    fold_fwd = f"{root_fwd}/{draft_name}"
+    cover_str = f"{fold_fwd}\\draft_cover.jpg" if cover_path and cover_path.exists() else ""
+    json_str = f"{fold_fwd}\\draft_content.json"
+
+    draft_id = str(uuid.uuid4()).upper()
+    meta_file = draft_path / "draft_meta_info.json"
+    if meta_file.exists():
+        try:
+            dm = json.loads(meta_file.read_text(encoding="utf-8", errors="ignore"))
+            if dm.get("draft_id"):
+                draft_id = str(dm["draft_id"])
+            else:
+                dm["draft_id"] = draft_id
+            dm["draft_name"] = draft_name
+            dm["draft_fold_path"] = fold_fwd
+            dm["draft_root_path"] = root_fwd
+            dm["tm_duration"] = dur_us
+            dm["tm_draft_create"] = now_us
+            dm["tm_draft_modified"] = now_us
+            if cover_str:
+                dm["draft_cover"] = "draft_cover.jpg"
+            meta_file.write_text(json.dumps(dm, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    if not register_in_jianying:
+        return False
+
+    # Double safety gate: NEVER mutate Jianying's global root_meta_info.json unless root_dir matches real Jianying draft dir!
+    real_jy_dir = Path(detect_jianying_draft_dir()).resolve()
+    try:
+        if root_dir.resolve() != real_jy_dir:
+            return False
+    except Exception:
+        return False
+
+    root_meta_path = get_jianying_root_meta_path()
+    if root_meta_path is None or not root_meta_path.exists():
+        return False
+
+    try:
+        # One-time safety backup before first modification
+        bak = root_meta_path.with_name("root_meta_info.json.vlogcut_bak")
+        if not bak.exists():
+            shutil.copy2(root_meta_path, bak)
+
+        raw = json.loads(root_meta_path.read_text(encoding="utf-8", errors="ignore"))
+        store = raw.get("all_draft_store")
+        if not isinstance(store, list):
+            store = []
+
+        # Remove any prior entry with the exact same draft_fold_path
+        store = [
+            item
+            for item in store
+            if str(item.get("draft_fold_path", "")).replace("\\", "/").lower() != fold_fwd.lower()
+        ]
+
+        entry = {
+            "cloud_draft_cover": False,
+            "cloud_draft_sync": False,
+            "draft_cloud_last_action_download": False,
+            "draft_cloud_purchase_info": "",
+            "draft_cloud_template_id": "",
+            "draft_cloud_tutorial_info": "",
+            "draft_cloud_videocut_purchase_info": "",
+            "draft_cover": cover_str,
+            "draft_fold_path": fold_fwd,
+            "draft_id": draft_id,
+            "draft_is_ai_shorts": False,
+            "draft_is_cloud_temp_draft": False,
+            "draft_is_infinite_canvas_draft": False,
+            "draft_is_invisible": False,
+            "draft_is_pippit_draft": False,
+            "draft_is_web_article_video": False,
+            "draft_json_file": json_str,
+            "draft_name": draft_name,
+            "draft_new_version": "",
+            "draft_root_path": root_fwd,
+            "draft_timeline_materials_size": 0,
+            "draft_type": "",
+            "draft_web_article_video_enter_from": "",
+            "pippit_avatar_url": "",
+            "pippit_extra_info": "",
+            "pippit_id": "",
+            "pippit_user_name": "",
+            "streaming_edit_draft_ready": True,
+            "tm_draft_create": now_us,
+            "tm_draft_modified": now_us,
+            "tm_draft_removed": 0,
+            "tm_duration": dur_us,
+        }
+        store.insert(0, entry)
+        raw["all_draft_store"] = store
+        raw["draft_ids"] = int(raw.get("draft_ids", len(store)) or 0) + 1
+
+        tmp_path = root_meta_path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+        tmp_path.replace(root_meta_path)
+        return True
+    except Exception:
+        return False
+
+
 def export_to_jianying_draft(
     project: ProjectState,
     req: ExportJianyingRequest,
@@ -43,17 +252,31 @@ def export_to_jianying_draft(
 ) -> Dict:
     """
     Generate an editable Jianying PC draft folder containing:
-      - V1 main cut video track (raw 10-bit Log OR 10-bit LUT pre-restored)
-      - V2 B-roll overlay track (if present)
-      - A1 independent Vocals audio track (with per-clip volume)
-      - A2 independent Background/Ambient audio track (with per-clip volume)
-      - A3 BGM track (if present)
-      - T editable native Jianying Text subtitle track
+      - V1 main cut video & photo track (native CropSettings, speed, transitions, raw Log OR 10-bit LUT pre-restored)
+      - V2..V8 overlay video & photo tracks (with native CropSettings & optional overlay audio)
+      - A1 independent Vocals audio track & A2 independent Background/Ambient audio track
+      - A1..A8 independent BGM / SFX / Voiceover tracks (with speed)
+      - T1..Tn editable native Jianying Text subtitle tracks + Title badges
+      - Auto-generated draft_cover.jpg & safe registration into Jianying Pro draft index
     """
-    recompute_v1_timeline(project.clips)
-    active_v1 = [c for c in project.clips if c.track == "V1" and not c.disabled]
+    magnet_enabled = getattr(project, "magnet_enabled", True)
+    expanded_clips = expand_compound_clips(project.clips)
+    recompute_v1_timeline(expanded_clips, magnet_enabled)
+    active_v1 = [c for c in expanded_clips if c.track == "V1" and not c.disabled]
     if not active_v1:
-        raise ValueError("时间轴上没有有效视频片段可导出到剪映")
+        raise ValueError("时间轴上没有有效视频或图片片段可导出到剪映")
+
+    warnings = []
+    if getattr(project, "adjustment_clips", None):
+        warnings.append("调节层调色参数暂无法直接导入剪映草稿（建议改用直接导出 MP4 或色彩预还原模式）")
+    if getattr(project, "effect_clips", None):
+        warnings.append("特效轨（黑边/颗粒/抖动/RGB分离等）在剪映草稿中需手动补加")
+    if getattr(project, "sticker_clips", None):
+        warnings.append("贴纸轨在剪映草稿中暂不自动转换")
+    if any(getattr(c, "keyframes", None) for c in expanded_clips):
+        warnings.append("关键帧动画在剪映草稿中暂降级为静态变换")
+    if any(getattr(c, "mask", None) and c.mask.type != "none" for c in expanded_clips):
+        warnings.append("蒙版在剪映草稿中暂不自动映射")
 
     assets_by_id = {a.id: a for a in project.assets}
     pdir = project_dir(project.id)
@@ -61,7 +284,7 @@ def export_to_jianying_draft(
     exports_dir = pdir / "exports"
     exports_dir.mkdir(parents=True, exist_ok=True)
 
-    root_dir = Path(req.draft_root_dir or DEFAULT_JIANYING_DRAFT_DIR)
+    root_dir = Path(req.draft_root_dir or detect_jianying_draft_dir())
     root_dir.mkdir(parents=True, exist_ok=True)
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -76,7 +299,7 @@ def export_to_jianying_draft(
         progress_cb(5, f"正在初始化剪映草稿「{draft_name}」({w}×{h})...")
 
     df = draft.DraftFolder(str(root_dir))
-    script = df.create_draft(draft_name, w, h, fps=fps, maintrack_adsorb=True, allow_replace=True)
+    script = df.create_draft(draft_name, w, h, fps=fps, maintrack_adsorb=magnet_enabled, allow_replace=True)
 
     v1_ref = script.append_track(draft.TrackSpec(draft.TrackType.video, "V1_主视频轨"))
 
@@ -85,7 +308,7 @@ def export_to_jianying_draft(
         return int(m.group(1)) if m else 2
 
     active_v_overlays = sorted(
-        [c for c in project.clips if c.track != "V1" and not c.disabled],
+        [c for c in expanded_clips if c.track != "V1" and not c.disabled],
         key=lambda c: (_v_rank(c.track), c.timeline_start),
     )
     overlay_v_refs: Dict[str, object] = {}
@@ -143,14 +366,19 @@ def export_to_jianying_draft(
         else None
     )
 
-    # Cache VideoMaterial / AudioMaterial by file path to keep draft lightweight
-    v_mat_cache: Dict[str, draft.VideoMaterial] = {}
+    # Cache VideoMaterial by (path, crop_tuple) so differently cropped clips get distinct Jianying CropSettings!
+    v_mat_cache: Dict[Tuple[str, Optional[Tuple[float, float, float, float]]], draft.VideoMaterial] = {}
     a_mat_cache: Dict[str, draft.AudioMaterial] = {}
 
-    def get_v_mat(path: str) -> draft.VideoMaterial:
-        if path not in v_mat_cache:
-            v_mat_cache[path] = draft.VideoMaterial(path)
-        return v_mat_cache[path]
+    def get_v_mat(path: str, crop_tuple: Optional[Tuple[float, float, float, float]] = None) -> draft.VideoMaterial:
+        key = (path, crop_tuple)
+        if key not in v_mat_cache:
+            crop_obj = _make_jy_crop_settings(crop_tuple)
+            if crop_obj is not None:
+                v_mat_cache[key] = draft.VideoMaterial(path, crop_settings=crop_obj)
+            else:
+                v_mat_cache[key] = draft.VideoMaterial(path)
+        return v_mat_cache[key]
 
     def get_a_mat(path: str) -> draft.AudioMaterial:
         if path not in a_mat_cache:
@@ -160,34 +388,39 @@ def export_to_jianying_draft(
     total_v1 = len(active_v1)
     cursor_sec = 0.0
     prev_v_seg: Optional[draft.VideoSegment] = None
-    tr_map = {
-        "fade": draft.TransitionType.叠化,
-        "fadeblack": draft.TransitionType.闪黑,
-        "wipeleft": draft.TransitionType.向左擦除,
-        "slideright": draft.TransitionType.横向滑动,
-    }
+    tr_map = _build_transition_map()
 
     for idx, clip in enumerate(active_v1):
         asset = assets_by_id.get(clip.asset_id)
-        if not asset:
+        if not asset or not Path(asset.source_path).exists():
             continue
-        s = max(0.0, clip.source_start)
-        e = min(asset.duration, clip.source_end) if asset.duration > 0 else clip.source_end
-        src_dur = e - s
-        if src_dur < 0.05:
-            continue
+        is_img = getattr(asset, "media_type", "video") == "image"
+        crop_tuple = _build_crop_tuple(clip)
 
-        target_dur = clip_effective_duration(clip)
-        spd = max(0.25, min(8.0, src_dur / max(0.05, target_dur)))
+        if is_img:
+            target_dur = max(0.2, clip_effective_duration(clip))
+            src_dur = target_dur
+            spd = 1.0
+            s = 0.0
+            e = target_dur
+        else:
+            s = max(0.0, clip.source_start)
+            e = min(asset.duration, clip.source_end) if asset.duration > 0 else clip.source_end
+            src_dur = e - s
+            if src_dur < 0.05:
+                continue
+            target_dur = clip_effective_duration(clip)
+            spd = max(0.25, min(8.0, src_dur / max(0.05, target_dur)))
 
         if progress_cb:
             pct = 10.0 + (idx / max(1, total_v1)) * 68.0
-            mode_txt = "10-bit LUT 渲染" if req.log_mode == "lut_baked" else "写入剪映时间轴"
+            mode_txt = "静态图片/裁剪" if is_img else ("10-bit LUT 渲染" if req.log_mode == "lut_baked" else "写入剪映时间轴")
             progress_cb(pct, f"处理主轨片段 {idx + 1}/{total_v1} ({mode_txt})...")
 
-        # Decide video material (raw Log vs 10-bit LUT pre-rendered segment)
+        # Decide video material (photo native vs raw Log vs 10-bit LUT pre-rendered segment)
         needs_bake = (
-            req.log_mode == "lut_baked"
+            not is_img
+            and req.log_mode == "lut_baked"
             and clip.color.lut_enabled
             and bool(clip.color.lut_id)
         )
@@ -201,17 +434,19 @@ def export_to_jianying_draft(
                 color=clip.color,
                 use_hw_accel=True,
             )
-            v_mat = get_v_mat(str(seg_file))
+            v_mat = get_v_mat(str(seg_file), crop_tuple)
             v_src_range = draft.trange_seconds(0.0, duration=src_dur)
         else:
-            v_mat = get_v_mat(asset.source_path)
-            v_src_range = draft.trange_seconds(s, duration=src_dur)
+            v_mat = get_v_mat(asset.source_path, crop_tuple)
+            v_src_range = draft.trange_seconds(0.0 if is_img else s, duration=src_dur)
 
-        target_range = draft.trange_seconds(cursor_sec, duration=target_dur)
+        seg_start = clip.timeline_start if not magnet_enabled else cursor_sec
+        target_range = draft.trange_seconds(seg_start, duration=target_dur)
 
         # Determine audio routing: if asset has separated stems, mute video track and populate A1 + A2!
         clip_has_stems = bool(
-            a1_ref is not None
+            not is_img
+            and a1_ref is not None
             and a2_ref is not None
             and asset.vocals_wav_path
             and asset.background_wav_path
@@ -220,12 +455,13 @@ def export_to_jianying_draft(
         )
         mute_speed = clip.audio.mute_on_speedup and spd >= 1.5
 
-        if mute_speed or clip_has_stems:
+        if is_img or mute_speed or clip_has_stems:
             vid_vol = 0.0
         else:
             vid_vol = max(0.0, min(2.0, clip.audio.vocals_volume))
 
         clip_settings = draft.ClipSettings(
+            alpha=float(getattr(clip.transform, "opacity", 1.0)),
             flip_horizontal=clip.transform.flip_horizontal,
             scale_x=clip.transform.scale,
             scale_y=clip.transform.scale,
@@ -246,7 +482,7 @@ def export_to_jianying_draft(
         if prev_v_seg is not None and clip.transition_in and clip.transition_in.type in tr_map:
             try:
                 prev_v_seg.add_transition(
-                    tr_map[clip.transition_in.type],
+                    tr_map[clip.transition_in.type],  # type: ignore[arg-type]
                     duration=f"{clip.transition_in.duration:.2f}s",
                 )
             except Exception:
@@ -283,31 +519,49 @@ def export_to_jianying_draft(
 
         cursor_sec += target_dur
 
-    # V2..V8 Overlay Video Tracks
+    # V2..V8 Overlay Video & Photo Tracks
     for bclip in active_v_overlays:
         target_v_ref = overlay_v_refs.get(bclip.track)
         if target_v_ref is None:
             continue
         b_asset = assets_by_id.get(bclip.asset_id)
-        if not b_asset:
+        if not b_asset or not Path(b_asset.source_path).exists():
             continue
-        bs = max(0.0, bclip.source_start)
-        be = min(b_asset.duration, bclip.source_end) if b_asset.duration > 0 else bclip.source_end
-        if be - bs < 0.05:
-            continue
-        bdur = clip_effective_duration(bclip)
-        bspd = max(0.25, min(8.0, (be - bs) / max(0.05, bdur)))
+        b_is_img = getattr(b_asset, "media_type", "video") == "image"
+        b_crop = _build_crop_tuple(bclip)
+        if b_is_img:
+            bdur = max(0.2, clip_effective_duration(bclip))
+            bs = 0.0
+            b_src_dur = bdur
+            bspd = 1.0
+        else:
+            bs = max(0.0, bclip.source_start)
+            be = min(b_asset.duration, bclip.source_end) if b_asset.duration > 0 else bclip.source_end
+            if be - bs < 0.05:
+                continue
+            b_src_dur = be - bs
+            bdur = clip_effective_duration(bclip)
+            bspd = max(0.25, min(8.0, b_src_dur / max(0.05, bdur)))
+
         b_src_path = b_asset.source_path
-        if getattr(b_asset, "alpha_packed", False):
+        if not b_is_img and getattr(b_asset, "alpha_packed", False):
             mov_out = baked_dir / f"{draft_name}_v_alpha_{bclip.id}.mov"
             convert_alpha_packed_to_prores4444(Path(b_asset.source_path), mov_out)
             b_src_path = str(mov_out)
+
+        want_ov_audio = (
+            not b_is_img
+            and b_asset.has_audio
+            and bool(getattr(bclip, "overlay_audio_enabled", True))
+        )
+        ov_vol = max(0.0, min(2.0, bclip.audio.vocals_volume)) if want_ov_audio else 0.0
+
         b_seg = draft.VideoSegment(
-            get_v_mat(b_src_path),
+            get_v_mat(b_src_path, b_crop),
             draft.trange_seconds(max(0.0, bclip.timeline_start), duration=bdur),
-            source_timerange=draft.trange_seconds(bs, duration=be - bs),
+            source_timerange=draft.trange_seconds(bs, duration=b_src_dur),
             speed=bspd,
-            volume=0.0,
+            volume=ov_vol,
             clip_settings=draft.ClipSettings(
                 alpha=bclip.transform.opacity,
                 flip_horizontal=bclip.transform.flip_horizontal,
@@ -330,13 +584,16 @@ def export_to_jianying_draft(
             continue
         ms = max(0.0, bgm.source_start)
         me = bgm.source_end if bgm.source_end > ms else bgm.duration
-        mdur = min(max(0.1, me - ms), max(0.5, cursor_sec - bgm.timeline_start))
+        m_spd = max(0.5, min(3.0, float(getattr(bgm, "speed", 1.0) or 1.0)))
+        src_span = max(0.1, me - ms)
+        mdur = min(src_span / m_spd, max(0.5, cursor_sec - bgm.timeline_start))
         if mdur < 0.1:
             continue
         m_seg = draft.AudioSegment(
             get_a_mat(bgm.file_path),
             draft.trange_seconds(max(0.0, bgm.timeline_start), duration=mdur),
-            source_timerange=draft.trange_seconds(ms, duration=mdur),
+            source_timerange=draft.trange_seconds(ms, duration=min(src_span, mdur * m_spd)),
+            speed=m_spd,
             volume=max(0.0, min(1.5, bgm.volume)),
         )
         script.add_segment(m_seg, track=t_ref_a)
@@ -350,11 +607,14 @@ def export_to_jianying_draft(
             continue
         vs = max(0.0, float(getattr(vo, "source_start", 0.0) or 0.0))
         ve = float(getattr(vo, "source_end", 0.0) or 0.0)
-        vdur = max(0.1, (ve - vs) if ve > vs + 0.05 else vo.duration)
+        v_spd = max(0.5, min(3.0, float(getattr(vo, "speed", 1.0) or 1.0)))
+        v_src = max(0.1, (ve - vs) if ve > vs + 0.05 else vo.duration)
+        vdur = max(0.1, v_src / v_spd)
         vo_seg = draft.AudioSegment(
             get_a_mat(vo.file_path),
             draft.trange_seconds(max(0.0, vo.timeline_start), duration=vdur),
-            source_timerange=draft.trange_seconds(vs, duration=vdur),
+            source_timerange=draft.trange_seconds(vs, duration=v_src),
+            speed=v_spd,
             volume=max(0.0, min(2.0, vo.volume)),
         )
         script.add_segment(vo_seg, track=t_ref_a)
@@ -388,7 +648,6 @@ def export_to_jianying_draft(
         st = project.subtitle_style
         text_color = _hex_to_rgb_unit(st.color)
         border_color = _hex_to_rgb_unit(st.outline_color)
-        # Convert pos_y [0..1] (top..bottom) into Jianying normalized transform_y [-1..1] (bottom..top)
         jy_y = round(1.0 - 2.0 * st.pos_y, 3)
         jy_size = max(5.0, round(st.font_size / 5.5, 1))
 
@@ -428,17 +687,27 @@ def export_to_jianying_draft(
             script.add_segment(t_seg, track=target_t_ref)
 
     if progress_cb:
-        progress_cb(94, "正在保存剪映草稿工程文件...")
+        progress_cb(92, "正在保存剪映草稿并生成封面...")
 
     script.save()
     draft_path = root_dir / draft_name
+    cover_path = _generate_draft_cover(project, active_v1, assets_by_id, draft_path)
+    registered = _sync_draft_meta_and_register(
+        root_dir=root_dir,
+        draft_path=draft_path,
+        draft_name=draft_name,
+        duration_sec=cursor_sec,
+        cover_path=cover_path,
+        register_in_jianying=bool(getattr(req, "register_in_jianying", True)),
+    )
 
     srt_copy: Optional[Path] = None
     if req.export_srt_copy and mapped_subs:
         srt_copy = write_srt_file(mapped_subs, exports_dir / f"{draft_name}.srt")
 
     if progress_cb:
-        progress_cb(100, f"剪映草稿「{draft_name}」导出成功！请打开剪映电脑版查看")
+        reg_msg = "（已同步注册到剪映草稿箱，重启或打开剪映即可直接精剪！）" if registered else "（草稿已生成，打开剪映即可查看）"
+        progress_cb(100, f"剪映草稿「{draft_name}」导出成功！{reg_msg}")
 
     return {
         "draft_name": draft_name,
@@ -447,6 +716,9 @@ def export_to_jianying_draft(
         "clip_count": len(active_v1),
         "has_separated_stems": has_any_stems,
         "subtitle_count": len(mapped_subs),
+        "registered_in_jianying": registered,
+        "cover_path": str(cover_path) if cover_path else None,
         "srt_path": str(srt_copy) if srt_copy else None,
         "duration": round(cursor_sec, 2),
+        "warnings": warnings,
     }

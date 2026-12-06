@@ -1,8 +1,10 @@
 import { create } from 'zustand'
 import { api } from '../api/client'
+import { resolveApiUrl } from '../utils/nativeBridge'
 import type {
   AdjustmentClip,
-  AiRoughCutPlan,
+  AgentActionLog,
+  AgentSyncEvent,
   AspectRatio,
   AudioClipSettings,
   AudioKeyframe,
@@ -17,6 +19,7 @@ import type {
   EffectType,
   HighlightShot,
   HslChannel,
+  LocalFontInfo,
   LutPreset,
   MaskSettings,
   ProjectState,
@@ -41,8 +44,11 @@ import type {
 } from '../types'
 import {
   clipDuration,
+  clipHasSpeedCurve,
   cutSourceIntervalOnV1,
   EFFECT_CATALOG,
+  evaluateClipTransform,
+  evaluateSpeedCurveAt,
   findActiveV1AtTime,
   getAudioTrackCount,
   getSubtitleTrackCount,
@@ -51,24 +57,50 @@ import {
   mapSubtitlesToTimeline,
   recomputeV1,
   restoreSourceIntervalOnV1,
+  timelineOffsetToSourceInfo,
   videoTrackRank,
 } from '../utils/timeline'
 
 export type LeftTab = 'media' | 'transcript' | 'audio' | 'lut' | 'subtitle' | 'bgm' | 'effects' | 'stickers' | 'ai'
 export type InspectorTab = 'video' | 'color' | 'audio' | 'subtitle'
-export type ToolMode = 'select' | 'razor'
+export type ToolMode = 'select' | 'razor' | 'select_forward' | 'select_backward'
 export type PreviewMode = 'timeline' | 'source'
+
+export interface MultiTrackDragSnapshot {
+  clipStarts: Record<string, number>
+  bgmStarts: Record<string, number>
+  voStarts: Record<string, number>
+  subRanges: Record<string, { start: number; end: number }>
+  overlayStarts: Record<string, number>
+  adjStarts: Record<string, number>
+  effectStarts: Record<string, number>
+  stickerStarts: Record<string, number>
+  hasV1Clip: boolean
+}
+
+const EMPTY_MULTI_SELECTION = {
+  selectedClipIds: [] as string[],
+  selectedBgmIds: [] as string[],
+  selectedVoiceoverIds: [] as string[],
+  selectedSubtitleIds: [] as string[],
+  selectedOverlayIds: [] as string[],
+  selectedAdjustmentIds: [] as string[],
+  selectedEffectIds: [] as string[],
+  selectedStickerIds: [] as string[],
+}
 
 interface EditorStore {
   systemInfo: SystemInfo | null
   projects: ProjectSummary[]
   project: ProjectState | null
   luts: LutPreset[]
+  localFonts: LocalFontInfo[]
   ttsVoices: TtsVoice[]
   sfxLibrary: SfxItem[]
   userPresets: UserPresets | null
   waveforms: Record<string, WaveformData>
   tasks: TaskInfo[]
+  agentLogs: AgentActionLog[]
 
   // UI & Jianying Pro interaction state
   leftTab: LeftTab
@@ -79,6 +111,7 @@ interface EditorStore {
   skimmerEnabled: boolean
   skimmerTime: number | null
   previewMode: PreviewMode
+  previewProxyMode: 'proxy' | 'original'
   sourcePreviewAssetId: string | null
   sourcePlayhead: number
   sourceIn: number
@@ -91,12 +124,19 @@ interface EditorStore {
   selectedClipId: string | null
   selectedClipIds: string[]
   selectedSubtitleId: string | null
+  selectedSubtitleIds: string[]
   selectedBgmId: string | null
+  selectedBgmIds: string[]
   selectedVoiceoverId: string | null
+  selectedVoiceoverIds: string[]
   selectedAdjustmentId: string | null
+  selectedAdjustmentIds: string[]
   selectedEffectId: string | null
+  selectedEffectIds: string[]
   selectedStickerId: string | null
+  selectedStickerIds: string[]
   selectedOverlayId: string | null
+  selectedOverlayIds: string[]
   playhead: number
   isPlaying: boolean
   pxPerSec: number
@@ -109,7 +149,7 @@ interface EditorStore {
   splitCompare: boolean
   splitPos: number
   previewFullscreen: boolean
-  trackMuted: { V2: boolean; A1: boolean; A2: boolean; A3: boolean; T: boolean; OV: boolean }
+  trackMuted: { V2: boolean; A1: boolean; A2: boolean; A3: boolean; T: boolean; OV: boolean; [key: string]: boolean }
   mutedSubTracks: Record<number, boolean>
   trackLocks: Record<string, boolean>
   trackHidden: Record<string, boolean>
@@ -123,6 +163,9 @@ interface EditorStore {
   cacheModalOpen: boolean
   coverModalOpen: boolean
   historyPanelOpen: boolean
+  audioMixerOpen: boolean
+  trackPointPickMode: { target: 'subject_track' | 'privacy_blur'; clipId: string } | null
+  pickedTrackPoint: { x: number; y: number }
   coverFrameDataUrl: string | null
   toast: { text: string; type: 'info' | 'success' | 'error' } | null
 
@@ -130,18 +173,27 @@ interface EditorStore {
   past: ProjectState[]
   historyLabels: string[]
   future: ProjectState[]
+  futureLabels: string[]
 
   // Initialization & Persistence
   bootstrap: () => Promise<void>
   refreshProjects: () => Promise<void>
   refreshLuts: () => Promise<void>
   refreshPresets: () => Promise<void>
+  flushPendingSave: () => Promise<void>
   openProject: (id: string) => Promise<void>
   reloadCurrentProject: () => Promise<void>
   createProject: (name: string, aspectRatio?: AspectRatio) => Promise<void>
+  duplicateProject: (id: string, newName?: string) => Promise<void>
   deleteProject: (id: string) => Promise<void>
+  deleteAsset: (assetId: string) => Promise<void>
+  renameAsset: (assetId: string, newName: string) => Promise<void>
+  rebuildProjectProxies: (assetIds?: string[], force?: boolean) => Promise<void>
+  deleteLut: (lutId: string) => Promise<void>
   loadWaveform: (assetId: string, url: string) => Promise<void>
   pushTaskUpdate: (task: TaskInfo) => void
+  handleAgentSyncEvent: (evt: AgentSyncEvent) => Promise<void>
+  refreshAgentLogs: () => Promise<void>
   showToast: (text: string, type?: 'info' | 'success' | 'error') => void
 
   // UI controls
@@ -150,6 +202,13 @@ interface EditorStore {
   setToolMode: (mode: ToolMode) => void
   toggleMagnet: () => void
   setPreviewMode: (mode: PreviewMode) => void
+  togglePreviewProxyMode: () => void
+  setAudioMixerOpen: (open: boolean) => void
+  setTrackPointPickMode: (mode: { target: 'subject_track' | 'privacy_blur'; clipId: string } | null) => void
+  setPickedTrackPoint: (pt: { x: number; y: number }) => void
+  setTrackVolume: (trackKey: string, volume: number, skipHistory?: boolean) => void
+  setTrackPan: (trackKey: string, pan: number, skipHistory?: boolean) => void
+  setMasterVolume: (volume: number, skipHistory?: boolean) => void
   openSourcePreview: (assetId: string) => void
   setSourcePlayhead: (t: number) => void
   setSourceIn: (t: number) => void
@@ -160,8 +219,15 @@ interface EditorStore {
   selectClip: (id: string | null) => void
   setSelectedClipIds: (ids: string[]) => void
   toggleClipInSelection: (id: string) => void
+  clearAllSelections: () => void
+  selectAllTimelineItems: () => void
+  selectTimelineDirection: (anchorTime: number, direction: 'forward' | 'backward', singleTrackKey?: string | null) => number
   deleteSelectedClips: () => void
+  deleteAllSelectedItems: () => void
   moveSelectedClipsBy: (deltaSec: number, skipHistory?: boolean) => void
+  moveSelectedItemsFromSnapshot: (snap: MultiTrackDragSnapshot, deltaSec: number, skipHistory?: boolean) => void
+  moveClipAcrossTracks: (clipId: string, targetTrack: string, newStart: number, skipHistory?: boolean) => void
+  reorderV1ClipToIndex: (clipId: string, targetIndex: number, skipHistory?: boolean) => void
   selectSubtitle: (id: string | null) => void
   selectBgm: (id: string | null) => void
   selectVoiceover: (id: string | null) => void
@@ -192,6 +258,10 @@ interface EditorStore {
   addBgmVolumeKeyframe: (bgmId: string, localTime: number, volume: number) => void
   updateBgmVolumeKeyframe: (bgmId: string, kfId: string, patch: Partial<AudioKeyframe>, skipHistory?: boolean) => void
   deleteBgmVolumeKeyframe: (bgmId: string, kfId: string) => void
+  addVoiceoverVolumeKeyframe: (voId: string, localTime: number, volume: number) => void
+  updateVoiceoverVolumeKeyframe: (voId: string, kfId: string, patch: Partial<AudioKeyframe>, skipHistory?: boolean) => void
+  deleteVoiceoverVolumeKeyframe: (voId: string, kfId: string) => void
+  toggleTrackMute: (track: string) => void
   loadSfxLibrary: () => Promise<void>
   addBuiltinSfx: (sfxId: string, timelineStart?: number, trackIndex?: number) => Promise<void>
   detectBgmBeats: (bgmId: string, sensitivity?: number) => Promise<void>
@@ -212,7 +282,6 @@ interface EditorStore {
   setSplitCompare: (v: boolean) => void
   setSplitPos: (v: number) => void
   setPreviewFullscreen: (v: boolean) => void
-  toggleTrackMute: (track: 'V2' | 'A1' | 'A2' | 'A3' | 'T' | 'OV') => void
   toggleSubTrackMute: (trackIndex: number) => void
   toggleTrackLock: (trackKey: string) => void
   toggleTrackHidden: (trackKey: string) => void
@@ -268,7 +337,7 @@ interface EditorStore {
   extractClipAudioToTrack: (clipId: string, kind?: 'original' | 'vocals' | 'background') => Promise<void>
   addAdjustmentClip: (startTime?: number, duration?: number) => string
   updateAdjustmentClip: (id: string, patch: Partial<AdjustmentClip>, skipHistory?: boolean) => void
-  updateAdjustmentColor: (id: string, patch: Partial<ColorSettings>) => void
+  updateAdjustmentColor: (id: string, patch: Partial<ColorSettings>, skipHistory?: boolean) => void
   deleteAdjustmentClip: (id: string) => void
   createSequence: (name?: string) => void
   switchSequence: (seqId: string) => void
@@ -279,12 +348,18 @@ interface EditorStore {
   toggleAssetAmbientProtected: (assetId: string) => void
   toggleClipAmbientProtected: (clipId: string) => void
   updateAssetCreationTime: (assetId: string, creationTime: string) => void
-  buildRoughCutFromKept: () => void
-  buildHighlightRoughCut: (shots: HighlightShot[]) => void
+  buildRoughCutFromKept: (inNewSequence?: boolean) => void
+  buildHighlightRoughCut: (shots: HighlightShot[], inNewSequence?: boolean) => void
   replaceClipAsset: (clipId: string, newAssetId: string) => void
   updateClipToneCurve: (clipId: string, points: ToneCurvePoint[], skipHistory?: boolean) => void
+  updateClipToneCurveChannel: (
+    clipId: string,
+    channel: 'master' | 'r' | 'g' | 'b',
+    points: ToneCurvePoint[],
+    skipHistory?: boolean,
+  ) => void
   addOverlayFromPreset: (preset: Partial<TextOverlay>) => void
-  restoreBackupForCurrentProject: () => Promise<void>
+  restoreBackupForCurrentProject: (filename?: string) => Promise<void>
   sortClipsByCreationTime: () => void
   splitAtPlayhead: () => void
   splitAllTracksAtPlayhead: () => void
@@ -309,23 +384,19 @@ interface EditorStore {
   ) => void
   updateClipAudio: (clipId: string, patch: Partial<AudioClipSettings>, skipHistory?: boolean) => void
   applyAudioModeToAll: (patch: Partial<AudioClipSettings>) => void
-  updateClipColor: (clipId: string, patch: Partial<ColorSettings>) => void
-  updateClipHsl: (clipId: string, channel: string, patch: Partial<HslChannel>) => void
-  updateClipMask: (clipId: string, patch: Partial<MaskSettings>) => void
-  updateClipChromaKey: (clipId: string, patch: Partial<ChromaKeySettings>) => void
+  updateClipColor: (clipId: string, patch: Partial<ColorSettings>, skipHistory?: boolean) => void
+  updateClipHsl: (clipId: string, channel: string, patch: Partial<HslChannel>, skipHistory?: boolean) => void
+  updateClipMask: (clipId: string, patch: Partial<MaskSettings>, skipHistory?: boolean) => void
+  updateClipChromaKey: (clipId: string, patch: Partial<ChromaKeySettings>, skipHistory?: boolean) => void
   updateClipOpticalFlow: (clipId: string, enabled: boolean) => void
   addKeyframeAtPlayhead: (clipId: string) => void
+  updateClipKeyframe: (clipId: string, kfId: string, patch: Partial<ClipKeyframe>, skipHistory?: boolean) => void
   applySlowZoomKeyframes: (clipId: string) => void
   applyPhotoKenBurns: (
     clipId: string,
     preset: 'none' | 'zoom_in' | 'zoom_out' | 'pan_left' | 'pan_right' | 'pan_down',
   ) => void
   updateImageClipDuration: (clipId: string, durSec: number) => void
-  applyAiRoughCutPlan: (
-    plan: AiRoughCutPlan,
-    selectedIndices: number[],
-    targetMode: 'new_sequence' | 'current',
-  ) => void
   deleteKeyframe: (clipId: string, kfId: string) => void
   clearKeyframes: (clipId: string) => void
   applyColorToSameDevice: (clipId: string) => void
@@ -356,6 +427,9 @@ interface EditorStore {
   importSrtToTrack: (srtContent: string, trackIndex?: number) => number
   updateSubtitleText: (subId: string, text: string) => void
   updateSubtitleSecondaryText: (subId: string, secondary_text: string) => void
+  toggleTranscriptWordDeleted: (subId: string, wordIndex: number) => void
+  updateSubtitleStyleOverride: (subId: string, patch: Partial<SubtitleStyle> | null) => void
+  updateSubtitleTrackStyle: (trackIndex: number, patch: Partial<SubtitleStyle> | null) => void
   removeFillerWords: () => number
   updateSubtitleRange: (subId: string, sourceStart: number, sourceEnd: number, skipHistory?: boolean) => void
   splitSubtitleAtCursor: (subId: string, cursorPos: number) => void
@@ -377,7 +451,7 @@ interface EditorStore {
   deleteTextOverlay: (id: string) => void
 
   // BGM & Voiceover actions
-  updateBgm: (bgmId: string, patch: Partial<BgmClip>) => void
+  updateBgm: (bgmId: string, patch: Partial<BgmClip>, skipHistory?: boolean) => void
   deleteBgm: (bgmId: string) => void
   updateVoiceover: (voId: string, patch: Partial<VoiceoverClip>, skipHistory?: boolean) => void
   deleteVoiceover: (voId: string) => void
@@ -390,16 +464,53 @@ function cloneState(p: ProjectState): ProjectState {
   return JSON.parse(JSON.stringify(p)) as ProjectState
 }
 
+function splitSpeedCurveAt(
+  curve: SpeedCurvePoint[] | undefined,
+  uSplit: number,
+): [SpeedCurvePoint[], SpeedCurvePoint[]] {
+  if (!curve || curve.length < 2) return [[], []]
+  const u = Math.max(0.02, Math.min(0.98, uSplit))
+  const midY = evaluateSpeedCurveAt(curve, u)
+  const left: SpeedCurvePoint[] = []
+  const right: SpeedCurvePoint[] = []
+  for (const pt of [...curve].sort((a, b) => a.x - b.x)) {
+    if (pt.x < u - 0.005) {
+      left.push({ x: Math.round((pt.x / u) * 1000) / 1000, y: pt.y })
+    } else if (pt.x > u + 0.005) {
+      right.push({ x: Math.round(((pt.x - u) / (1 - u)) * 1000) / 1000, y: pt.y })
+    }
+  }
+  if (!left.length || left[0].x > 0.005) left.unshift({ x: 0, y: evaluateSpeedCurveAt(curve, 0) })
+  left.push({ x: 1, y: midY })
+  right.unshift({ x: 0, y: midY })
+  if (right[right.length - 1].x < 0.995) right.push({ x: 1, y: evaluateSpeedCurveAt(curve, 1) })
+  return [left, right]
+}
+
+function defaultTrackMuted(saved?: Record<string, boolean>) {
+  return {
+    V2: false,
+    A1: false,
+    A2: false,
+    A3: false,
+    T: false,
+    OV: false,
+    ...(saved || {}),
+  }
+}
+
 export const useEditorStore = create<EditorStore>((set, get) => ({
   systemInfo: null,
   projects: [],
   project: null,
   luts: [],
+  localFonts: [],
   ttsVoices: [],
   sfxLibrary: [],
   userPresets: null,
   waveforms: {},
   tasks: [],
+  agentLogs: [],
 
   leftTab: 'media',
   inspectorTab: 'audio',
@@ -409,6 +520,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   skimmerEnabled: true,
   skimmerTime: null,
   previewMode: 'timeline',
+  previewProxyMode: 'proxy',
   sourcePreviewAssetId: null,
   sourcePlayhead: 0,
   sourceIn: 0,
@@ -419,7 +531,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   clipboardClip: null,
 
   selectedClipId: null,
-  selectedClipIds: [],
+  ...EMPTY_MULTI_SELECTION,
   selectedSubtitleId: null,
   selectedBgmId: null,
   selectedVoiceoverId: null,
@@ -439,7 +551,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   splitCompare: false,
   splitPos: 0.5,
   previewFullscreen: false,
-  trackMuted: { V2: false, A1: false, A2: false, A3: false, T: false, OV: false },
+  trackMuted: defaultTrackMuted(),
   mutedSubTracks: {},
   trackLocks: {},
   trackHidden: {},
@@ -453,12 +565,16 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   cacheModalOpen: false,
   coverModalOpen: false,
   historyPanelOpen: false,
+  audioMixerOpen: false,
+  trackPointPickMode: null,
+  pickedTrackPoint: { x: 0.5, y: 0.35 },
   coverFrameDataUrl: null,
   toast: null,
 
   past: [],
   historyLabels: [],
   future: [],
+  futureLabels: [],
 
   showToast: (text, type = 'info') => {
     if (toastTimer) window.clearTimeout(toastTimer)
@@ -471,17 +587,19 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     let lastErr: unknown = null
     for (let attempt = 0; attempt < 20; attempt++) {
       try {
-        const [sys, luts, projs, voices, presets, sfxRes] = await Promise.all([
+        const [sys, luts, projs, voices, presets, sfxRes, fontsRes] = await Promise.all([
           api.getSystemInfo(),
           api.listLuts(),
           api.listProjects(),
           api.listTtsVoices().catch(() => [] as TtsVoice[]),
           api.getPresets().catch(() => null),
           api.listSfx().catch(() => ({ items: [] as SfxItem[] })),
+          api.listFonts().catch(() => ({ fonts: [] as LocalFontInfo[] })),
         ])
         set({
           systemInfo: sys,
           luts,
+          localFonts: fontsRes.fonts || [],
           projects: projs,
           ttsVoices: voices,
           userPresets: presets,
@@ -520,7 +638,28 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     }
   },
 
+  flushPendingSave: async () => {
+    if (saveTimer) {
+      window.clearTimeout(saveTimer)
+      saveTimer = null
+    }
+    const latest = get().project
+    if (!latest || get().saveStatus === 'saved') return
+    set({ saveStatus: 'saving' })
+    try {
+      await api.saveProject(latest)
+      set({ saveStatus: 'saved' })
+    } catch {
+      set({ saveStatus: 'error' })
+    }
+  },
+
   openProject: async (id: string) => {
+    await get().flushPendingSave()
+    if (saveTimer) {
+      window.clearTimeout(saveTimer)
+      saveTimer = null
+    }
     const proj = await api.getProject(id)
     const mag = proj.magnet_enabled ?? true
     proj.clips = recomputeV1(proj.clips, mag)
@@ -531,6 +670,11 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       project: proj,
       tasks,
       magnetEnabled: mag,
+      trackLocks: { ...(proj.track_locks || {}) },
+      trackHidden: { ...(proj.track_hidden || {}) },
+      trackMuted: defaultTrackMuted(proj.track_muted),
+      trackSolo: { ...(proj.track_solo || {}) },
+      ...EMPTY_MULTI_SELECTION,
       selectedClipId: firstId,
       selectedClipIds: firstId ? [firstId] : [],
       selectedSubtitleId: null,
@@ -547,9 +691,11 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       shuttleSpeed: 1,
       timelineIn: null,
       timelineOut: null,
+      trackPointPickMode: null,
       past: [],
       historyLabels: [],
       future: [],
+      futureLabels: [],
       saveStatus: 'saved',
     })
     for (const a of proj.assets) {
@@ -567,16 +713,27 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   reloadCurrentProject: async () => {
     const cur = get().project
     if (!cur) return
+    if (saveTimer) {
+      window.clearTimeout(saveTimer)
+      saveTimer = null
+    }
     const fresh = await api.getProject(cur.id)
-    fresh.clips = recomputeV1(fresh.clips)
+    const mag = fresh.magnet_enabled ?? get().magnetEnabled
+    fresh.clips = recomputeV1(fresh.clips, mag)
     if (!fresh.markers) fresh.markers = []
     set((s) => ({
       project: fresh,
+      magnetEnabled: mag,
+      trackLocks: { ...(fresh.track_locks || s.trackLocks) },
+      trackHidden: { ...(fresh.track_hidden || s.trackHidden) },
+      trackMuted: fresh.track_muted ? defaultTrackMuted(fresh.track_muted) : s.trackMuted,
+      trackSolo: { ...(fresh.track_solo || s.trackSolo) },
       saveStatus: 'saved',
       selectedClipId:
         s.selectedClipId && fresh.clips.some((c) => c.id === s.selectedClipId)
           ? s.selectedClipId
           : fresh.clips[0]?.id ?? null,
+      selectedClipIds: s.selectedClipIds.filter((cid) => fresh.clips.some((c) => c.id === cid)),
     }))
     for (const a of fresh.assets) {
       if (a.waveform_url) {
@@ -591,23 +748,59 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   },
 
   createProject: async (name, aspectRatio = '16:9') => {
+    await get().flushPendingSave()
+    if (saveTimer) {
+      window.clearTimeout(saveTimer)
+      saveTimer = null
+    }
     const proj = await api.createProject(name, aspectRatio)
     if (!proj.markers) proj.markers = []
     await get().refreshProjects()
     set({
       project: proj,
+      tasks: [],
+      magnetEnabled: true,
+      trackLocks: {},
+      trackHidden: {},
+      trackMuted: defaultTrackMuted(),
+      trackSolo: {},
+      ...EMPTY_MULTI_SELECTION,
       selectedClipId: null,
+      selectedSubtitleId: null,
+      selectedBgmId: null,
+      selectedVoiceoverId: null,
+      selectedAdjustmentId: null,
+      selectedEffectId: null,
+      selectedStickerId: null,
+      selectedOverlayId: null,
       previewMode: 'timeline',
       sourcePreviewAssetId: null,
       playhead: 0,
       isPlaying: false,
       shuttleSpeed: 1,
+      timelineIn: null,
+      timelineOut: null,
+      trackPointPickMode: null,
       past: [],
+      historyLabels: [],
       future: [],
+      futureLabels: [],
       saveStatus: 'saved',
       projectModalOpen: false,
     })
     get().showToast(`已创建工程「${proj.name}」`, 'success')
+  },
+
+  duplicateProject: async (id, newName) => {
+    await get().flushPendingSave()
+    try {
+      const copy = await api.duplicateProject(id, newName)
+      await get().refreshProjects()
+      await get().openProject(copy.id)
+      get().showToast(`已另存工程副本「${copy.name}」`, 'success')
+    } catch (e) {
+      get().showToast(`复制工程失败: ${String(e)}`, 'error')
+    }
   },
 
   deleteProject: async (id) => {
@@ -622,6 +815,76 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       }
     }
     get().showToast('已删除工程草稿', 'info')
+  },
+
+  deleteAsset: async (assetId) => {
+    const cur = get().project
+    if (!cur) return
+    await get().flushPendingSave()
+    try {
+      get().pushUndoSnapshot()
+      const res = await api.deleteAsset(cur.id, assetId)
+      const mag = res.project.magnet_enabled ?? get().magnetEnabled
+      res.project.clips = recomputeV1(res.project.clips, mag)
+      set((s) => ({
+        project: res.project,
+        saveStatus: 'saved',
+        selectedClipId:
+          s.selectedClipId && res.project.clips.some((c) => c.id === s.selectedClipId)
+            ? s.selectedClipId
+            : null,
+        selectedClipIds: s.selectedClipIds.filter((cid) => res.project.clips.some((c) => c.id === cid)),
+      }))
+      get().showToast('已删除素材及其时间轴片段（Ctrl+Z 可恢复）', 'info')
+    } catch (e) {
+      get().showToast(`删除素材失败: ${String(e)}`, 'error')
+    }
+  },
+
+  renameAsset: async (assetId, newName) => {
+    const cur = get().project
+    const clean = newName.trim()
+    if (!cur || !clean) return
+    try {
+      const res = await api.updateAsset(cur.id, assetId, { name: clean })
+      const mag = res.project.magnet_enabled ?? get().magnetEnabled
+      res.project.clips = recomputeV1(res.project.clips, mag)
+      set({ project: res.project, saveStatus: 'saved' })
+      get().showToast(`已重命名素材为「${clean}」`, 'success')
+    } catch (e) {
+      get().showToast(`重命名失败: ${String(e)}`, 'error')
+    }
+  },
+
+  rebuildProjectProxies: async (assetIds = [], force = false) => {
+    const cur = get().project
+    if (!cur) return
+    await get().flushPendingSave()
+    try {
+      const res = await api.rebuildProxies(cur.id, assetIds, force)
+      const mag = res.project.magnet_enabled ?? get().magnetEnabled
+      res.project.clips = recomputeV1(res.project.clips, mag)
+      set({ project: res.project, saveStatus: 'saved' })
+      for (const t of res.tasks || []) {
+        get().pushTaskUpdate(t)
+      }
+      get().showToast(
+        res.rebuilt > 0 ? `已提交 ${res.rebuilt} 个素材的代理/缩略图重建任务` : '所有素材代理均已就绪',
+        res.rebuilt > 0 ? 'success' : 'info',
+      )
+    } catch (e) {
+      get().showToast(`重建代理失败: ${String(e)}`, 'error')
+    }
+  },
+
+  deleteLut: async (lutId) => {
+    try {
+      const res = await api.deleteLut(lutId)
+      set({ luts: res.luts })
+      get().showToast('已删除自定义 LUT 文件', 'info')
+    } catch (e) {
+      get().showToast(`删除 LUT 失败: ${String(e)}`, 'error')
+    }
   },
 
   loadWaveform: async (assetId, url) => {
@@ -642,7 +905,19 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       return { tasks: next }
     })
     if (task.status === 'done') {
-      if (['proxy', 'separate', 'transcribe'].includes(task.kind)) {
+      if (
+        [
+          'proxy',
+          'separate',
+          'transcribe',
+          'translate',
+          'stabilize',
+          'reverse',
+          'matting',
+          'vision',
+          'privacy_blur',
+        ].includes(task.kind)
+      ) {
         get().reloadCurrentProject()
       }
       if (task.message) {
@@ -653,11 +928,63 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     }
   },
 
+  refreshAgentLogs: async () => {
+    try {
+      const res = await api.getAgentLogs()
+      set({ agentLogs: res.logs || [] })
+    } catch {
+      // ignore
+    }
+  },
+
+  handleAgentSyncEvent: async (evt) => {
+    if (evt.log_entry) {
+      set((s) => ({
+        agentLogs: [evt.log_entry!, ...s.agentLogs.filter((x) => x.id !== evt.log_entry!.id)].slice(0, 60),
+      }))
+    }
+    const cur = get().project
+    const switchCmd = (evt.ui_commands || []).find((c) => c.type === 'switch_project' && c.project_id)
+    if (switchCmd?.project_id && switchCmd.project_id !== cur?.id) {
+      await get().openProject(switchCmd.project_id)
+    } else if (evt.mutated && cur && evt.project_id === cur.id) {
+      // Push pre-AI snapshot onto undo history so Ctrl+Z cleanly reverts external AI edits!
+      const snap = cloneState(cur)
+      const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+      set((s) => ({
+        past: [...s.past.slice(-39), snap],
+        historyLabels: [...s.historyLabels.slice(-39), `AI 操控前快照 · ${ts}`],
+        future: [],
+      }))
+      await get().reloadCurrentProject()
+    }
+    for (const cmd of evt.ui_commands || []) {
+      if (cmd.type === 'select_clip' && cmd.clip_id) {
+        get().selectClip(cmd.clip_id)
+      } else if (cmd.type === 'seek_playhead' && typeof cmd.time === 'number') {
+        get().setPlayhead(cmd.time)
+      } else if (cmd.type === 'open_crop_modal' && cmd.clip_id) {
+        get().openCropModal(cmd.clip_id)
+      }
+    }
+    if (evt.summary) {
+      get().showToast(`🤖 本地 AI 已执行：${evt.summary}`, 'success')
+    }
+  },
+
   setLeftTab: (tab) => set({ leftTab: tab }),
   setInspectorTab: (tab) => set({ inspectorTab: tab }),
   setToolMode: (toolMode) => {
     set({ toolMode })
-    get().showToast(toolMode === 'razor' ? '已切换：分割剃刀工具 (B) — 点击轨道即切' : '已切换：选择工具 (A)', 'info')
+    const msg =
+      toolMode === 'razor'
+        ? '已切换：分割剃刀工具 (B) — 点击轨道即切'
+        : toolMode === 'select_forward'
+          ? '已切换：向右全选工具 (Shift+A) — 点击轨道选中右侧全部（按住 Shift 仅选单轨）'
+          : toolMode === 'select_backward'
+            ? '已切换：向左全选工具 (Alt+A) — 点击轨道选中左侧全部（按住 Shift 仅选单轨）'
+            : '已切换：选择工具 (A)'
+    get().showToast(msg, 'info')
   },
   toggleMagnet: () => {
     const next = !get().magnetEnabled
@@ -696,6 +1023,52 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     }
     set({ previewMode, isPlaying: false, shuttleSpeed: 1 })
   },
+  togglePreviewProxyMode: () => {
+    const next = get().previewProxyMode === 'proxy' ? 'original' : 'proxy'
+    set({ previewProxyMode: next })
+    get().showToast(
+      next === 'original' ? '预览画质：优先原片（高清晰度，4K/10-bit）' : '预览画质：流畅代理（推荐长视频剪辑）',
+      'info',
+    )
+  },
+  setAudioMixerOpen: (audioMixerOpen) => set({ audioMixerOpen }),
+  setTrackPointPickMode: (trackPointPickMode) => {
+    set({ trackPointPickMode })
+    if (trackPointPickMode) {
+      get().showToast('请在上方视频预览画面中直接点击要跟踪/打码的位置', 'info')
+    }
+  },
+  setPickedTrackPoint: (pickedTrackPoint) => set({ pickedTrackPoint }),
+  setTrackVolume: (trackKey, volume, skipHistory = false) =>
+    get().mutateProject(
+      (p) => ({
+        ...p,
+        track_volumes: {
+          ...(p.track_volumes || {}),
+          [trackKey]: Math.round(Math.max(0, Math.min(2, volume)) * 100) / 100,
+        },
+      }),
+      skipHistory,
+    ),
+  setTrackPan: (trackKey, pan, skipHistory = false) =>
+    get().mutateProject(
+      (p) => ({
+        ...p,
+        track_pans: {
+          ...(p.track_pans || {}),
+          [trackKey]: Math.round(Math.max(-1, Math.min(1, pan)) * 100) / 100,
+        },
+      }),
+      skipHistory,
+    ),
+  setMasterVolume: (volume, skipHistory = false) =>
+    get().mutateProject(
+      (p) => ({
+        ...p,
+        master_volume: Math.round(Math.max(0, Math.min(2, volume)) * 100) / 100,
+      }),
+      skipHistory,
+    ),
 
   openSourcePreview: (assetId) => {
     const asset = get().project?.assets.find((a) => a.id === assetId)
@@ -810,6 +1183,8 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   selectSubtitle: (id) =>
     set((s) => ({
       selectedSubtitleId: id,
+      selectedClipId: id ? null : s.selectedClipId,
+      selectedClipIds: id ? [] : s.selectedClipIds,
       selectedBgmId: id ? null : s.selectedBgmId,
       selectedVoiceoverId: id ? null : s.selectedVoiceoverId,
       selectedAdjustmentId: id ? null : s.selectedAdjustmentId,
@@ -897,7 +1272,8 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       inspectorTab: id ? 'subtitle' : s.inspectorTab,
     })),
   setPlayhead: (t) => {
-    const dur = get().project ? getTimelineDuration(get().project!.clips) : 0
+    const p = get().project
+    const dur = p ? getTimelineDuration(p.clips, p) : 0
     set({ playhead: Math.max(0, Math.min(dur, t)) })
   },
   setIsPlaying: (playing) => set({ isPlaying: playing, shuttleSpeed: playing ? get().shuttleSpeed || 1 : 1 }),
@@ -915,7 +1291,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       return
     }
     if (!st.project) return
-    const dur = getTimelineDuration(st.project.clips)
+    const dur = getTimelineDuration(st.project.clips, st.project)
     if (dur <= 0) return
     if (!st.isPlaying && st.playhead >= dur - 0.05) {
       set({ playhead: 0, isPlaying: true, shuttleSpeed: 1 })
@@ -959,7 +1335,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   fitTimelineToWidth: (viewportPx = 960) => {
     const proj = get().project
     if (!proj) return
-    const dur = getTimelineDuration(proj.clips)
+    const dur = getTimelineDuration(proj.clips, proj)
     if (dur <= 0.5) return
     const target = Math.max(10, Math.min(180, (viewportPx - 80) / dur))
     set({ pxPerSec: target })
@@ -979,24 +1355,38 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   setSplitCompare: (v) => set({ splitCompare: v }),
   setSplitPos: (v) => set({ splitPos: Math.max(0.05, Math.min(0.95, v)) }),
   setPreviewFullscreen: (v) => set({ previewFullscreen: v }),
-  toggleTrackMute: (track) =>
-    set((s) => ({ trackMuted: { ...s.trackMuted, [track]: !s.trackMuted[track] } })),
+  toggleTrackMute: (track) => {
+    const next = { ...get().trackMuted, [track]: !get().trackMuted[track] }
+    set({ trackMuted: next })
+    if (get().project) {
+      get().mutateProject((p) => ({ ...p, track_muted: next }), true)
+    }
+  },
   toggleSubTrackMute: (trackIndex) =>
     set((s) => ({
       mutedSubTracks: { ...s.mutedSubTracks, [trackIndex]: !s.mutedSubTracks[trackIndex] },
     })),
-  toggleTrackLock: (trackKey) =>
-    set((s) => ({
-      trackLocks: { ...s.trackLocks, [trackKey]: !s.trackLocks[trackKey] },
-    })),
-  toggleTrackHidden: (trackKey) =>
-    set((s) => ({
-      trackHidden: { ...s.trackHidden, [trackKey]: !s.trackHidden[trackKey] },
-    })),
-  toggleTrackSolo: (trackKey) =>
-    set((s) => ({
-      trackSolo: { ...s.trackSolo, [trackKey]: !s.trackSolo[trackKey] },
-    })),
+  toggleTrackLock: (trackKey) => {
+    const next = { ...get().trackLocks, [trackKey]: !get().trackLocks[trackKey] }
+    set({ trackLocks: next })
+    if (get().project) {
+      get().mutateProject((p) => ({ ...p, track_locks: next }), true)
+    }
+  },
+  toggleTrackHidden: (trackKey) => {
+    const next = { ...get().trackHidden, [trackKey]: !get().trackHidden[trackKey] }
+    set({ trackHidden: next })
+    if (get().project) {
+      get().mutateProject((p) => ({ ...p, track_hidden: next }), true)
+    }
+  },
+  toggleTrackSolo: (trackKey) => {
+    const next = { ...get().trackSolo, [trackKey]: !get().trackSolo[trackKey] }
+    set({ trackSolo: next })
+    if (get().project) {
+      get().mutateProject((p) => ({ ...p, track_solo: next }), true)
+    }
+  },
   setExportModalOpen: (open) => set({ exportModalOpen: open }),
   openExportModal: (tab = 'mp4') => set({ exportModalOpen: true, exportModalTab: tab }),
   openCropModal: (clipId) => set({ cropModalClipId: clipId, isPlaying: false }),
@@ -1046,11 +1436,13 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       past: skipHistory ? s.past : [...s.past.slice(-39), snapshot],
       historyLabels: skipHistory ? s.historyLabels : [...s.historyLabels.slice(-39), summaryLabel],
       future: skipHistory ? s.future : [],
+      futureLabels: skipHistory ? s.futureLabels : [],
       saveStatus: 'dirty',
     }))
 
     if (saveTimer) window.clearTimeout(saveTimer)
     saveTimer = window.setTimeout(async () => {
+      saveTimer = null
       const latest = get().project
       if (!latest) return
       set({ saveStatus: 'saving' })
@@ -1064,52 +1456,69 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   },
 
   undo: () => {
-    const { past, historyLabels, project, future } = get()
+    const { past, historyLabels, project, future, futureLabels } = get()
     if (!past.length || !project) return
+    if (saveTimer) {
+      window.clearTimeout(saveTimer)
+      saveTimer = null
+    }
     const prev = past[past.length - 1]
+    const poppedLabel = historyLabels[historyLabels.length - 1] || '历史操作'
     set({
       project: prev,
       magnetEnabled: prev.magnet_enabled ?? true,
       past: past.slice(0, -1),
       historyLabels: historyLabels.slice(0, -1),
       future: [cloneState(project), ...future.slice(0, 39)],
+      futureLabels: [poppedLabel, ...futureLabels.slice(0, 39)],
       saveStatus: 'dirty',
     })
-    api.saveProject(prev).then(() => set({ saveStatus: 'saved' })).catch(() => {})
+    api.saveProject(prev).then(() => set({ saveStatus: 'saved' })).catch(() => set({ saveStatus: 'error' }))
     get().showToast('已撤销 (Ctrl+Z)', 'info')
   },
 
   redo: () => {
-    const { past, historyLabels, project, future } = get()
+    const { past, historyLabels, project, future, futureLabels } = get()
     if (!future.length || !project) return
+    if (saveTimer) {
+      window.clearTimeout(saveTimer)
+      saveTimer = null
+    }
     const nxt = future[0]
-    const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+    const restoredLabel = futureLabels[0] || `重做恢复 · ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`
     set({
       project: nxt,
       magnetEnabled: nxt.magnet_enabled ?? true,
-      past: [...past, cloneState(project)],
-      historyLabels: [...historyLabels, `重做恢复 · ${ts}`],
+      past: [...past.slice(-39), cloneState(project)],
+      historyLabels: [...historyLabels.slice(-39), restoredLabel],
       future: future.slice(1),
+      futureLabels: futureLabels.slice(1),
       saveStatus: 'dirty',
     })
-    api.saveProject(nxt).then(() => set({ saveStatus: 'saved' })).catch(() => {})
+    api.saveProject(nxt).then(() => set({ saveStatus: 'saved' })).catch(() => set({ saveStatus: 'error' }))
     get().showToast('已重做 (Ctrl+Shift+Z)', 'info')
   },
 
   jumpToHistoryIndex: (idx) => {
     const { past, historyLabels, project } = get()
     if (!project || idx < 0 || idx >= past.length) return
+    if (saveTimer) {
+      window.clearTimeout(saveTimer)
+      saveTimer = null
+    }
     const target = cloneState(past[idx])
     const skipped = past.slice(idx + 1).concat([cloneState(project)])
+    const skippedLabels = historyLabels.slice(idx)
     set({
       project: target,
       magnetEnabled: target.magnet_enabled ?? true,
       past: past.slice(0, idx),
       historyLabels: historyLabels.slice(0, idx),
       future: skipped,
+      futureLabels: skippedLabels,
       saveStatus: 'dirty',
     })
-    api.saveProject(target).then(() => set({ saveStatus: 'saved' })).catch(() => {})
+    api.saveProject(target).then(() => set({ saveStatus: 'saved' })).catch(() => set({ saveStatus: 'error' }))
     get().showToast(`已跳转到历史快照 #${idx + 1}`, 'success')
   },
 
@@ -1349,15 +1758,20 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     if (!cur) return
     const bgm = cur.bgm_clips.find((b) => b.id === bgmId)
     if (!bgm) return
+    if (get().trackLocks[`A${(bgm.track_index ?? 0) + 1}`]) {
+      get().showToast('该音频轨道已锁定', 'info')
+      return
+    }
+    const spd = Math.max(0.2, bgm.speed ?? 1)
     const sStart = bgm.source_start || 0
     const sEnd = bgm.source_end > sStart ? bgm.source_end : bgm.duration
     const local = timelineTime - bgm.timeline_start
-    const dur = sEnd - sStart
-    if (local < 0.1 || dur - local < 0.1) {
+    const tlDur = (sEnd - sStart) / spd
+    if (local < 0.1 || tlDur - local < 0.1) {
       get().showToast('切点过于靠近音频边缘，无法分割', 'info')
       return
     }
-    const splitSrc = Math.round((sStart + local) * 1000) / 1000
+    const splitSrc = Math.round((sStart + local * spd) * 1000) / 1000
     const rightId = `bgm_${Math.random().toString(36).slice(2, 10)}`
     get().mutateProject((p) => {
       const idx = p.bgm_clips.findIndex((b) => b.id === bgmId)
@@ -1375,7 +1789,6 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       arr.splice(idx, 1, left, right)
       return { ...p, bgm_clips: arr }
     })
-    // Share loaded waveform peaks cleanly for split segment
     const wf = get().waveforms[bgmId]
     if (wf) {
       set((s) => ({ waveforms: { ...s.waveforms, [rightId]: wf } }))
@@ -1389,9 +1802,10 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     if (!cur) return
     const bgm = cur.bgm_clips.find((b) => b.id === bgmId)
     if (!bgm) return
+    const spd = Math.max(0.2, bgm.speed ?? 1)
     const sStart = bgm.source_start || 0
     const sEnd = bgm.source_end > sStart ? bgm.source_end : bgm.duration
-    const dur = Math.max(0.2, sEnd - sStart)
+    const dur = Math.max(0.2, (sEnd - sStart) / spd)
     const newId = `bgm_${Math.random().toString(36).slice(2, 10)}`
     get().mutateProject((p) => ({
       ...p,
@@ -1435,15 +1849,20 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     if (!cur) return
     const vo = (cur.voiceover_clips || []).find((v) => v.id === voId)
     if (!vo) return
+    if (get().trackLocks[`A${(vo.track_index ?? 1) + 1}`]) {
+      get().showToast('该旁白轨道已锁定', 'info')
+      return
+    }
+    const spd = Math.max(0.2, vo.speed ?? 1)
     const sStart = vo.source_start ?? 0
     const sEnd = vo.source_end && vo.source_end > sStart ? vo.source_end : vo.duration
     const local = timelineTime - vo.timeline_start
-    const dur = sEnd - sStart
-    if (local < 0.1 || dur - local < 0.1) {
+    const tlDur = (sEnd - sStart) / spd
+    if (local < 0.1 || tlDur - local < 0.1) {
       get().showToast('切点过于靠近旁白边缘，无法分割', 'info')
       return
     }
-    const splitSrc = Math.round((sStart + local) * 1000) / 1000
+    const splitSrc = Math.round((sStart + local * spd) * 1000) / 1000
     const rightId = `vo_${Math.random().toString(36).slice(2, 10)}`
     get().mutateProject((p) => {
       const list = [...(p.voiceover_clips || [])]
@@ -1531,13 +1950,16 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       skipHistory,
     ),
 
-  updateAdjustmentColor: (id, patch) =>
-    get().mutateProject((p) => ({
-      ...p,
-      adjustment_clips: (p.adjustment_clips || []).map((a) =>
-        a.id === id ? { ...a, color: { ...a.color, ...patch } } : a,
-      ),
-    })),
+  updateAdjustmentColor: (id, patch, skipHistory = false) =>
+    get().mutateProject(
+      (p) => ({
+        ...p,
+        adjustment_clips: (p.adjustment_clips || []).map((a) =>
+          a.id === id ? { ...a, color: { ...a.color, ...patch } } : a,
+        ),
+      }),
+      skipHistory,
+    ),
 
   deleteAdjustmentClip: (id) => {
     get().mutateProject((p) => ({
@@ -1554,16 +1976,19 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     const curSeqId = cur.active_sequence_id || 'seq_main'
     const curSeqName = cur.active_sequence_name || '时间线01'
     const existing = cur.sequences || []
+    const snapCur = cloneState(cur)
     const currentSnapshot = {
       id: curSeqId,
       name: curSeqName,
-      clips: cloneState(cur).clips,
-      bgm_clips: cloneState(cur).bgm_clips,
-      voiceover_clips: cloneState(cur).voiceover_clips || [],
-      text_overlays: cloneState(cur).text_overlays || [],
-      adjustment_clips: cloneState(cur).adjustment_clips || [],
-      markers: cloneState(cur).markers || [],
-      subtitles: cloneState(cur).subtitles,
+      clips: snapCur.clips,
+      bgm_clips: snapCur.bgm_clips,
+      voiceover_clips: snapCur.voiceover_clips || [],
+      text_overlays: snapCur.text_overlays || [],
+      adjustment_clips: snapCur.adjustment_clips || [],
+      effect_clips: snapCur.effect_clips || [],
+      sticker_clips: snapCur.sticker_clips || [],
+      markers: snapCur.markers || [],
+      subtitles: snapCur.subtitles,
       video_track_count: getVideoTrackCount(cur),
       audio_track_count: getAudioTrackCount(cur),
       subtitle_track_count: getSubtitleTrackCount(cur),
@@ -1582,6 +2007,8 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       voiceover_clips: [],
       text_overlays: [],
       adjustment_clips: [],
+      effect_clips: [],
+      sticker_clips: [],
       markers: [],
       subtitles: [],
       video_track_count: 2,
@@ -1598,6 +2025,8 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       voiceover_clips: [],
       text_overlays: [],
       adjustment_clips: [],
+      effect_clips: [],
+      sticker_clips: [],
       markers: [],
       subtitles: [],
       video_track_count: 2,
@@ -1607,11 +2036,17 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     set({
       playhead: 0,
       isPlaying: false,
+      timelineIn: null,
+      timelineOut: null,
       selectedClipId: null,
+      selectedClipIds: [],
       selectedSubtitleId: null,
       selectedBgmId: null,
       selectedVoiceoverId: null,
       selectedAdjustmentId: null,
+      selectedEffectId: null,
+      selectedStickerId: null,
+      selectedOverlayId: null,
     })
     get().showToast(`已新建并切换到「${newName}」`, 'success')
   },
@@ -1624,16 +2059,19 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     const existing = cur.sequences || []
     const target = existing.find((s) => s.id === seqId)
     if (!target) return
+    const snapCur = cloneState(cur)
     const curSnap = {
       id: curSeqId,
       name: cur.active_sequence_name || '时间线01',
-      clips: cloneState(cur).clips,
-      bgm_clips: cloneState(cur).bgm_clips,
-      voiceover_clips: cloneState(cur).voiceover_clips || [],
-      text_overlays: cloneState(cur).text_overlays || [],
-      adjustment_clips: cloneState(cur).adjustment_clips || [],
-      markers: cloneState(cur).markers || [],
-      subtitles: cloneState(cur).subtitles,
+      clips: snapCur.clips,
+      bgm_clips: snapCur.bgm_clips,
+      voiceover_clips: snapCur.voiceover_clips || [],
+      text_overlays: snapCur.text_overlays || [],
+      adjustment_clips: snapCur.adjustment_clips || [],
+      effect_clips: snapCur.effect_clips || [],
+      sticker_clips: snapCur.sticker_clips || [],
+      markers: snapCur.markers || [],
+      subtitles: snapCur.subtitles,
       video_track_count: getVideoTrackCount(cur),
       audio_track_count: getAudioTrackCount(cur),
       subtitle_track_count: getSubtitleTrackCount(cur),
@@ -1642,6 +2080,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       ? existing.map((s) => (s.id === curSeqId ? curSnap : s))
       : [curSnap, ...existing]
     const loaded = JSON.parse(JSON.stringify(target))
+    const firstClipId = loaded.clips?.[0]?.id ?? null
     get().mutateProject((p) => ({
       ...p,
       active_sequence_id: loaded.id,
@@ -1652,6 +2091,8 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       voiceover_clips: loaded.voiceover_clips || [],
       text_overlays: loaded.text_overlays || [],
       adjustment_clips: loaded.adjustment_clips || [],
+      effect_clips: loaded.effect_clips || [],
+      sticker_clips: loaded.sticker_clips || [],
       markers: loaded.markers || [],
       subtitles: loaded.subtitles || [],
       video_track_count: loaded.video_track_count || 2,
@@ -1661,11 +2102,17 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     set({
       playhead: 0,
       isPlaying: false,
-      selectedClipId: loaded.clips?.[0]?.id ?? null,
+      timelineIn: null,
+      timelineOut: null,
+      selectedClipId: firstClipId,
+      selectedClipIds: firstClipId ? [firstClipId] : [],
       selectedSubtitleId: null,
       selectedBgmId: null,
       selectedVoiceoverId: null,
       selectedAdjustmentId: null,
+      selectedEffectId: null,
+      selectedStickerId: null,
+      selectedOverlayId: null,
     })
     get().showToast(`已切换到「${loaded.name}」`, 'info')
   },
@@ -1698,6 +2145,8 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
             voiceover_clips: cur.voiceover_clips || [],
             text_overlays: cur.text_overlays || [],
             adjustment_clips: cur.adjustment_clips || [],
+            effect_clips: cur.effect_clips || [],
+            sticker_clips: cur.sticker_clips || [],
             markers: cur.markers || [],
             subtitles: cur.subtitles,
             video_track_count: getVideoTrackCount(cur),
@@ -1781,7 +2230,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       assets: p.assets.map((a) => (a.id === assetId ? { ...a, creation_time: creationTime } : a)),
     })),
 
-  buildRoughCutFromKept: () => {
+  buildRoughCutFromKept: (inNewSequence = false) => {
     const cur = get().project
     if (!cur) return
     const kept = cur.assets
@@ -1790,6 +2239,9 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     if (!kept.length) {
       get().showToast('没有可编排的非废片素材', 'info')
       return
+    }
+    if (inNewSequence) {
+      get().createSequence('粗剪序列')
     }
     get().mutateProject((p) => {
       const others = p.clips.filter((c) => c.track !== 'V1')
@@ -1800,7 +2252,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
           asset_id: a.id,
           track: 'V1',
           source_start: 0,
-          source_end: Math.max(0.5, a.duration),
+          source_end: a.media_type === 'image' ? 4.0 : Math.max(0.5, a.duration),
           timeline_start: 0,
           speed: 1.0,
           disabled: false,
@@ -1835,12 +2287,15 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       })
       return { ...p, clips: [...v1, ...others] }
     })
-    get().showToast(`已按拍摄时间由 ${kept.length} 段保留素材搭建初版可修改粗剪时间线（可 Ctrl+Z 撤销）`, 'success')
+    get().showToast(`已按拍摄时间由 ${kept.length} 段保留素材搭建初版粗剪时间线（可 Ctrl+Z 撤销）`, 'success')
   },
 
-  buildHighlightRoughCut: (shots) => {
+  buildHighlightRoughCut: (shots, inNewSequence = false) => {
     const cur = get().project
     if (!cur || !shots.length) return
+    if (inNewSequence) {
+      get().createSequence('高光快剪序列')
+    }
     get().mutateProject((p) => {
       const others = p.clips.filter((c) => c.track !== 'V1')
       const v1: TimelineClip[] = []
@@ -1913,15 +2368,27 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   },
 
   updateClipToneCurve: (clipId, points, skipHistory = false) =>
+    get().updateClipToneCurveChannel(clipId, 'master', points, skipHistory),
+
+  updateClipToneCurveChannel: (clipId, channel, points, skipHistory = false) => {
+    const field =
+      channel === 'r'
+        ? 'tone_curve_r'
+        : channel === 'g'
+          ? 'tone_curve_g'
+          : channel === 'b'
+            ? 'tone_curve_b'
+            : 'tone_curve'
     get().mutateProject(
       (p) => ({
         ...p,
         clips: p.clips.map((c) =>
-          c.id === clipId ? { ...c, color: { ...c.color, tone_curve: points } } : c,
+          c.id === clipId ? { ...c, color: { ...c.color, [field]: points } } : c,
         ),
       }),
       skipHistory,
-    ),
+    )
+  },
 
   addOverlayFromPreset: (preset) => {
     const t = Math.round(get().playhead * 100) / 100
@@ -1945,15 +2412,22 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     get().showToast('已套用个人包装贴片预设', 'success')
   },
 
-  restoreBackupForCurrentProject: async () => {
+  restoreBackupForCurrentProject: async (filename?: string) => {
     const cur = get().project
     if (!cur) return
+    if (saveTimer) {
+      window.clearTimeout(saveTimer)
+      saveTimer = null
+    }
     try {
-      const res = await api.restoreProjectBackup(cur.id)
+      const res = filename
+        ? await api.restoreBackupFile(cur.id, filename)
+        : await api.restoreProjectBackup(cur.id)
       const proj = res.project
-      proj.clips = recomputeV1(proj.clips)
-      set({ project: proj, saveStatus: 'saved' })
-      get().showToast('已恢复上一份自动备份草稿快照', 'success')
+      const mag = proj.magnet_enabled ?? true
+      proj.clips = recomputeV1(proj.clips, mag)
+      set({ project: proj, magnetEnabled: mag, saveStatus: 'saved' })
+      get().showToast('已恢复选定的工程历史备份快照', 'success')
     } catch (e) {
       get().showToast(`恢复备份失败: ${String(e)}`, 'error')
     }
@@ -1977,33 +2451,47 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   },
 
   splitClipAtTimelineTime: (clipId, timelineTime) => {
-    const { project } = get()
+    const { project, trackLocks } = get()
     if (!project) return
     const clip = project.clips.find((c) => c.id === clipId && !c.disabled)
     if (!clip) return
+    if (trackLocks[clip.track]) {
+      get().showToast(`轨道 ${clip.track} 已锁定，无法分割`, 'info')
+      return
+    }
     const local = timelineTime - clip.timeline_start
     const dur = clipDuration(clip)
     if (local < 0.08 || dur - local < 0.08) {
       get().showToast('切点过于靠近片段边缘，无法分割', 'info')
       return
     }
-    const splitPt = Math.round((clip.source_start + local * clip.speed) * 1000) / 1000
+    const info = timelineOffsetToSourceInfo(clip, local)
+    const splitPt = Math.round((clip.source_start + info.sourceOffset) * 1000) / 1000
     const rightId = `clip_${Math.random().toString(36).slice(2, 10)}`
+    const hasCurve = clipHasSpeedCurve(clip)
+    const [leftCurve, rightCurve] = hasCurve ? splitSpeedCurveAt(clip.speed_curve, info.progressU) : [[], []]
     get().mutateProject((p) => {
       const idx = p.clips.findIndex((c) => c.id === clip.id)
       if (idx < 0) return p
-      const left: TimelineClip = { ...p.clips[idx], source_end: splitPt }
+      const srcClip = p.clips[idx]
+      const left: TimelineClip = {
+        ...srcClip,
+        source_end: splitPt,
+        ...(hasCurve ? { speed_curve_preset: 'custom', speed_curve: leftCurve } : {}),
+      }
       const right: TimelineClip = {
-        ...JSON.parse(JSON.stringify(p.clips[idx])),
+        ...JSON.parse(JSON.stringify(srcClip)),
         id: rightId,
         source_start: splitPt,
-        timeline_start: clip.track !== 'V1' ? Math.round(timelineTime * 1000) / 1000 : 0,
+        timeline_start: srcClip.track !== 'V1' ? Math.round(timelineTime * 1000) / 1000 : Math.round(timelineTime * 1000) / 1000,
+        transition_in: undefined,
+        ...(hasCurve ? { speed_curve_preset: 'custom', speed_curve: rightCurve } : {}),
       }
       const nextClips = [...p.clips]
       nextClips.splice(idx, 1, left, right)
       return { ...p, clips: nextClips }
     })
-    set({ selectedClipId: rightId })
+    set({ selectedClipId: rightId, selectedClipIds: [rightId] })
   },
 
   splitAtPlayhead: () => {
@@ -2023,7 +2511,6 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
         return
       }
     }
-    // Prefer selected clip if playhead falls inside it; otherwise split active V1 under playhead
     if (selectedClipId) {
       const sel = project.clips.find((c) => c.id === selectedClipId && !c.disabled)
       if (sel && !trackLocks[sel.track]) {
@@ -2054,13 +2541,22 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
         const dur = clipDuration(c)
         const local = playhead - c.timeline_start
         if (local > 0.08 && dur - local > 0.08) {
-          const splitPt = Math.round((c.source_start + local * c.speed) * 1000) / 1000
-          next.push({ ...c, source_end: splitPt })
+          const info = timelineOffsetToSourceInfo(c, local)
+          const splitPt = Math.round((c.source_start + info.sourceOffset) * 1000) / 1000
+          const hasCurve = clipHasSpeedCurve(c)
+          const [leftCurve, rightCurve] = hasCurve ? splitSpeedCurveAt(c.speed_curve, info.progressU) : [[], []]
+          next.push({
+            ...c,
+            source_end: splitPt,
+            ...(hasCurve ? { speed_curve_preset: 'custom', speed_curve: leftCurve } : {}),
+          })
           next.push({
             ...JSON.parse(JSON.stringify(c)),
             id: `clip_${Math.random().toString(36).slice(2, 10)}`,
             source_start: splitPt,
-            timeline_start: c.track !== 'V1' ? Math.round(playhead * 1000) / 1000 : 0,
+            timeline_start: Math.round(playhead * 1000) / 1000,
+            transition_in: undefined,
+            ...(hasCurve ? { speed_curve_preset: 'custom', speed_curve: rightCurve } : {}),
           })
           count++
         } else {
@@ -2070,11 +2566,13 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       const nextBgms = []
       for (const b of p.bgm_clips) {
         const tKey = `A${(b.track_index ?? 0) + 1}`
+        const spd = Math.max(0.2, b.speed ?? 1)
         const s0 = b.source_start || 0
         const s1 = b.source_end > s0 ? b.source_end : b.duration
+        const tlDur = (s1 - s0) / spd
         const local = playhead - b.timeline_start
-        if (!trackLocks[tKey] && local > 0.1 && s1 - s0 - local > 0.1) {
-          const mid = Math.round((s0 + local) * 1000) / 1000
+        if (!trackLocks[tKey] && local > 0.1 && tlDur - local > 0.1) {
+          const mid = Math.round((s0 + local * spd) * 1000) / 1000
           nextBgms.push({ ...b, source_end: mid, fade_out: 0 })
           nextBgms.push({
             ...JSON.parse(JSON.stringify(b)),
@@ -2089,7 +2587,30 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
           nextBgms.push(b)
         }
       }
-      return { ...p, clips: next, bgm_clips: nextBgms }
+      const nextVos = []
+      for (const v of p.voiceover_clips || []) {
+        const tKey = `A${(v.track_index ?? 1) + 1}`
+        const spd = Math.max(0.2, v.speed ?? 1)
+        const s0 = v.source_start ?? 0
+        const s1 = v.source_end && v.source_end > s0 ? v.source_end : v.duration
+        const tlDur = (s1 - s0) / spd
+        const local = playhead - v.timeline_start
+        if (!trackLocks[tKey] && local > 0.1 && tlDur - local > 0.1) {
+          const mid = Math.round((s0 + local * spd) * 1000) / 1000
+          nextVos.push({ ...v, source_start: s0, source_end: mid })
+          nextVos.push({
+            ...JSON.parse(JSON.stringify(v)),
+            id: `vo_${Math.random().toString(36).slice(2, 10)}`,
+            source_start: mid,
+            source_end: s1,
+            timeline_start: Math.round(playhead * 1000) / 1000,
+          })
+          count++
+        } else {
+          nextVos.push(v)
+        }
+      }
+      return { ...p, clips: next, bgm_clips: nextBgms, voiceover_clips: nextVos }
     })
     if (count > 0) {
       get().showToast(`已在播放头位置批量分割 ${count} 个轨道片段 (Ctrl+Shift+B)`, 'success')
@@ -2098,44 +2619,81 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
 
   // Jianying 'Q' key: Trim everything to the LEFT of playhead on active clip & ripple!
   trimLeftAtPlayhead: () => {
-    const { project, playhead } = get()
+    const { project, playhead, trackLocks, linkEnabled, magnetEnabled } = get()
     if (!project) return
+    if (trackLocks['V1']) {
+      get().showToast('V1 主轨已锁定，无法裁剪', 'info')
+      return
+    }
     const hit = findActiveV1AtTime(project.clips, playhead)
     if (!hit) return
-    const { clip, sourceTime } = hit
+    const { clip, sourceTime, clipLocalTime } = hit
     if (sourceTime - clip.source_start < 0.06 || clip.source_end - sourceTime < 0.08) {
       get().showToast('播放头过近边缘，无法向左裁剪', 'info')
       return
     }
     const newTlPos = clip.timeline_start
-    get().mutateProject((p) => ({
-      ...p,
-      clips: p.clips.map((c) =>
+    get().mutateProject((p) => {
+      const nextClips = p.clips.map((c) =>
         c.id === clip.id ? { ...c, source_start: Math.round(sourceTime * 1000) / 1000 } : c,
-      ),
-    }))
-    set({ playhead: newTlPos, selectedClipId: clip.id })
+      )
+      if (linkEnabled && magnetEnabled && clipLocalTime > 0.04) {
+        const cutAfter = clip.timeline_start + 0.02
+        const shiftT = (t: number) => (t >= cutAfter ? Math.max(0, Math.round((t - clipLocalTime) * 1000) / 1000) : t)
+        return {
+          ...p,
+          clips: nextClips.map((c) => (c.track !== 'V1' ? { ...c, timeline_start: shiftT(c.timeline_start) } : c)),
+          bgm_clips: p.bgm_clips.map((b) => ({ ...b, timeline_start: shiftT(b.timeline_start) })),
+          voiceover_clips: (p.voiceover_clips || []).map((v) => ({ ...v, timeline_start: shiftT(v.timeline_start) })),
+          adjustment_clips: (p.adjustment_clips || []).map((a) => ({ ...a, timeline_start: shiftT(a.timeline_start) })),
+          effect_clips: (p.effect_clips || []).map((e) => ({ ...e, timeline_start: shiftT(e.timeline_start) })),
+          sticker_clips: (p.sticker_clips || []).map((s) => ({ ...s, timeline_start: shiftT(s.timeline_start) })),
+          text_overlays: (p.text_overlays || []).map((o) => ({ ...o, timeline_start: shiftT(o.timeline_start) })),
+        }
+      }
+      return { ...p, clips: nextClips }
+    })
+    set({ playhead: newTlPos, selectedClipId: clip.id, selectedClipIds: [clip.id] })
     get().showToast('已向左裁剪删除并磁吸闭合 (Q)', 'success')
   },
 
   // Jianying 'W' key: Trim everything to the RIGHT of playhead on active clip & ripple!
   trimRightAtPlayhead: () => {
-    const { project, playhead } = get()
+    const { project, playhead, trackLocks, linkEnabled, magnetEnabled } = get()
     if (!project) return
+    if (trackLocks['V1']) {
+      get().showToast('V1 主轨已锁定，无法裁剪', 'info')
+      return
+    }
     const hit = findActiveV1AtTime(project.clips, playhead)
     if (!hit) return
-    const { clip, sourceTime } = hit
+    const { clip, sourceTime, clipLocalTime } = hit
+    const remDur = Math.max(0, clipDuration(clip) - clipLocalTime)
     if (sourceTime - clip.source_start < 0.08 || clip.source_end - sourceTime < 0.06) {
       get().showToast('播放头过近边缘，无法向右裁剪', 'info')
       return
     }
-    get().mutateProject((p) => ({
-      ...p,
-      clips: p.clips.map((c) =>
+    get().mutateProject((p) => {
+      const nextClips = p.clips.map((c) =>
         c.id === clip.id ? { ...c, source_end: Math.round(sourceTime * 1000) / 1000 } : c,
-      ),
-    }))
-    set({ selectedClipId: clip.id })
+      )
+      if (linkEnabled && magnetEnabled && remDur > 0.04) {
+        const cutAfter = playhead + 0.02
+        const shiftT = (t: number) => (t >= cutAfter ? Math.max(0, Math.round((t - remDur) * 1000) / 1000) : t)
+        return {
+          ...p,
+          clips: nextClips.map((c) => (c.track !== 'V1' ? { ...c, timeline_start: shiftT(c.timeline_start) } : c)),
+          bgm_clips: p.bgm_clips.map((b) => ({ ...b, timeline_start: shiftT(b.timeline_start) })),
+          voiceover_clips: (p.voiceover_clips || []).map((v) => ({ ...v, timeline_start: shiftT(v.timeline_start) })),
+          adjustment_clips: (p.adjustment_clips || []).map((a) => ({ ...a, timeline_start: shiftT(a.timeline_start) })),
+          effect_clips: (p.effect_clips || []).map((e) => ({ ...e, timeline_start: shiftT(e.timeline_start) })),
+          sticker_clips: (p.sticker_clips || []).map((s) => ({ ...s, timeline_start: shiftT(s.timeline_start) })),
+          text_overlays: (p.text_overlays || []).map((o) => ({ ...o, timeline_start: shiftT(o.timeline_start) })),
+        }
+      }
+      return { ...p, clips: nextClips }
+    })
+    set({ selectedClipId: clip.id, selectedClipIds: [clip.id] })
     get().showToast('已向右裁剪删除并磁吸闭合 (W)', 'success')
   },
 
@@ -2143,7 +2701,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   jumpToCutPoint: (direction) => {
     const { project, playhead } = get()
     if (!project) return
-    const pts = new Set<number>([0, getTimelineDuration(project.clips)])
+    const pts = new Set<number>([0, getTimelineDuration(project.clips, project)])
     for (const c of project.clips) {
       if (c.track === 'V1' && !c.disabled) {
         pts.add(Math.round(c.timeline_start * 1000) / 1000)
@@ -2173,14 +2731,18 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   },
 
   pasteClip: () => {
-    const { clipboardClip, selectedClipId } = get()
+    const { clipboardClip, selectedClipId, trackLocks } = get()
     if (!clipboardClip) return
+    if (trackLocks[clipboardClip.track]) {
+      get().showToast(`轨道 ${clipboardClip.track} 已锁定`, 'info')
+      return
+    }
     const newId = `clip_${Math.random().toString(36).slice(2, 10)}`
     const copy: TimelineClip = {
       ...JSON.parse(JSON.stringify(clipboardClip)),
       id: newId,
       disabled: false,
-      timeline_start: clipboardClip.track === 'V2' ? get().playhead : 0,
+      timeline_start: clipboardClip.track !== 'V1' ? get().playhead : 0,
     }
     get().mutateProject((p) => {
       const next = [...p.clips]
@@ -2192,7 +2754,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       }
       return { ...p, clips: next }
     })
-    set({ selectedClipId: newId })
+    set({ selectedClipId: newId, selectedClipIds: [newId] })
     get().showToast('已粘贴片段 (Ctrl+V)', 'success')
   },
 
@@ -2202,23 +2764,32 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     const idx = cur.clips.findIndex((c) => c.id === clipId)
     if (idx < 0) return
     const orig = cur.clips[idx]
+    if (get().trackLocks[orig.track]) {
+      get().showToast(`轨道 ${orig.track} 已锁定`, 'info')
+      return
+    }
     const newId = `clip_${Math.random().toString(36).slice(2, 10)}`
     const clone: TimelineClip = {
       ...JSON.parse(JSON.stringify(orig)),
       id: newId,
-      timeline_start: orig.track === 'V2' ? orig.timeline_start + clipDuration(orig) : 0,
+      timeline_start: orig.track !== 'V1' ? orig.timeline_start + clipDuration(orig) : 0,
     }
     get().mutateProject((p) => {
       const arr = [...p.clips]
       arr.splice(idx + 1, 0, clone)
       return { ...p, clips: arr }
     })
-    set({ selectedClipId: newId })
+    set({ selectedClipId: newId, selectedClipIds: [newId] })
     get().showToast('已克隆一份片段 (Ctrl+D)', 'success')
   },
 
   deleteClip: (clipId) => {
-    const { linkEnabled, magnetEnabled } = get()
+    const { linkEnabled, magnetEnabled, trackLocks, project } = get()
+    const victimPre = project?.clips.find((c) => c.id === clipId)
+    if (victimPre && trackLocks[victimPre.track]) {
+      get().showToast(`轨道 ${victimPre.track} 已锁定，无法删除`, 'info')
+      return
+    }
     get().mutateProject((p) => {
       const victim = p.clips.find((c) => c.id === clipId)
       const nextClipsRaw = p.clips.filter((c) => c.id !== clipId)
@@ -2254,17 +2825,27 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       }
     })
     if (get().selectedClipId === clipId) {
-      set({ selectedClipId: null })
+      set({ selectedClipId: null, selectedClipIds: get().selectedClipIds.filter((x) => x !== clipId) })
     }
   },
 
-  toggleClipDisabled: (clipId) =>
+  toggleClipDisabled: (clipId) => {
+    const clip = get().project?.clips.find((c) => c.id === clipId)
+    if (clip && get().trackLocks[clip.track]) {
+      get().showToast(`轨道 ${clip.track} 已锁定`, 'info')
+      return
+    }
     get().mutateProject((p) => ({
       ...p,
       clips: p.clips.map((c) => (c.id === clipId ? { ...c, disabled: !c.disabled } : c)),
-    })),
+    }))
+  },
 
-  moveV1Clip: (clipId, direction) =>
+  moveV1Clip: (clipId, direction) => {
+    if (get().trackLocks['V1']) {
+      get().showToast('V1 主轨已锁定', 'info')
+      return
+    }
     get().mutateProject((p) => {
       const v1 = p.clips.filter((c) => c.track === 'V1')
       const others = p.clips.filter((c) => c.track !== 'V1')
@@ -2275,10 +2856,15 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       const [item] = arr.splice(idx, 1)
       arr.splice(target, 0, item)
       return { ...p, clips: [...arr, ...others] }
-    }),
+    })
+  },
 
   reorderV1Clips: (fromId, toId) => {
     if (fromId === toId) return
+    if (get().trackLocks['V1']) {
+      get().showToast('V1 主轨已锁定', 'info')
+      return
+    }
     get().mutateProject((p) => {
       const v1 = p.clips.filter((c) => c.track === 'V1')
       const others = p.clips.filter((c) => c.track !== 'V1')
@@ -2292,14 +2878,16 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     })
   },
 
-  trimClip: (clipId, sourceStart, sourceEnd, skipHistory = false) =>
+  trimClip: (clipId, sourceStart, sourceEnd, skipHistory = false) => {
+    const clip = get().project?.clips.find((c) => c.id === clipId)
+    if (clip && get().trackLocks[clip.track]) return
     get().mutateProject(
       (p) => ({
         ...p,
         clips: p.clips.map((c) => {
           if (c.id !== clipId) return c
           const asset = p.assets.find((a) => a.id === c.asset_id)
-          const maxDur = asset ? asset.duration : sourceEnd
+          const maxDur = asset && asset.media_type !== 'image' ? asset.duration : Math.max(60, sourceEnd)
           const s = Math.max(0, Math.min(sourceStart, sourceEnd - 0.1))
           const e = Math.min(maxDur, Math.max(sourceEnd, s + 0.1))
           return {
@@ -2310,7 +2898,8 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
         }),
       }),
       skipHistory,
-    ),
+    )
+  },
 
   updateClipSpeed: (clipId, speed) =>
     get().mutateProject((p) => ({
@@ -2383,63 +2972,75 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     get().showToast('已将音频策略应用到全部片段', 'success')
   },
 
-  updateClipColor: (clipId, patch) =>
-    get().mutateProject((p) => ({
-      ...p,
-      clips: p.clips.map((c) =>
-        c.id === clipId ? { ...c, color: { ...c.color, ...patch } } : c,
-      ),
-    })),
-
-  updateClipHsl: (clipId, channel, patch) =>
-    get().mutateProject((p) => ({
-      ...p,
-      clips: p.clips.map((c) => {
-        if (c.id !== clipId) return c
-        const prevMap = c.color.hsl || {}
-        const prevCh = prevMap[channel] || { hue: 0, sat: 0, lum: 0 }
-        return {
-          ...c,
-          color: {
-            ...c.color,
-            hsl: { ...prevMap, [channel]: { ...prevCh, ...patch } },
-          },
-        }
+  updateClipColor: (clipId, patch, skipHistory = false) =>
+    get().mutateProject(
+      (p) => ({
+        ...p,
+        clips: p.clips.map((c) =>
+          c.id === clipId ? { ...c, color: { ...c.color, ...patch } } : c,
+        ),
       }),
-    })),
+      skipHistory,
+    ),
 
-  updateClipMask: (clipId, patch) =>
-    get().mutateProject((p) => ({
-      ...p,
-      clips: p.clips.map((c) => {
-        if (c.id !== clipId) return c
-        const prev: MaskSettings = c.mask || {
-          type: 'none',
-          center_x: 0.5,
-          center_y: 0.5,
-          size: 0.55,
-          angle: 0,
-          feather: 0.08,
-          invert: false,
-        }
-        return { ...c, mask: { ...prev, ...patch } }
+  updateClipHsl: (clipId, channel, patch, skipHistory = false) =>
+    get().mutateProject(
+      (p) => ({
+        ...p,
+        clips: p.clips.map((c) => {
+          if (c.id !== clipId) return c
+          const prevMap = c.color.hsl || {}
+          const prevCh = prevMap[channel] || { hue: 0, sat: 0, lum: 0 }
+          return {
+            ...c,
+            color: {
+              ...c.color,
+              hsl: { ...prevMap, [channel]: { ...prevCh, ...patch } },
+            },
+          }
+        }),
       }),
-    })),
+      skipHistory,
+    ),
 
-  updateClipChromaKey: (clipId, patch) =>
-    get().mutateProject((p) => ({
-      ...p,
-      clips: p.clips.map((c) => {
-        if (c.id !== clipId) return c
-        const prev: ChromaKeySettings = c.chroma_key || {
-          enabled: false,
-          color: '#00B140',
-          similarity: 0.26,
-          smoothness: 0.1,
-        }
-        return { ...c, chroma_key: { ...prev, ...patch } }
+  updateClipMask: (clipId, patch, skipHistory = false) =>
+    get().mutateProject(
+      (p) => ({
+        ...p,
+        clips: p.clips.map((c) => {
+          if (c.id !== clipId) return c
+          const prev: MaskSettings = c.mask || {
+            type: 'none',
+            center_x: 0.5,
+            center_y: 0.5,
+            size: 0.55,
+            angle: 0,
+            feather: 0.08,
+            invert: false,
+          }
+          return { ...c, mask: { ...prev, ...patch } }
+        }),
       }),
-    })),
+      skipHistory,
+    ),
+
+  updateClipChromaKey: (clipId, patch, skipHistory = false) =>
+    get().mutateProject(
+      (p) => ({
+        ...p,
+        clips: p.clips.map((c) => {
+          if (c.id !== clipId) return c
+          const prev: ChromaKeySettings = c.chroma_key || {
+            enabled: false,
+            color: '#00B140',
+            similarity: 0.26,
+            smoothness: 0.1,
+          }
+          return { ...c, chroma_key: { ...prev, ...patch } }
+        }),
+      }),
+      skipHistory,
+    ),
 
   updateClipOpticalFlow: (clipId, optical_flow) =>
     get().mutateProject((p) => ({
@@ -2454,14 +3055,16 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     if (!clip) return
     const dur = clipDuration(clip)
     const localT = Math.round(Math.max(0, Math.min(dur, playhead - clip.timeline_start)) * 100) / 100
+    const curTr = evaluateClipTransform(clip, localT)
     const kf: ClipKeyframe = {
       id: `kf_${Math.random().toString(36).slice(2, 8)}`,
       time: localT,
-      scale: clip.transform.scale,
-      pos_x: clip.transform.pos_x,
-      pos_y: clip.transform.pos_y,
-      rotation: clip.transform.rotation,
-      opacity: clip.transform.opacity ?? 1,
+      scale: curTr.scale,
+      pos_x: curTr.pos_x,
+      pos_y: curTr.pos_y,
+      rotation: curTr.rotation,
+      opacity: curTr.opacity,
+      easing: 'ease_in_out',
     }
     get().mutateProject((p) => ({
       ...p,
@@ -2473,6 +3076,21 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     }))
     get().showToast(`已在片段 ${localT.toFixed(1)}s 处打上关键帧 ◆`, 'success')
   },
+
+  updateClipKeyframe: (clipId, kfId, patch, skipHistory = false) =>
+    get().mutateProject(
+      (p) => ({
+        ...p,
+        clips: p.clips.map((c) => {
+          if (c.id !== clipId || !c.keyframes) return c
+          const updated = c.keyframes
+            .map((k) => (k.id === kfId ? { ...k, ...patch } : k))
+            .sort((a, b) => a.time - b.time)
+          return { ...c, keyframes: updated }
+        }),
+      }),
+      skipHistory,
+    ),
 
   applySlowZoomKeyframes: (clipId) => {
     get().applyPhotoKenBurns(clipId, 'zoom_in')
@@ -2550,187 +3168,6 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     get().showToast(`图片显示时长已调整为 ${clean.toFixed(1)}s`, 'info')
   },
 
-  applyAiRoughCutPlan: (plan, selectedIndices, targetMode) => {
-    const cur = get().project
-    if (!cur) return
-    const ops = selectedIndices
-      .map((i) => plan.operations[i])
-      .filter((o): o is NonNullable<typeof o> => Boolean(o))
-    if (!ops.length) {
-      get().showToast('请至少勾选一项 AI 初剪建议再应用', 'info')
-      return
-    }
-
-    if (targetMode === 'new_sequence') {
-      const seqLabel = `AI初剪_${new Date().toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' })}`
-      get().createSequence(seqLabel)
-      // If the plan does NOT contain keep_clip ops (e.g. only cut_subtitle/add_title/add_marker), copy clips from previous seq first
-      const hasKeep = ops.some((o) => o.op === 'keep_clip')
-      if (!hasKeep) {
-        get().mutateProject(
-          (p) => ({
-            ...p,
-            clips: cloneState(cur).clips,
-            bgm_clips: cloneState(cur).bgm_clips,
-            voiceover_clips: cloneState(cur).voiceover_clips || [],
-            text_overlays: cloneState(cur).text_overlays || [],
-            adjustment_clips: cloneState(cur).adjustment_clips || [],
-            markers: cloneState(cur).markers || [],
-            subtitles: cloneState(cur).subtitles,
-          }),
-          true,
-        )
-      } else {
-        // Carry subtitles metadata over so subtitle matching stays available
-        get().mutateProject(
-          (p) => ({
-            ...p,
-            subtitles: cloneState(cur).subtitles,
-          }),
-          true,
-        )
-      }
-    }
-
-    const keepOps = ops.filter((o) => o.op === 'keep_clip' && o.asset_id)
-    const cutSubOps = ops.filter((o) => o.op === 'cut_subtitle' && o.subtitle_id)
-    const fixSubOps = ops.filter((o) => o.op === 'fix_subtitle' && o.subtitle_id && o.new_text)
-    const titleOps = ops.filter((o) => o.op === 'add_title' && o.text)
-    const markerOps = ops.filter((o) => o.op === 'add_marker' && o.label)
-
-    get().mutateProject((p) => {
-      let nextClips = [...p.clips]
-      let nextSubs = [...p.subtitles]
-      let nextOverlays = [...(p.text_overlays || [])]
-      let nextMarkers = [...(p.markers || [])]
-
-      // 1. Rebuild V1 timeline from AI keep_clip sequence
-      if (keepOps.length > 0) {
-        const otherTrackClips = nextClips.filter((c) => c.track !== 'V1')
-        const builtV1: TimelineClip[] = []
-        let cursor = 0
-        for (const op of keepOps) {
-          const asset = p.assets.find((a) => a.id === op.asset_id)
-          if (!asset) continue
-          const isImg = asset.media_type === 'image'
-          const maxDur = isImg ? Math.max(asset.duration || 60, 60) : Math.max(0.2, asset.duration)
-          const s0 = Math.max(0, Math.min(maxDur - 0.1, Number(op.source_start ?? 0)))
-          const defaultEnd = isImg ? Math.min(maxDur, s0 + 4.0) : maxDur
-          const s1 = Math.max(s0 + 0.15, Math.min(maxDur, Number(op.source_end ?? defaultEnd)))
-          const spd = Math.max(0.25, Math.min(4.0, Number(op.speed ?? 1.0)))
-          const lutId = asset.default_lut_id ?? p.device_lut_rules[asset.device_type] ?? null
-          const existingClip = cur.clips.find((c) => c.asset_id === asset.id)
-          builtV1.push({
-            id: `clip_${Math.random().toString(36).slice(2, 10)}`,
-            asset_id: asset.id,
-            track: 'V1',
-            source_start: Math.round(s0 * 1000) / 1000,
-            source_end: Math.round(s1 * 1000) / 1000,
-            timeline_start: Math.round(cursor * 1000) / 1000,
-            speed: spd,
-            disabled: false,
-            is_silence: false,
-            audio: existingClip
-              ? { ...existingClip.audio }
-              : {
-                  mode: 'original',
-                  vocals_volume: 1.0,
-                  background_volume: 1.0,
-                  fade_in: 0,
-                  fade_out: 0,
-                  mute_on_speedup: true,
-                },
-            color: existingClip
-              ? { ...existingClip.color }
-              : {
-                  lut_id: lutId,
-                  lut_enabled: Boolean(lutId),
-                  lut_intensity: 1.0,
-                  brightness: 0,
-                  contrast: 1.0,
-                  saturation: 1.0,
-                  temperature: 0,
-                },
-            transform: existingClip
-              ? { ...existingClip.transform }
-              : {
-                  scale: 1.0,
-                  pos_x: 0,
-                  pos_y: 0,
-                  rotation: 0,
-                  flip_horizontal: false,
-                  fit_mode: 'contain',
-                },
-          })
-          cursor += (s1 - s0) / spd
-        }
-        if (builtV1.length > 0) {
-          nextClips = [...builtV1, ...otherTrackClips]
-        }
-      }
-
-      // 2. Cut NG / filler subtitles & corresponding V1 intervals
-      if (cutSubOps.length > 0) {
-        const cutIds = new Set(cutSubOps.map((o) => o.subtitle_id!))
-        for (const sub of nextSubs) {
-          if (cutIds.has(sub.id) && !sub.deleted) {
-            sub.deleted = true
-            if (sub.asset_id && sub.source_end > sub.source_start) {
-              nextClips = cutSourceIntervalOnV1(nextClips, sub.asset_id, sub.source_start, sub.source_end)
-            }
-          }
-        }
-      }
-
-      // 3. Polish subtitle copy
-      if (fixSubOps.length > 0) {
-        const fixMap = new Map(fixSubOps.map((o) => [o.subtitle_id!, o.new_text!]))
-        nextSubs = nextSubs.map((s) => (fixMap.has(s.id) ? { ...s, text: fixMap.get(s.id)! } : s))
-      }
-
-      // 4. Add AI chapter titles / location badges
-      for (const op of titleOps) {
-        nextOverlays.push({
-          id: `ov_${Math.random().toString(36).slice(2, 8)}`,
-          text: op.text!,
-          subtext: op.subtext || '',
-          style: op.style || 'chapter_title',
-          timeline_start: Math.max(0, Math.round(Number(op.time ?? 0) * 100) / 100),
-          duration: Math.max(1.0, Math.min(12.0, Number(op.duration ?? 3.5))),
-          pos_x: op.style === 'location_badge' ? 0.08 : 0.5,
-          pos_y: op.style === 'location_badge' ? 0.12 : 0.18,
-          color: '#FFFFFF',
-          bg_color: 'rgba(12, 16, 22, 0.72)',
-          font_size: op.style === 'center_big' ? 54 : 38,
-        })
-      }
-
-      // 5. Add AI timeline markers
-      for (const op of markerOps) {
-        nextMarkers.push({
-          id: `mk_${Math.random().toString(36).slice(2, 8)}`,
-          time: Math.max(0, Math.round(Number(op.time ?? 0) * 100) / 100),
-          label: op.label!,
-          color: op.color || '#00D4DA',
-        })
-      }
-
-      return {
-        ...p,
-        clips: nextClips,
-        subtitles: nextSubs,
-        text_overlays: nextOverlays,
-        markers: nextMarkers,
-      }
-    })
-
-    set({ playhead: 0, isPlaying: false, previewMode: 'timeline' })
-    get().showToast(
-      `已应用 ${ops.length} 项 AI 初剪操作${targetMode === 'new_sequence' ? '（新时间线，原片未动）' : '（支持 Ctrl+Z 撤销）'}`,
-      'success',
-    )
-  },
-
   deleteKeyframe: (clipId, kfId) =>
     get().mutateProject((p) => ({
       ...p,
@@ -2766,16 +3203,47 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     get().showToast(`已将 LUT 与调色同步到全部「${srcAsset.device_label}」片段`, 'success')
   },
 
-  updateClipTransform: (clipId, patch, skipHistory = false) =>
+  updateClipTransform: (clipId, patch, skipHistory = false) => {
+    const playhead = get().playhead
+    const hasAnimatableField =
+      patch.scale !== undefined ||
+      patch.pos_x !== undefined ||
+      patch.pos_y !== undefined ||
+      patch.rotation !== undefined ||
+      patch.opacity !== undefined
     get().mutateProject(
       (p) => ({
         ...p,
-        clips: p.clips.map((c) =>
-          c.id === clipId ? { ...c, transform: { ...c.transform, ...patch } } : c,
-        ),
+        clips: p.clips.map((c) => {
+          if (c.id !== clipId) return c
+          const nextTr = { ...c.transform, ...patch }
+          if (hasAnimatableField && c.keyframes && c.keyframes.length > 0) {
+            const dur = clipDuration(c)
+            const localT = Math.round(Math.max(0, Math.min(dur, playhead - c.timeline_start)) * 100) / 100
+            const curEval = evaluateClipTransform(c, localT)
+            const existingIdx = c.keyframes.findIndex((k) => Math.abs(k.time - localT) <= 0.08)
+            const updatedKf: ClipKeyframe = {
+              id: existingIdx >= 0 ? c.keyframes[existingIdx].id : `kf_${Math.random().toString(36).slice(2, 8)}`,
+              time: existingIdx >= 0 ? c.keyframes[existingIdx].time : localT,
+              scale: patch.scale ?? curEval.scale,
+              pos_x: patch.pos_x ?? curEval.pos_x,
+              pos_y: patch.pos_y ?? curEval.pos_y,
+              rotation: patch.rotation ?? curEval.rotation,
+              opacity: patch.opacity ?? curEval.opacity,
+              easing: existingIdx >= 0 ? c.keyframes[existingIdx].easing || 'ease_in_out' : 'ease_in_out',
+            }
+            const nextKfs =
+              existingIdx >= 0
+                ? c.keyframes.map((k, idx) => (idx === existingIdx ? updatedKf : k))
+                : [...c.keyframes, updatedKf].sort((a, b) => a.time - b.time)
+            return { ...c, transform: nextTr, keyframes: nextKfs }
+          }
+          return { ...c, transform: nextTr }
+        }),
       }),
       skipHistory,
-    ),
+    )
+  },
 
   updateClipTrack: (clipId, track) =>
     get().mutateProject((p) => ({
@@ -3073,6 +3541,62 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       subtitles: p.subtitles.map((s) => (s.id === subId ? { ...s, secondary_text } : s)),
     })),
 
+  toggleTranscriptWordDeleted: (subId, wordIndex) => {
+    get().mutateProject((p) => {
+      const sub = p.subtitles.find((s) => s.id === subId)
+      if (!sub || !sub.words || wordIndex < 0 || wordIndex >= sub.words.length) return p
+      const targetWord = sub.words[wordIndex]
+      const willDelete = !targetWord.deleted
+      const mag = p.magnet_enabled ?? true
+      const nextWords = sub.words.map((w, idx) =>
+        idx === wordIndex ? { ...w, deleted: willDelete } : w,
+      )
+      const keptText = nextWords
+        .filter((w) => !w.deleted)
+        .map((w) => w.word)
+        .join('')
+        .trim()
+      const allDeleted = nextWords.every((w) => w.deleted)
+      const nextSubs = p.subtitles.map((s) =>
+        s.id === subId
+          ? { ...s, words: nextWords, text: keptText || s.text, deleted: allDeleted }
+          : s,
+      )
+      const nextClips =
+        sub.asset_id && targetWord.end - targetWord.start >= 0.06
+          ? willDelete
+            ? cutSourceIntervalOnV1(p.clips, sub.asset_id, targetWord.start, targetWord.end, false, mag)
+            : restoreSourceIntervalOnV1(p.clips, sub.asset_id, targetWord.start, targetWord.end, mag)
+          : p.clips
+      return { ...p, subtitles: nextSubs, clips: nextClips }
+    })
+  },
+
+  updateSubtitleStyleOverride: (subId, patch) =>
+    get().mutateProject((p) => ({
+      ...p,
+      subtitles: p.subtitles.map((s) =>
+        s.id === subId
+          ? {
+              ...s,
+              style_override: patch === null ? null : { ...(s.style_override || {}), ...patch },
+            }
+          : s,
+      ),
+    })),
+
+  updateSubtitleTrackStyle: (trackIndex, patch) =>
+    get().mutateProject((p) => {
+      const key = String(trackIndex)
+      const nextMap = { ...(p.subtitle_track_styles || {}) }
+      if (patch === null) {
+        delete nextMap[key]
+      } else {
+        nextMap[key] = { ...(nextMap[key] || {}), ...patch }
+      }
+      return { ...p, subtitle_track_styles: nextMap }
+    }),
+
   removeFillerWords: () => {
     const cur = get().project
     if (!cur) return 0
@@ -3311,29 +3835,39 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   },
 
   toggleSubtitleDeleted: (subId) => {
+    if (get().trackLocks['V1']) {
+      get().showToast('V1 主轨已锁定，无法同步剪除画面', 'info')
+      return
+    }
     get().mutateProject((p) => {
       const sub = p.subtitles.find((s) => s.id === subId)
       if (!sub) return p
       const willDelete = !sub.deleted
+      const mag = p.magnet_enabled ?? true
       const nextSubs = p.subtitles.map((s) =>
         s.id === subId ? { ...s, deleted: willDelete } : s,
       )
       const nextClips = willDelete
-        ? cutSourceIntervalOnV1(p.clips, sub.asset_id, sub.source_start, sub.source_end, sub.is_silence)
-        : restoreSourceIntervalOnV1(p.clips, sub.asset_id, sub.source_start, sub.source_end)
+        ? cutSourceIntervalOnV1(p.clips, sub.asset_id, sub.source_start, sub.source_end, sub.is_silence, mag)
+        : restoreSourceIntervalOnV1(p.clips, sub.asset_id, sub.source_start, sub.source_end, mag)
       return { ...p, subtitles: nextSubs, clips: nextClips }
     })
   },
 
   deleteMultipleSubtitles: (subIds) => {
+    if (get().trackLocks['V1']) {
+      get().showToast('V1 主轨已锁定，请先解锁再批量剪除', 'info')
+      return 0
+    }
     const idSet = new Set(subIds)
     if (!idSet.size) return 0
     let removed = 0
     get().mutateProject((p) => {
+      const mag = p.magnet_enabled ?? true
       let nextClips = p.clips
       const nextSubs = p.subtitles.map((s) => {
         if (!idSet.has(s.id) || s.deleted) return s
-        nextClips = cutSourceIntervalOnV1(nextClips, s.asset_id, s.source_start, s.source_end, false)
+        nextClips = cutSourceIntervalOnV1(nextClips, s.asset_id, s.source_start, s.source_end, false, mag)
         removed++
         return { ...s, deleted: true }
       })
@@ -3383,6 +3917,10 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   },
 
   removeAllSilences: (paddingSec = 0.15, onlyAssetId: string | null = null) => {
+    if (get().trackLocks['V1']) {
+      get().showToast('V1 主轨已锁定，请先解锁再清理静音', 'info')
+      return
+    }
     const cur = get().project
     if (!cur) return
     const protectedAssets = new Set([
@@ -3402,6 +3940,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     }
     let cutCount = 0
     get().mutateProject((p) => {
+      const mag = p.magnet_enabled ?? true
       let nextClips = p.clips
       const nextSubs = p.subtitles.map((s) => {
         if (
@@ -3415,7 +3954,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
         const cs = s.source_start + paddingSec
         const ce = s.source_end - paddingSec
         if (ce - cs < 0.15) return s
-        nextClips = cutSourceIntervalOnV1(nextClips, s.asset_id, cs, ce, true)
+        nextClips = cutSourceIntervalOnV1(nextClips, s.asset_id, cs, ce, true, mag)
         cutCount++
         return { ...s, deleted: true }
       })
@@ -3447,8 +3986,8 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     const id = `ov_${Math.random().toString(36).slice(2, 8)}`
     const presets: Record<TextOverlay['style'], Partial<TextOverlay>> = {
       location_badge: {
-        text: '📍 Day 1 · 深圳海边',
-        subtext: 'Action 5 Pro · D-Log M',
+        text: '📍 Day 1 · 城市漫步',
+        subtext: 'Vlog 旅拍记录',
         pos_x: 0.05,
         pos_y: 0.08,
         font_size: 32,
@@ -3456,7 +3995,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       },
       chapter_title: {
         text: 'CHAPTER 01',
-        subtext: '出发去海边看日落',
+        subtext: '出发去看日落',
         pos_x: 0.5,
         pos_y: 0.48,
         font_size: 52,
@@ -3497,6 +4036,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       ...p,
       text_overlays: [...(p.text_overlays || []), overlay],
     }))
+    get().selectOverlay(id)
     get().showToast('已添加 Vlog 标题/地点角标贴片', 'success')
   },
 
@@ -3515,11 +4055,14 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       text_overlays: (p.text_overlays || []).filter((o) => o.id !== id),
     })),
 
-  updateBgm: (bgmId, patch) =>
-    get().mutateProject((p) => ({
-      ...p,
-      bgm_clips: p.bgm_clips.map((b) => (b.id === bgmId ? { ...b, ...patch } : b)),
-    })),
+  updateBgm: (bgmId, patch, skipHistory = false) =>
+    get().mutateProject(
+      (p) => ({
+        ...p,
+        bgm_clips: p.bgm_clips.map((b) => (b.id === bgmId ? { ...b, ...patch } : b)),
+      }),
+      skipHistory,
+    ),
 
   deleteBgm: (bgmId) =>
     get().mutateProject((p) => ({
@@ -3546,19 +4089,28 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
 
   // -------- P0 / P1 / P2 Jianying Pro Parity Actions -------- //
   deleteSelectedClips: () => {
-    const ids = get().selectedClipIds
-    if (!ids.length) {
-      const single = get().selectedClipId
-      if (single) get().deleteClip(single)
+    const { selectedClipIds, selectedClipId, trackLocks, project } = get()
+    const rawIds = selectedClipIds.length ? selectedClipIds : selectedClipId ? [selectedClipId] : []
+    if (!rawIds.length || !project) return
+    const unlockedIds = rawIds.filter((cid) => {
+      const c = project.clips.find((x) => x.id === cid)
+      return c && !trackLocks[c.track]
+    })
+    if (!unlockedIds.length) {
+      get().showToast('选中片段所在轨道已锁定，无法删除', 'info')
       return
     }
-    const idSet = new Set(ids)
+    if (unlockedIds.length === 1) {
+      get().deleteClip(unlockedIds[0])
+      return
+    }
+    const idSet = new Set(unlockedIds)
     get().mutateProject((p) => ({
       ...p,
       clips: p.clips.filter((c) => !idSet.has(c.id)),
     }))
     set({ selectedClipId: null, selectedClipIds: [] })
-    get().showToast(`已批量删除 ${ids.length} 个选中片段`, 'info')
+    get().showToast(`已批量删除 ${unlockedIds.length} 个选中片段`, 'info')
   },
 
   moveSelectedClipsBy: (deltaSec, skipHistory = false) => {
@@ -3862,6 +4414,47 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       ),
     })),
 
+  addVoiceoverVolumeKeyframe: (voId, localTime, volume) => {
+    const id = `vakf_${Math.random().toString(36).slice(2, 8)}`
+    const t = Math.round(Math.max(0, localTime) * 1000) / 1000
+    const v = Math.round(Math.max(0, Math.min(2, volume)) * 100) / 100
+    get().mutateProject((p) => ({
+      ...p,
+      voiceover_clips: (p.voiceover_clips || []).map((vo) => {
+        if (vo.id !== voId) return vo
+        const prev = (vo.volume_keyframes || []).filter((k) => Math.abs(k.time - t) > 0.08)
+        const next = [...prev, { id, time: t, volume: v }].sort((a, b) => a.time - b.time)
+        return { ...vo, volume_keyframes: next }
+      }),
+    }))
+    get().showToast(`已在旁白 ${t.toFixed(1)}s 打入音量关键帧 (${Math.round(v * 100)}%)`, 'success')
+  },
+
+  updateVoiceoverVolumeKeyframe: (voId, kfId, patch, skipHistory = false) =>
+    get().mutateProject(
+      (p) => ({
+        ...p,
+        voiceover_clips: (p.voiceover_clips || []).map((vo) => {
+          if (vo.id !== voId) return vo
+          const next = (vo.volume_keyframes || [])
+            .map((k) => (k.id === kfId ? { ...k, ...patch } : k))
+            .sort((a, b) => a.time - b.time)
+          return { ...vo, volume_keyframes: next }
+        }),
+      }),
+      skipHistory,
+    ),
+
+  deleteVoiceoverVolumeKeyframe: (voId, kfId) =>
+    get().mutateProject((p) => ({
+      ...p,
+      voiceover_clips: (p.voiceover_clips || []).map((vo) =>
+        vo.id === voId
+          ? { ...vo, volume_keyframes: (vo.volume_keyframes || []).filter((k) => k.id !== kfId) }
+          : vo,
+      ),
+    })),
+
   loadSfxLibrary: async () => {
     try {
       const res = await api.listSfx()
@@ -3909,3 +4502,22 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     }
   },
 }))
+
+// Flush any pending unsaved edits when closing window/tab so the last 600ms of edits are never lost
+if (typeof window !== 'undefined') {
+  window.addEventListener('beforeunload', () => {
+    const st = useEditorStore.getState()
+    if (st.project && st.saveStatus === 'dirty') {
+      try {
+        void fetch(resolveApiUrl(`/api/projects/${st.project.id}`), {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(st.project),
+          keepalive: true,
+        })
+      } catch {
+        // ignore unload errors
+      }
+    }
+  })
+}

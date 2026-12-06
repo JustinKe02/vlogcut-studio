@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import subprocess
 import threading
 import time
@@ -27,6 +28,11 @@ class TaskInfo:
     updated_at: float = field(default_factory=time.time)
 
 
+GPU_KINDS = {"separate", "transcribe", "matting", "vision", "translate", "ai_model"}
+FFMPEG_KINDS = {"proxy", "export_mp4", "export_jianying", "stabilize", "reverse", "privacy_blur"}
+MAX_RETAINED_TASKS = 120
+
+
 class TaskManager:
     def __init__(self) -> None:
         self._tasks: Dict[str, TaskInfo] = {}
@@ -35,6 +41,12 @@ class TaskManager:
         self._lock = threading.Lock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._subscribers: Set[asyncio.Queue] = set()
+        # Bounded concurrency semaphores:
+        # - GPU AI jobs strictly serialized (1 at a time) to prevent 8GB VRAM OOM
+        # - FFmpeg/NVENC jobs capped at 2 concurrent sessions to stay within consumer NVENC limit
+        self._sem_gpu = threading.Semaphore(1)
+        self._sem_ffmpeg = threading.Semaphore(2)
+        self._sem_default = threading.Semaphore(3)
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -48,7 +60,9 @@ class TaskManager:
         self._subscribers.discard(q)
 
     def _broadcast(self, info: TaskInfo) -> None:
-        payload = asdict(info)
+        self.broadcast_raw(asdict(info))
+
+    def broadcast_raw(self, payload: Dict[str, Any]) -> None:
         loop = self._loop
         if not loop or loop.is_closed():
             return
@@ -56,11 +70,22 @@ class TaskManager:
         def _push() -> None:
             for q in list(self._subscribers):
                 try:
+                    if q.full():
+                        try:
+                            q.get_nowait()
+                        except asyncio.QueueEmpty:
+                            pass
                     q.put_nowait(payload)
-                except asyncio.QueueFull:
+                except Exception:
                     pass
 
-        loop.call_soon_threadsafe(_push)
+        try:
+            loop.call_soon_threadsafe(_push)
+        except RuntimeError:
+            pass
+
+    def broadcast_event(self, event_type: str, data: Dict[str, Any]) -> None:
+        self.broadcast_raw({"event": event_type, **data})
 
     def get(self, task_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -74,6 +99,19 @@ class TaskManager:
             items = [x for x in items if x.project_id == project_id]
         items.sort(key=lambda x: x.created_at, reverse=True)
         return [asdict(x) for x in items[:50]]
+
+    def _prune_old_tasks_locked(self) -> None:
+        if len(self._tasks) <= MAX_RETAINED_TASKS:
+            return
+        finished = [
+            t for t in self._tasks.values() if t.status in ("done", "error", "cancelled")
+        ]
+        finished.sort(key=lambda x: x.updated_at)
+        overflow = len(self._tasks) - MAX_RETAINED_TASKS
+        for t in finished[:overflow]:
+            self._tasks.pop(t.id, None)
+            self._cancel_events.pop(t.id, None)
+            self._procs.pop(t.id, None)
 
     def register_process(self, task_id: str, proc: subprocess.Popen) -> None:
         with self._lock:
@@ -117,6 +155,13 @@ class TaskManager:
         self._broadcast(info)
         return asdict(info)
 
+    def _pick_semaphore(self, kind: str) -> tuple[threading.Semaphore, str]:
+        if kind in GPU_KINDS:
+            return self._sem_gpu, "排队等待 GPU 资源..."
+        if kind in FFMPEG_KINDS:
+            return self._sem_ffmpeg, "排队等待转码/NVENC 通道..."
+        return self._sem_default, "排队等待执行..."
+
     def submit(
         self,
         kind: str,
@@ -125,12 +170,14 @@ class TaskManager:
         fn: Callable[..., Any],
     ) -> Dict[str, Any]:
         task_id = uuid.uuid4().hex[:12]
-        info = TaskInfo(id=task_id, kind=kind, project_id=project_id, title=title)
+        sem, queue_msg = self._pick_semaphore(kind)
+        info = TaskInfo(id=task_id, kind=kind, project_id=project_id, title=title, message=queue_msg)
         ev = threading.Event()
         with self._lock:
             self._tasks[task_id] = info
             self._cancel_events[task_id] = ev
             self._procs[task_id] = []
+            self._prune_old_tasks_locked()
         self._broadcast(info)
 
         def progress_cb(pct: float, msg: str = "") -> None:
@@ -146,17 +193,20 @@ class TaskManager:
             self._broadcast(info)
 
         def runner() -> None:
-            if ev.is_set():
-                return
-            with self._lock:
-                info.status = "running"
-                info.progress = 1.0
-                info.updated_at = time.time()
-            self._broadcast(info)
+            acquired = False
             try:
-                # Pass task_id as keyword if supported, else classic fn(progress_cb)
-                import inspect
-
+                while not acquired:
+                    if ev.is_set():
+                        return
+                    acquired = sem.acquire(timeout=0.25)
+                if ev.is_set():
+                    return
+                with self._lock:
+                    info.status = "running"
+                    info.progress = 1.0
+                    info.message = "正在启动任务..."
+                    info.updated_at = time.time()
+                self._broadcast(info)
                 sig = inspect.signature(fn)
                 if len(sig.parameters) >= 2:
                     res = fn(progress_cb, task_id)
@@ -188,6 +238,8 @@ class TaskManager:
                         info.message = f"失败: {exc}"
                         info.updated_at = time.time()
             finally:
+                if acquired:
+                    sem.release()
                 with self._lock:
                     self._procs.pop(task_id, None)
             self._broadcast(info)

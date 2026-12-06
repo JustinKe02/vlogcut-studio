@@ -1,6 +1,8 @@
 import React, { useEffect } from 'react'
+import { AudioMixerDrawer } from './components/AudioMixerDrawer'
 import { CacheAndOfflineModal } from './components/CacheAndOfflineModal'
 import { CoverMakerModal } from './components/CoverMakerModal'
+import { CropModal } from './components/CropModal'
 import { ExportModal } from './components/ExportModal'
 import { InspectorPanel } from './components/InspectorPanel'
 import { LeftPanel } from './components/LeftPanel'
@@ -10,18 +12,21 @@ import { ShortcutsModal } from './components/ShortcutsModal'
 import { Timeline } from './components/Timeline'
 import { TopBar } from './components/TopBar'
 import { useEditorStore } from './store/editorStore'
-import type { TaskInfo } from './types'
+import type { AgentSyncEvent, TaskInfo } from './types'
 import { getTasksWsUrl } from './utils/nativeBridge'
 import { getTimelineDuration } from './utils/timeline'
 
 export function App() {
-  const { bootstrap, pushTaskUpdate, toast } = useEditorStore()
+  const bootstrap = useEditorStore((s) => s.bootstrap)
+  const pushTaskUpdate = useEditorStore((s) => s.pushTaskUpdate)
+  const handleAgentSyncEvent = useEditorStore((s) => s.handleAgentSyncEvent)
+  const toast = useEditorStore((s) => s.toast)
 
   useEffect(() => {
     bootstrap()
   }, [bootstrap])
 
-  // Real-time WebSocket subscription for background AI & FFmpeg tasks
+  // Real-time WebSocket subscription for background AI tasks & External Local AI live edits
   useEffect(() => {
     let ws: WebSocket | null = null
     let closed = false
@@ -32,8 +37,12 @@ export function App() {
       ws = new WebSocket(getTasksWsUrl())
       ws.onmessage = (ev) => {
         try {
-          const data = JSON.parse(ev.data) as TaskInfo
-          pushTaskUpdate(data)
+          const data = JSON.parse(ev.data) as Record<string, unknown>
+          if (data && data.event === 'agent_sync') {
+            handleAgentSyncEvent(data as unknown as AgentSyncEvent)
+          } else {
+            pushTaskUpdate(data as unknown as TaskInfo)
+          }
         } catch {
           // ignore malformed
         }
@@ -51,7 +60,7 @@ export function App() {
       if (retryTimer) window.clearTimeout(retryTimer)
       ws?.close()
     }
-  }, [pushTaskUpdate])
+  }, [pushTaskUpdate, handleAgentSyncEvent])
 
   // Full Jianying Pro PC Keyboard Shortcut System
   useEffect(() => {
@@ -66,9 +75,21 @@ export function App() {
       const key = e.key.toLowerCase()
       const mod = e.ctrlKey || e.metaKey
 
-      // Escape: exit fullscreen / modals / return from razor to select tool
+      // Escape: exit point picker / fullscreen / any modal / return from razor to select tool
       if (e.key === 'Escape') {
-        if (st.previewFullscreen) {
+        if (st.trackPointPickMode) {
+          st.setTrackPointPickMode(null)
+        } else if (st.cropModalClipId) {
+          st.closeCropModal()
+        } else if (st.coverModalOpen) {
+          st.closeCoverMaker()
+        } else if (st.cacheModalOpen) {
+          st.setCacheModalOpen(false)
+        } else if (st.audioMixerOpen) {
+          st.setAudioMixerOpen(false)
+        } else if (st.historyPanelOpen) {
+          st.setHistoryPanelOpen(false)
+        } else if (st.previewFullscreen) {
           st.setPreviewFullscreen(false)
         } else if (st.shortcutsModalOpen) {
           st.setShortcutsModalOpen(false)
@@ -82,12 +103,23 @@ export function App() {
         return
       }
 
+      const anyModalOpen = Boolean(
+        st.cropModalClipId ||
+          st.exportModalOpen ||
+          st.projectModalOpen ||
+          st.shortcutsModalOpen ||
+          st.cacheModalOpen ||
+          st.coverModalOpen,
+      )
+
       // '?' opens shortcut cheat-sheet
-      if (e.key === '?' || (e.shiftKey && e.key === '/')) {
+      if (!anyModalOpen && (e.key === '?' || (e.shiftKey && e.key === '/'))) {
         e.preventDefault()
         st.setShortcutsModalOpen(!st.shortcutsModalOpen)
         return
       }
+
+      if (anyModalOpen) return
 
       // Space: Play / Pause
       if (e.code === 'Space') {
@@ -105,6 +137,9 @@ export function App() {
         } else if (key === 'y') {
           e.preventDefault()
           st.redo()
+        } else if (key === 's' && !e.shiftKey) {
+          e.preventDefault()
+          st.flushPendingSave().then(() => st.showToast('已立即保存工程 (Ctrl+S)', 'success'))
         } else if (key === 'b') {
           e.preventDefault()
           if (e.shiftKey) st.splitAllTracksAtPlayhead()
@@ -267,12 +302,12 @@ export function App() {
         }
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault()
-        const step = e.shiftKey ? 1 : 1 / 30
+        const step = e.shiftKey ? 1 : 1 / Math.max(1, st.project?.fps || 30)
         if (st.previewMode === 'source') st.setSourcePlayhead(st.sourcePlayhead - step)
         else st.setPlayhead(st.playhead - step)
       } else if (e.key === 'ArrowRight') {
         e.preventDefault()
-        const step = e.shiftKey ? 1 : 1 / 30
+        const step = e.shiftKey ? 1 : 1 / Math.max(1, st.project?.fps || 30)
         if (st.previewMode === 'source') st.setSourcePlayhead(st.sourcePlayhead + step)
         else st.setPlayhead(st.playhead + step)
       } else if (e.key === 'ArrowUp') {
@@ -288,7 +323,7 @@ export function App() {
       } else if (e.key === 'End') {
         e.preventDefault()
         if (st.previewMode === 'source') st.setSourcePlayhead(st.sourceOut)
-        else if (st.project) st.setPlayhead(getTimelineDuration(st.project.clips))
+        else if (st.project) st.setPlayhead(getTimelineDuration(st.project.clips, st.project))
       }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -309,12 +344,14 @@ export function App() {
       {/* Bottom Full-Width Multi-Track Timeline */}
       <Timeline />
 
-      {/* Modals */}
+      {/* Modals & Floating Drawers */}
+      <AudioMixerDrawer />
       <ExportModal />
       <ProjectModal />
       <ShortcutsModal />
       <CacheAndOfflineModal />
       <CoverMakerModal />
+      <CropModal />
 
       {/* Floating Toast */}
       {toast && (

@@ -1,5 +1,7 @@
 import gc
+import os
 import re
+import threading
 import uuid
 import wave
 from pathlib import Path
@@ -9,9 +11,19 @@ import numpy as np
 
 from config import MODELS_DIR
 from models import MediaAsset, SubtitleSegment, TranscriptWord
-from services.presets import build_whisper_glossary_prompt
+from services.presets import build_whisper_glossary_prompt, load_user_presets
+from services.vram_manager import acquire_vram_slot, register_vram_model
 
 _whisper_cache: dict = {}
+_whisper_lock = threading.Lock()
+
+
+def _unload_whisper() -> None:
+    with _whisper_lock:
+        _whisper_cache.clear()
+
+
+register_vram_model("whisper", _unload_whisper)
 
 
 def _detect_cuda_available() -> bool:
@@ -25,37 +37,68 @@ def _detect_cuda_available() -> bool:
 
 def _get_whisper_model(model_size: str):
     key = model_size
-    if key in _whisper_cache:
-        return _whisper_cache[key]
+    with _whisper_lock:
+        if key in _whisper_cache:
+            return _whisper_cache[key]
 
-    from faster_whisper import WhisperModel
+        acquire_vram_slot("whisper", evict_others=True)
+        from faster_whisper import WhisperModel
 
-    download_root = MODELS_DIR / "faster_whisper"
-    download_root.mkdir(parents=True, exist_ok=True)
+        download_root = MODELS_DIR / "faster_whisper"
+        download_root.mkdir(parents=True, exist_ok=True)
 
-    use_cuda = _detect_cuda_available()
-    device = "cuda" if use_cuda else "cpu"
-    compute_type = "float16" if use_cuda else "int8"
+        use_cuda = _detect_cuda_available()
+        device = "cuda" if use_cuda else "cpu"
+        compute_type = "float16" if use_cuda else "int8"
+        strict_offline = os.environ.get("HF_HUB_OFFLINE", "0") == "1"
 
-    try:
-        model = WhisperModel(
-            model_size,
-            device=device,
-            compute_type=compute_type,
-            download_root=str(download_root),
-        )
-    except Exception:
-        # Fallback cleanly to CPU int8 if CUDA CTranslate2 dll missing
-        model = WhisperModel(
-            model_size,
-            device="cpu",
-            compute_type="int8",
-            download_root=str(download_root),
-        )
+        model = None
+        # Always try strict local cache first so airplane mode works with ZERO sockets!
+        for local_only in ([True] if strict_offline else [True, False]):
+            try:
+                model = WhisperModel(
+                    model_size,
+                    device=device,
+                    compute_type=compute_type,
+                    download_root=str(download_root),
+                    local_files_only=local_only,
+                )
+                break
+            except Exception as exc:
+                if device == "cuda":
+                    try:
+                        model = WhisperModel(
+                            model_size,
+                            device="cpu",
+                            compute_type="int8",
+                            download_root=str(download_root),
+                            local_files_only=local_only,
+                        )
+                        break
+                    except Exception:
+                        pass
+                if local_only and strict_offline:
+                    raise RuntimeError(
+                        f"严格离线模式已开启，但本地未缓存 Faster-Whisper ({model_size}) 模型。"
+                        "请先在「离线/缓存」模型中心下载该模型，或切换为已缓存的模型。"
+                    ) from exc
 
-    _whisper_cache.clear()
-    _whisper_cache[key] = model
-    return model
+        if model is None:
+            raise RuntimeError(f"无法加载 Faster-Whisper ({model_size}) 模型")
+
+        _whisper_cache.clear()
+        _whisper_cache[key] = model
+        return model
+
+
+def _apply_glossary_replacements(text: str, replacements: List[dict]) -> str:
+    out = text
+    for item in replacements:
+        wrong = (item.get("wrong") or "").strip()
+        right = (item.get("right") or "").strip()
+        if wrong and right and wrong in out:
+            out = out.replace(wrong, right)
+    return out
 
 
 def _split_words_into_subtitles(
@@ -63,6 +106,7 @@ def _split_words_into_subtitles(
     raw_words: List[TranscriptWord],
     max_chars: int = 22,
     max_gap: float = 0.75,
+    replacements: Optional[List[dict]] = None,
 ) -> List[SubtitleSegment]:
     """Split word-level timestamps into readable Vlog subtitle chunks."""
     if not raw_words:
@@ -72,12 +116,15 @@ def _split_words_into_subtitles(
     punct_soft = set("，,、：:")
     segments: List[SubtitleSegment] = []
     buf: List[TranscriptWord] = []
+    reps = replacements or []
 
     def flush() -> None:
         if not buf:
             return
         text = "".join(w.word for w in buf).strip()
         text = re.sub(r"\s+", " ", text)
+        if reps:
+            text = _apply_glossary_replacements(text, reps)
         if text:
             segments.append(
                 SubtitleSegment(
@@ -112,53 +159,6 @@ def _split_words_into_subtitles(
     return segments
 
 
-def detect_silence_gaps_from_wav(
-    wav_path: Path,
-    min_silence_sec: float = 0.65,
-    silence_db: float = -36.0,
-) -> List[Tuple[float, float]]:
-    """Detect quiet intervals directly from WAV RMS energy (great even without speech)."""
-    if not wav_path.exists():
-        return []
-    with wave.open(str(wav_path), "rb") as wf:
-        sr = wf.getframerate()
-        ch = wf.getnchannels()
-        sw = wf.getsampwidth()
-        raw = wf.readframes(wf.getnframes())
-
-    if sw != 2 or not raw:
-        return []
-    samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    if ch > 1:
-        samples = samples.reshape(-1, ch).mean(axis=1)
-
-    win_sec = 0.05  # 50ms frame
-    win = max(1, int(sr * win_sec))
-    n_frames = len(samples) // win
-    if n_frames == 0:
-        return []
-    frames = samples[: n_frames * win].reshape(n_frames, win)
-    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
-    db = 20.0 * np.log10(rms)
-    is_quiet = db < silence_db
-
-    gaps: List[Tuple[float, float]] = []
-    start_idx: Optional[int] = None
-    for i, q in enumerate(is_quiet):
-        if q and start_idx is None:
-            start_idx = i
-        elif not q and start_idx is not None:
-            dur = (i - start_idx) * win_sec
-            if dur >= min_silence_sec:
-                gaps.append((round(start_idx * win_sec, 3), round(i * win_sec, 3)))
-            start_idx = None
-    if start_idx is not None:
-        dur = (n_frames - start_idx) * win_sec
-        if dur >= min_silence_sec:
-            gaps.append((round(start_idx * win_sec, 3), round(n_frames * win_sec, 3)))
-    return gaps
-
-
 def transcribe_asset(
     asset: MediaAsset,
     model_size: str = "medium",
@@ -166,12 +166,12 @@ def transcribe_asset(
     detect_silence: bool = True,
     min_silence_sec: float = 0.65,
     progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> List[SubtitleSegment]:
-    """Transcribe asset (preferring separated vocals.wav for much higher Vlog accuracy)."""
+    """Transcribe asset (preferring separated vocals.wav, applying personal glossary replacements)."""
     if not asset.has_audio:
         return []
 
-    # Pro Vlog pipeline: prefer clean separated vocals track when available!
     wav_path: Optional[Path] = None
     used_vocals = False
     if asset.vocals_wav_path and Path(asset.vocals_wav_path).exists():
@@ -193,7 +193,10 @@ def transcribe_asset(
     if progress_cb:
         progress_cb(22, f"正在对 {asset.name} ({src_label}) 进行逐词语音识别...")
 
+    presets = load_user_presets()
+    glossary_reps = presets.get("glossary_replacements") or []
     glossary_prompt = build_whisper_glossary_prompt()
+
     segments_iter, info = model.transcribe(
         str(wav_path),
         language=lang_arg,
@@ -209,6 +212,8 @@ def transcribe_asset(
     total_dur = max(asset.duration, getattr(info, "duration", 0.0) or 1.0)
 
     for seg in segments_iter:
+        if cancel_check and cancel_check():
+            raise RuntimeError("任务已取消")
         if progress_cb:
             pct = 22.0 + min(66.0, (seg.end / total_dur) * 66.0)
             progress_cb(pct, f"识别中 {seg.end:.1f}s / {total_dur:.1f}s ...")
@@ -219,7 +224,7 @@ def transcribe_asset(
                 if txt:
                     all_words.append(
                         TranscriptWord(
-                            word=w.word,
+                            word=_apply_glossary_replacements(w.word, glossary_reps) if glossary_reps else w.word,
                             start=round(float(w.start), 3),
                             end=round(float(w.end), 3),
                             deleted=False,
@@ -227,6 +232,8 @@ def transcribe_asset(
                     )
         else:
             txt = (seg.text or "").strip()
+            if glossary_reps:
+                txt = _apply_glossary_replacements(txt, glossary_reps)
             if txt:
                 speech_subs.append(
                     SubtitleSegment(
@@ -242,9 +249,10 @@ def transcribe_asset(
                 )
 
     if all_words:
-        speech_subs = _split_words_into_subtitles(asset.id, all_words, max_chars=22, max_gap=min_silence_sec)
+        speech_subs = _split_words_into_subtitles(
+            asset.id, all_words, max_chars=22, max_gap=min_silence_sec, replacements=glossary_reps
+        )
 
-    # Insert explicit silence markers ONLY between actual speech segments (never mark pure scenery/ambient clips as silence to delete!)
     final_items: List[SubtitleSegment] = []
     if detect_silence and speech_subs and not getattr(asset, "ambient_protected", False):
         if progress_cb:

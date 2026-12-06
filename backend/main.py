@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
@@ -20,6 +20,8 @@ from config import (
     LUTS_DIR,
     MODELS_DIR,
     PROJECTS_DIR,
+    detect_jianying_draft_dir,
+    find_jianying_executable,
 )
 
 # Ensure FFmpeg/ffprobe folder is first on PATH for third-party libraries (pyJianYingDraft / demucs)
@@ -30,8 +32,8 @@ if _ffmpeg_dir and _ffmpeg_dir not in os.environ.get("PATH", ""):
 from models import (  # noqa: E402
     AddPresetRequest,
     AddSfxRequest,
-    AiConfigUpdateRequest,
-    AiRoughCutRequest,
+    AgentActiveProjectRequest,
+    AgentExecuteRequest,
     AutoHighlightsRequest,
     AutoReframeRequest,
     BeatDetectRequest,
@@ -41,6 +43,8 @@ from models import (  # noqa: E402
     ColorSettings,
     CreateProjectRequest,
     CropSaveImageRequest,
+    DuplicateProjectRequest,
+    ExportBatchSequencesRequest,
     ExportJianyingRequest,
     ExportMp4Request,
     ExtractAudioRequest,
@@ -49,22 +53,35 @@ from models import (  # noqa: E402
     GlossaryUpdateRequest,
     ImportLocalPathsRequest,
     MediaAsset,
+    ModelManageRequest,
     PortraitMattingRequest,
+    PrivacyBlurRequest,
     ProjectState,
+    RebuildProxiesRequest,
     RelinkAssetRequest,
+    RestoreBackupRequest,
     ReverseClipRequest,
     SaveCoverRequest,
     SeparateRequest,
     StabilizeClipRequest,
     StickerClip,
+    StrictOfflineRequest,
     SubjectTrackRequest,
     TextOverlay,
     TimelineClip,
     TranscribeRequest,
     TranslateSubtitlesRequest,
     TtsRequest,
+    UpdateAssetRequest,
     VisualSearchRequest,
     VoiceoverClip,
+)
+from services.agent_bridge import (  # noqa: E402
+    build_agent_context,
+    execute_agent_request,
+    get_action_logs,
+    get_agent_bridge_info,
+    set_active_project_id,
 )
 from services.audio_fx import (  # noqa: E402
     SFX_DIR,
@@ -72,33 +89,8 @@ from services.audio_fx import (  # noqa: E402
     ensure_builtin_sfx_library,
 )
 from services.jianying_export import export_to_jianying_draft  # noqa: E402
+from services.lut_manager import delete_lut, ensure_builtin_luts, get_lut_path, list_luts  # noqa: E402
 from services.matting import run_portrait_matting  # noqa: E402
-from services.presets import (  # noqa: E402
-    add_color_preset,
-    add_overlay_preset,
-    add_subtitle_preset,
-    delete_preset,
-    load_user_presets,
-    update_glossary,
-)
-from services.smart_script import detect_ng_retakes, generate_vlog_chapters  # noqa: E402
-from services.svip_ai import (  # noqa: E402
-    compute_shot_color_match,
-    get_offline_models_status,
-    list_local_tts_voices,
-    reverse_clip_video,
-    stabilize_clip_video,
-    synthesize_local_tts_wav,
-    translate_subtitles_offline,
-)
-from services.vision_ai import (  # noqa: E402
-    analyze_highlight_shots,
-    auto_reframe_clip,
-    index_project_visuals,
-    search_project_visuals,
-    track_subject_in_clip,
-)
-from services.lut_manager import ensure_builtin_luts, get_lut_path, list_luts  # noqa: E402
 from services.media import (  # noqa: E402
     IMAGE_EXTS,
     check_nvenc_support,
@@ -114,29 +106,76 @@ from services.media import (  # noqa: E402
     save_cropped_image_file,
     write_srt_file,
 )
+from services.overlay_renderer import enumerate_local_fonts  # noqa: E402
+from services.presets import (  # noqa: E402
+    add_color_preset,
+    add_overlay_preset,
+    add_subtitle_preset,
+    delete_preset,
+    load_user_presets,
+    update_glossary,
+)
 from services.separator import separate_asset_audio  # noqa: E402
+from services.smart_script import detect_ng_retakes, generate_vlog_chapters  # noqa: E402
 from services.storage import (  # noqa: E402
+    clip_effective_duration,
     create_project,
     delete_project,
+    duplicate_project,
+    list_project_backups,
     list_projects,
     load_project,
     map_subtitles_to_timeline,
+    mutate_project,
     project_dir,
     recompute_v1_timeline,
     restore_project_backup,
     save_project,
 )
-from services.tasks import task_manager  # noqa: E402
+from services.svip_ai import (  # noqa: E402
+    compute_shot_color_match,
+    delete_offline_model,
+    download_offline_model,
+    get_offline_models_status,
+    get_strict_offline_mode,
+    list_local_tts_voices,
+    reverse_clip_video,
+    set_strict_offline_mode,
+    stabilize_clip_video,
+    synthesize_local_tts_wav,
+    translate_subtitles_offline,
+)
+from services.tasks import TaskCancelledError, task_manager  # noqa: E402
 from services.transcriber import transcribe_asset  # noqa: E402
+from services.vision_ai import (  # noqa: E402
+    analyze_highlight_shots,
+    auto_reframe_clip,
+    index_project_visuals,
+    render_privacy_blur_video,
+    search_project_visuals,
+    track_subject_in_clip,
+)
+from services.vram_manager import get_vram_status, unload_all_vram_models  # noqa: E402
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".m4v", ".avi", ".webm", ".mts", ".m2ts"}
+AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".wma"}
 MEDIA_EXTS = VIDEO_EXTS | IMAGE_EXTS
+_SKIP_SCAN_DIRS = {".git", "__pycache__", "node_modules", "$recycle.bin", "system volume information"}
 
-app = FastAPI(title="VlogCut Studio Backend", version="1.0.0")
+app = FastAPI(title="VlogCut Studio Backend", version="1.2.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "http://127.0.0.1:8765",
+        "http://localhost:8765",
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+        "tauri://localhost",
+    ],
+    allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$|^tauri://localhost$|^https?://tauri\.localhost$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -147,6 +186,8 @@ app.add_middleware(
 async def _startup() -> None:
     task_manager.bind_loop(asyncio.get_running_loop())
     ensure_builtin_luts()
+    # Apply persisted strict-offline preference before any AI model load
+    get_strict_offline_mode()
 
 
 def _detect_gpu_info() -> tuple[str, bool]:
@@ -160,6 +201,11 @@ def _detect_gpu_info() -> tuple[str, bool]:
     return "CPU 模式（等待 PyTorch CUDA 就绪）", False
 
 
+@app.get("/api/system/health")
+def api_system_health():
+    return {"ok": True, "version": "1.2.0"}
+
+
 @app.get("/api/system/info")
 def get_system_info():
     gpu_name, cuda_ok = _detect_gpu_info()
@@ -170,10 +216,43 @@ def get_system_info():
         "nvenc_h264": nvenc.get("h264_nvenc", False),
         "nvenc_hevc": nvenc.get("hevc_nvenc", False),
         "ffmpeg_ok": Path(FFMPEG_BIN).exists() or shutil.which("ffmpeg") is not None,
-        "jianying_draft_dir": DEFAULT_JIANYING_DRAFT_DIR,
+        "jianying_draft_dir": detect_jianying_draft_dir(),
         "luts_dir": str(LUTS_DIR),
         "projects_dir": str(PROJECTS_DIR),
+        "models_dir": str(MODELS_DIR),
+        "strict_offline": get_strict_offline_mode(),
+        "vram": get_vram_status(),
     }
+
+
+@app.get("/api/system/fonts")
+def api_list_system_fonts():
+    return {"fonts": enumerate_local_fonts()}
+
+
+@app.get("/api/system/vram")
+def api_get_vram_status():
+    return get_vram_status()
+
+
+@app.post("/api/system/vram/unload")
+def api_unload_vram():
+    unloaded = unload_all_vram_models()
+    return {"ok": True, "unloaded": unloaded, "vram": get_vram_status()}
+
+
+@app.post("/api/system/launch-jianying")
+def api_launch_jianying():
+    import subprocess
+
+    exe = find_jianying_executable()
+    if not exe:
+        raise HTTPException(status_code=404, detail="未在本机检测到剪映专业版 (JianyingPro.exe)，请手动打开剪映查看草稿")
+    try:
+        subprocess.Popen([exe], close_fds=True)
+        return {"ok": True, "path": exe, "message": "已启动剪映专业版，请在草稿箱中打开刚导入的草稿"}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"启动剪映失败: {exc}")
 
 
 # ---------------- LUT Endpoints ---------------- #
@@ -196,6 +275,17 @@ async def api_upload_lut(file: UploadFile = File(...)):
     raise HTTPException(status_code=500, detail="LUT 保存失败")
 
 
+@app.delete("/api/luts/{lut_id}")
+def api_delete_lut(lut_id: str):
+    try:
+        delete_lut(lut_id)
+        return {"ok": True, "luts": list_luts()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
 @app.get("/api/luts/{lut_id}/raw")
 def api_get_lut_raw(lut_id: str):
     path = get_lut_path(lut_id)
@@ -215,10 +305,37 @@ def api_create_project(req: CreateProjectRequest):
     return create_project(req.name, req.aspect_ratio)
 
 
+@app.post("/api/projects/{project_id}/duplicate")
+def api_duplicate_project(project_id: str, req: DuplicateProjectRequest):
+    try:
+        return duplicate_project(project_id, new_name=req.new_name)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"复制工程失败: {exc}")
+
+
+@app.get("/api/projects/{project_id}/backups")
+def api_list_project_backups(project_id: str):
+    load_project(project_id)
+    return {"backups": list_project_backups(project_id)}
+
+
+@app.post("/api/projects/{project_id}/backups/restore")
+def api_restore_project_backup_file(project_id: str, req: RestoreBackupRequest):
+    try:
+        proj = restore_project_backup(project_id, filename=req.filename)
+        return {"project": proj}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
 @app.get("/api/projects/{project_id}")
 def api_get_project(project_id: str):
     try:
-        return load_project(project_id)
+        proj = load_project(project_id)
+        set_active_project_id(project_id)
+        return proj
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
@@ -227,6 +344,7 @@ def api_get_project(project_id: str):
 def api_save_project(project_id: str, project: ProjectState):
     if project.id != project_id:
         raise HTTPException(status_code=400, detail="工程 ID 不匹配")
+    set_active_project_id(project_id)
     return save_project(project)
 
 
@@ -234,6 +352,144 @@ def api_save_project(project_id: str, project: ProjectState):
 def api_delete_project(project_id: str):
     delete_project(project_id)
     return {"ok": True}
+
+
+# ---------------- Asset CRUD & Proxy Rebuild ---------------- #
+def _submit_proxy_task(project_id: str, asset_id: str, asset_name: str):
+    def _job(cb, task_id):
+        proj = load_project(project_id)
+        target = next((x for x in proj.assets if x.id == asset_id), None)
+        if not target:
+            return None
+        try:
+            updated = generate_proxy_and_assets(
+                project_id,
+                target,
+                progress_cb=cb,
+                proc_cb=lambda p: task_manager.register_process(task_id, p),
+                cancel_check=lambda: task_manager.is_cancelled(task_id),
+            )
+
+            def _apply_done(p: ProjectState):
+                for i, x in enumerate(p.assets):
+                    if x.id == asset_id:
+                        # Preserve user metadata edits (name/folder/tag/ambient_protected) made while proxy ran
+                        updated.name = x.name
+                        updated.folder = x.folder
+                        updated.tag = x.tag
+                        updated.ambient_protected = x.ambient_protected
+                        p.assets[i] = updated
+                        break
+
+            mutate_project(project_id, _apply_done)
+            return {"asset_id": asset_id, "proxy_url": updated.proxy_url}
+        except TaskCancelledError:
+            def _mark_pending(p: ProjectState):
+                for x in p.assets:
+                    if x.id == asset_id:
+                        x.proxy_status = "pending"
+
+            mutate_project(project_id, _mark_pending)
+            raise
+        except Exception:
+            def _mark_err(p: ProjectState):
+                for x in p.assets:
+                    if x.id == asset_id:
+                        x.proxy_status = "error"
+
+            mutate_project(project_id, _mark_err)
+            raise
+
+    return task_manager.submit(
+        kind="proxy",
+        project_id=project_id,
+        title=f"预处理: {asset_name}",
+        fn=_job,
+    )
+
+
+@app.delete("/api/projects/{project_id}/assets/{asset_id}")
+def api_delete_asset(project_id: str, asset_id: str):
+    def _mut(p: ProjectState):
+        before = len(p.assets)
+        p.assets = [a for a in p.assets if a.id != asset_id]
+        if len(p.assets) == before:
+            raise FileNotFoundError("素材不存在")
+        # Remove timeline clips referencing this asset (and clean compound children)
+        new_clips = []
+        for c in p.clips:
+            if c.asset_id == asset_id and not c.is_compound:
+                continue
+            if c.is_compound and c.compound_children:
+                kept_children = [ch for ch in c.compound_children if ch.asset_id != asset_id]
+                if not kept_children:
+                    continue
+                c.compound_children = kept_children
+            new_clips.append(c)
+        p.clips = new_clips
+        p.subtitles = [s for s in p.subtitles if s.asset_id != asset_id]
+        recompute_v1_timeline(p.clips, getattr(p, "magnet_enabled", True))
+
+    try:
+        proj, _ = mutate_project(project_id, _mut)
+        return {"project": proj}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.patch("/api/projects/{project_id}/assets/{asset_id}")
+def api_update_asset(project_id: str, asset_id: str, req: UpdateAssetRequest):
+    def _mut(p: ProjectState):
+        target = next((a for a in p.assets if a.id == asset_id), None)
+        if not target:
+            raise FileNotFoundError("素材不存在")
+        if req.name is not None and req.name.strip():
+            target.name = req.name.strip()
+        if req.folder is not None:
+            target.folder = req.folder.strip()
+        if req.tag is not None:
+            target.tag = req.tag.strip()
+        if req.ambient_protected is not None:
+            target.ambient_protected = bool(req.ambient_protected)
+        if req.creation_time is not None:
+            target.creation_time = req.creation_time.strip()
+        if req.device_type is not None:
+            target.device_type = req.device_type  # type: ignore[assignment]
+            if req.device_type in p.device_lut_rules:
+                target.default_lut_id = p.device_lut_rules.get(req.device_type)
+        return target
+
+    try:
+        proj, asset = mutate_project(project_id, _mut)
+        return {"project": proj, "asset": asset}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/api/projects/{project_id}/assets/rebuild-proxies")
+def api_rebuild_proxies(project_id: str, req: RebuildProxiesRequest):
+    to_rebuild: List[tuple[str, str]] = []
+
+    def _mut(p: ProjectState):
+        id_filter = set(req.asset_ids) if req.asset_ids else None
+        for a in p.assets:
+            if id_filter is not None and a.id not in id_filter:
+                continue
+            proxy_missing = True
+            if a.proxy_path and Path(a.proxy_path).exists():
+                proxy_missing = False
+            if a.media_type == "image" and a.thumbnail_url:
+                thumb_p = project_dir(project_id) / "thumbs" / Path(a.thumbnail_url).name
+                if thumb_p.exists():
+                    proxy_missing = False
+            if req.force or proxy_missing or a.proxy_status != "done":
+                if Path(a.source_path).exists():
+                    a.proxy_status = "running"
+                    to_rebuild.append((a.id, a.name))
+
+    proj, _ = mutate_project(project_id, _mut)
+    tasks = [_submit_proxy_task(project_id, aid, name) for aid, name in to_rebuild]
+    return {"project": proj, "tasks": tasks, "rebuilt": len(tasks)}
 
 
 # ---------------- Media Files Serving (Range Supported) ---------------- #
@@ -266,11 +522,14 @@ def api_serve_asset_image(project_id: str, asset_id: str):
 
 @app.post("/api/projects/{project_id}/assets/{asset_id}/crop-save")
 def api_crop_save_image_asset(project_id: str, asset_id: str, req: CropSaveImageRequest):
-    """Permanently crop a photo asset (e.g. 4:3 -> 16:9) and add it as a new project image asset."""
+    """Permanently crop a photo asset (e.g. 4:3 -> 16:9) and optionally replace the target clip."""
+    from models import CropSettings
+
     project = load_project(project_id)
     asset = next((a for a in project.assets if a.id == asset_id), None)
     if not asset:
         raise HTTPException(status_code=404, detail="图片素材不存在")
+    label = (req.ratio or req.ratio_label or "crop").replace(":", "x")
     out_p = save_cropped_image_file(
         project_id,
         asset,
@@ -280,123 +539,128 @@ def api_crop_save_image_asset(project_id: str, asset_id: str, req: CropSaveImage
         right=req.right,
         rotation=req.rotation,
         flip_horizontal=req.flip_horizontal,
-        ratio_label=req.ratio_label,
+        ratio_label=label,
     )
-    project, tasks = _register_media_files(project, [out_p], auto_add_to_timeline=False, sort_by_creation_time=False)
-    new_asset = project.assets[-1] if project.assets else None
+    project, tasks, created_assets = _register_media_files(
+        project_id, [out_p], auto_add_to_timeline=False, sort_by_creation_time=False
+    )
+    new_asset = created_assets[-1] if created_assets else (project.assets[-1] if project.assets else None)
+    if new_asset and req.replace_clip_id:
+        def _replace(p: ProjectState):
+            for c in p.clips:
+                if c.id == req.replace_clip_id:
+                    c.asset_id = new_asset.id
+                    c.transform.crop = CropSettings()
+                    c.transform.rotation = 0.0
+                    c.transform.flip_horizontal = False
+                    break
+
+        project, _ = mutate_project(project_id, _replace)
     return {"project": project, "asset": new_asset, "tasks": tasks}
 
 
 # ---------------- Media Import & Proxy Generation ---------------- #
+def _iter_media_files_recursive(root: Path) -> List[Path]:
+    found: List[Path] = []
+
+    def _walk(d: Path) -> None:
+        try:
+            entries = sorted(d.iterdir(), key=lambda x: x.name.lower())
+        except Exception:
+            return
+        for child in entries:
+            name_low = child.name.lower()
+            if child.is_dir():
+                if name_low.startswith(".") or name_low in _SKIP_SCAN_DIRS:
+                    continue
+                _walk(child)
+            elif child.is_file() and child.suffix.lower() in MEDIA_EXTS:
+                found.append(child)
+
+    _walk(root)
+    return found
+
+
 def _register_media_files(
-    project: ProjectState,
+    project_id: str,
     file_paths: List[Path],
     auto_add_to_timeline: bool = True,
     sort_by_creation_time: bool = True,
 ):
-    new_assets: List[MediaAsset] = []
+    probed: List[tuple[Path, Dict]] = []
     for p in file_paths:
         if not p.exists() or not p.is_file():
             continue
-        meta = probe_media(p)
-        aid = f"asset_{uuid.uuid4().hex[:8]}"
-        dev_type = meta["device_type"]
-        default_lut = project.device_lut_rules.get(dev_type)
-        is_img_asset = meta.get("media_type", "video") == "image"
-        asset = MediaAsset(
-            id=aid,
-            name=p.name,
-            source_path=str(p.resolve()),
-            image_url=f"/api/projects/{project.id}/assets/{aid}/image" if is_img_asset else None,
-            duration=meta["duration"],
-            width=meta["width"],
-            height=meta["height"],
-            fps=meta["fps"],
-            codec=meta["codec"],
-            pix_fmt=meta["pix_fmt"],
-            bit_depth=meta["bit_depth"],
-            device_type=dev_type,
-            device_label=meta["device_label"],
-            creation_time=meta["creation_time"],
-            has_audio=meta["has_audio"],
-            media_type=meta.get("media_type", "video"),
-            default_lut_id=default_lut,
-            proxy_status="running",
-        )
-        new_assets.append(asset)
+        probed.append((p, probe_media(p)))
 
-    if sort_by_creation_time:
-        new_assets.sort(key=lambda a: (a.creation_time or "", a.name.lower()))
+    created_assets: List[MediaAsset] = []
 
-    project.assets.extend(new_assets)
-
-    if auto_add_to_timeline:
-        for asset in new_assets:
-            default_end = 4.0 if asset.media_type == "image" else max(0.5, asset.duration)
-            clip = TimelineClip(
-                id=f"clip_{uuid.uuid4().hex[:8]}",
-                asset_id=asset.id,
-                track="V1",
-                source_start=0.0,
-                source_end=default_end,
-                timeline_start=0.0,
-                speed=1.0,
-                color=ColorSettings(
-                    lut_id=asset.default_lut_id,
-                    lut_enabled=bool(asset.default_lut_id),
-                    lut_intensity=1.0,
-                ),
+    def _mut(project: ProjectState):
+        batch: List[tuple[MediaAsset, str]] = []
+        for p, meta in probed:
+            aid = f"asset_{uuid.uuid4().hex[:8]}"
+            dev_type = meta["device_type"]
+            default_lut = project.device_lut_rules.get(dev_type)
+            is_img_asset = meta.get("media_type", "video") == "image"
+            asset = MediaAsset(
+                id=aid,
+                name=p.name,
+                source_path=str(p.resolve()),
+                image_url=f"/api/projects/{project.id}/assets/{aid}/image" if is_img_asset else None,
+                duration=meta["duration"],
+                width=meta["width"],
+                height=meta["height"],
+                fps=meta["fps"],
+                codec=meta["codec"],
+                pix_fmt=meta["pix_fmt"],
+                bit_depth=meta["bit_depth"],
+                device_type=dev_type,
+                device_label=meta["device_label"],
+                creation_time=meta["creation_time"],
+                has_audio=meta["has_audio"],
+                media_type=meta.get("media_type", "video"),
+                default_lut_id=default_lut,
+                proxy_status="running",
             )
-            project.clips.append(clip)
+            batch.append((asset, str(meta.get("hdr_tone_map") or "none")))
 
-    recompute_v1_timeline(project.clips)
-    save_project(project)
+        if sort_by_creation_time:
+            batch.sort(key=lambda pair: (pair[0].creation_time or "", pair[0].name.lower()))
 
-    # Launch background proxy + thumbnail + filmstrip + waveform tasks
-    tasks = []
-    for asset in new_assets:
-        asset_id = asset.id
-        project_id = project.id
+        for asset, _ in batch:
+            project.assets.append(asset)
+            created_assets.append(asset)
 
-        def _make_job(pid: str, aid: str):
-            def _job(cb):
-                proj = load_project(pid)
-                target = next((x for x in proj.assets if x.id == aid), None)
-                if not target:
-                    return None
-                try:
-                    updated = generate_proxy_and_assets(pid, target, progress_cb=cb)
-                    proj_latest = load_project(pid)
-                    for i, x in enumerate(proj_latest.assets):
-                        if x.id == aid:
-                            proj_latest.assets[i] = updated
-                            break
-                    save_project(proj_latest)
-                    return {"asset_id": aid, "proxy_url": updated.proxy_url}
-                except Exception:
-                    proj_err = load_project(pid)
-                    for x in proj_err.assets:
-                        if x.id == aid:
-                            x.proxy_status = "error"
-                    save_project(proj_err)
-                    raise
+        if auto_add_to_timeline:
+            for asset, hdr_tm in batch:
+                default_end = 4.0 if asset.media_type == "image" else max(0.5, asset.duration)
+                clip = TimelineClip(
+                    id=f"clip_{uuid.uuid4().hex[:8]}",
+                    asset_id=asset.id,
+                    track="V1",
+                    source_start=0.0,
+                    source_end=default_end,
+                    timeline_start=0.0,
+                    speed=1.0,
+                    color=ColorSettings(
+                        lut_id=asset.default_lut_id,
+                        lut_enabled=bool(asset.default_lut_id),
+                        lut_intensity=1.0,
+                        hdr_tone_map=hdr_tm if hdr_tm in ("none", "hlg_to_709", "pq_to_709") else "none",  # type: ignore[arg-type]
+                    ),
+                )
+                project.clips.append(clip)
 
-            return _job
+        recompute_v1_timeline(project.clips, getattr(project, "magnet_enabled", True))
 
-        t = task_manager.submit(
-            kind="proxy",
-            project_id=project_id,
-            title=f"预处理: {asset.name}",
-            fn=_make_job(project_id, asset_id),
-        )
-        tasks.append(t)
-
-    return project, tasks
+    project, _ = mutate_project(project_id, _mut)
+    tasks = [_submit_proxy_task(project_id, a.id, a.name) for a in created_assets]
+    return project, tasks, created_assets
 
 
 @app.post("/api/projects/{project_id}/media/upload")
 async def api_upload_media(project_id: str, files: List[UploadFile] = File(...)):
-    project = load_project(project_id)
+    load_project(project_id)
     media_dir = project_dir(project_id) / "media"
     media_dir.mkdir(parents=True, exist_ok=True)
     saved_paths: List[Path] = []
@@ -416,30 +680,40 @@ async def api_upload_media(project_id: str, files: List[UploadFile] = File(...))
     if not saved_paths:
         raise HTTPException(status_code=400, detail="未接收到有效视频文件")
 
-    project, tasks = _register_media_files(project, saved_paths, True, True)
+    project, tasks, _ = await asyncio.to_thread(_register_media_files, project_id, saved_paths, True, True)
     return {"project": project, "tasks": tasks}
 
 
 @app.post("/api/projects/{project_id}/media/import-paths")
-def api_import_local_paths(project_id: str, req: ImportLocalPathsRequest):
-    project = load_project(project_id)
+async def api_import_local_paths(project_id: str, req: ImportLocalPathsRequest):
+    load_project(project_id)
     resolved: List[Path] = []
+    seen: set[str] = set()
     for raw in req.paths:
         p = Path(raw.strip().strip('"').strip("'"))
         if not p.exists():
             continue
         if p.is_file() and p.suffix.lower() in MEDIA_EXTS:
-            resolved.append(p)
+            key = str(p.resolve()).lower()
+            if key not in seen:
+                seen.add(key)
+                resolved.append(p)
         elif p.is_dir():
-            for child in sorted(p.iterdir()):
-                if child.is_file() and child.suffix.lower() in MEDIA_EXTS:
+            for child in _iter_media_files_recursive(p):
+                key = str(child.resolve()).lower()
+                if key not in seen:
+                    seen.add(key)
                     resolved.append(child)
 
     if not resolved:
-        raise HTTPException(status_code=400, detail="未在指定路径找到受支持的视频或图片文件 (.mp4/.mov/.jpg/.png)")
+        raise HTTPException(status_code=400, detail="未在指定路径或子文件夹找到受支持的视频或图片文件 (.mp4/.mov/.jpg/.png)")
 
-    project, tasks = _register_media_files(
-        project, resolved, req.auto_add_to_timeline, req.sort_by_creation_time
+    project, tasks, _ = await asyncio.to_thread(
+        _register_media_files,
+        project_id,
+        resolved,
+        req.auto_add_to_timeline,
+        req.sort_by_creation_time,
     )
     return {"project": project, "tasks": tasks}
 
@@ -451,7 +725,7 @@ async def api_upload_bgm(
     track_index: int = Form(0),
     timeline_start: float = Form(0.0),
 ):
-    project = load_project(project_id)
+    load_project(project_id)
     if not file.filename:
         raise HTTPException(status_code=400, detail="请选择音频文件")
     audio_dir = project_dir(project_id) / "audio"
@@ -460,10 +734,10 @@ async def api_upload_bgm(
     safe_name = f"bgm_{uid}_{Path(file.filename).name}"
     dest = audio_dir / safe_name
     dest.write_bytes(await file.read())
-    dur = probe_audio_duration(dest)
+    dur = await asyncio.to_thread(probe_audio_duration, dest)
     wf_json = audio_dir / f"bgm_{uid}_wf.json"
     wf_url = None
-    if compute_audio_waveform_json(dest, wf_json, dur):
+    if await asyncio.to_thread(compute_audio_waveform_json, dest, wf_json, dur):
         wf_url = f"/api/projects/{project_id}/files/audio/{wf_json.name}"
     ti = max(0, min(7, int(track_index)))
     bgm = BgmClip(
@@ -479,14 +753,17 @@ async def api_upload_bgm(
         kind="bgm",
         waveform_url=wf_url,
     )
-    project.audio_track_count = max(project.audio_track_count, ti + 1)
-    project.bgm_clips.append(bgm)
-    save_project(project)
+
+    def _mut(p: ProjectState):
+        p.audio_track_count = max(p.audio_track_count, ti + 1)
+        p.bgm_clips.append(bgm)
+
+    project, _ = mutate_project(project_id, _mut)
     return {"project": project}
 
 
 @app.post("/api/projects/{project_id}/clips/{clip_id}/extract-audio")
-def api_extract_clip_audio(project_id: str, clip_id: str, req: ExtractAudioRequest):
+async def api_extract_clip_audio(project_id: str, clip_id: str, req: ExtractAudioRequest):
     """Jianying-style 分离音频: extract clip audio onto an independent audio track & mute video clip audio."""
     project = load_project(project_id)
     clip = next((c for c in project.clips if c.id == clip_id), None)
@@ -495,8 +772,9 @@ def api_extract_clip_audio(project_id: str, clip_id: str, req: ExtractAudioReque
     asset = next((a for a in project.assets if a.id == clip.asset_id), None)
     if not asset or not asset.has_audio:
         raise HTTPException(status_code=400, detail="该素材没有音轨")
-    out_wav, dur, wf_url = extract_clip_audio_to_wav(project_id, asset, clip, kind=req.kind)
-    # Pick a clean audio track slot
+    out_wav, dur, wf_url = await asyncio.to_thread(
+        extract_clip_audio_to_wav, project_id, asset, clip, req.kind
+    )
     ti = max(0, min(7, int(req.track_index)))
     kind_label = {"original": "分离音频", "vocals": "分离人声", "background": "分离背景音"}.get(req.kind, "分离音频")
     extracted = BgmClip(
@@ -516,12 +794,17 @@ def api_extract_clip_audio(project_id: str, clip_id: str, req: ExtractAudioReque
         kind="extracted",
         waveform_url=wf_url,
     )
-    # Mute embedded audio on the source clip so there's zero double-audio!
-    clip.audio.vocals_volume = 0.0
-    clip.audio.background_volume = 0.0
-    project.audio_track_count = max(project.audio_track_count, ti + 1)
-    project.bgm_clips.append(extracted)
-    save_project(project)
+
+    def _mut(p: ProjectState):
+        for c in p.clips:
+            if c.id == clip_id:
+                c.audio.vocals_volume = 0.0
+                c.audio.background_volume = 0.0
+                break
+        p.audio_track_count = max(p.audio_track_count, ti + 1)
+        p.bgm_clips.append(extracted)
+
+    project, _ = mutate_project(project_id, _mut)
     return {"project": project, "audio_clip": extracted}
 
 
@@ -532,7 +815,7 @@ async def api_upload_voiceover(
     timeline_start: float = Form(0.0),
     name: str = Form("后期旁白"),
 ):
-    project = load_project(project_id)
+    load_project(project_id)
     audio_dir = project_dir(project_id) / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
     uid = uuid.uuid4().hex[:6]
@@ -540,89 +823,99 @@ async def api_upload_voiceover(
     dst_wav = audio_dir / f"vo_{uid}.wav"
     raw_tmp.write_bytes(await file.read())
     try:
-        dur = convert_voiceover_to_wav(raw_tmp, dst_wav)
+        dur = await asyncio.to_thread(convert_voiceover_to_wav, raw_tmp, dst_wav)
     finally:
         try:
             raw_tmp.unlink()
         except Exception:
             pass
-    vo = VoiceoverClip(
-        id=f"vo_{uid}",
-        name=name or f"旁白 {len(project.voiceover_clips) + 1}",
-        file_path=str(dst_wav),
-        audio_url=f"/api/projects/{project_id}/files/audio/{dst_wav.name}",
-        duration=dur,
-        timeline_start=max(0.0, float(timeline_start)),
-        volume=1.15,
-    )
-    project.voiceover_clips.append(vo)
-    save_project(project)
+
+    def _mut(p: ProjectState):
+        vo = VoiceoverClip(
+            id=f"vo_{uid}",
+            name=name or f"旁白 {len(p.voiceover_clips) + 1}",
+            file_path=str(dst_wav),
+            audio_url=f"/api/projects/{project_id}/files/audio/{dst_wav.name}",
+            duration=dur,
+            timeline_start=max(0.0, float(timeline_start)),
+            volume=1.15,
+        )
+        p.voiceover_clips.append(vo)
+        return vo
+
+    project, vo = mutate_project(project_id, _mut)
     return {"project": project, "voiceover": vo}
 
 
 @app.post("/api/projects/{project_id}/media/freeze-frame")
-def api_freeze_frame(project_id: str, req: FreezeFrameRequest):
+async def api_freeze_frame(project_id: str, req: FreezeFrameRequest):
     project = load_project(project_id)
-    clip_idx = next((i for i, c in enumerate(project.clips) if c.id == req.clip_id), None)
-    if clip_idx is None:
+    src_clip = next((c for c in project.clips if c.id == req.clip_id), None)
+    if not src_clip:
         raise HTTPException(status_code=404, detail="未找到目标片段")
-    src_clip = project.clips[clip_idx]
     src_asset = next((a for a in project.assets if a.id == src_clip.asset_id), None)
     if not src_asset:
         raise HTTPException(status_code=404, detail="未找到关联素材")
 
-    freeze_mp4 = create_freeze_frame_video(project_id, src_asset, req.source_time, req.duration)
-    meta = probe_media(freeze_mp4)
-    aid = f"asset_{uuid.uuid4().hex[:8]}"
-    new_asset = MediaAsset(
-        id=aid,
-        name=freeze_mp4.name,
-        source_path=str(freeze_mp4.resolve()),
-        duration=meta["duration"],
-        width=meta["width"],
-        height=meta["height"],
-        fps=meta["fps"],
-        codec=meta["codec"],
-        pix_fmt=meta["pix_fmt"],
-        bit_depth=meta["bit_depth"],
-        device_type=src_asset.device_type,
-        device_label="定格画面",
-        creation_time=meta["creation_time"],
-        has_audio=False,
-        default_lut_id=src_clip.color.lut_id,
-        proxy_status="running",
-    )
-    new_asset = generate_proxy_and_assets(project_id, new_asset)
-    project.assets.append(new_asset)
-
-    # Split src_clip at req.source_time and insert the freeze clip in between!
-    freeze_clip = TimelineClip(
-        id=f"clip_{uuid.uuid4().hex[:8]}",
-        asset_id=new_asset.id,
-        track=src_clip.track,
-        source_start=0.0,
-        source_end=new_asset.duration,
-        timeline_start=src_clip.timeline_start,
-        speed=1.0,
-        color=src_clip.color.model_copy(),
-        transform=src_clip.transform.model_copy(),
-    )
-
-    cut_t = max(src_clip.source_start, min(src_clip.source_end, req.source_time))
-    new_clips = list(project.clips)
-    if cut_t - src_clip.source_start >= 0.08 and src_clip.source_end - cut_t >= 0.08:
-        left_c = src_clip.model_copy(update={"source_end": round(cut_t, 3)})
-        right_c = src_clip.model_copy(
-            update={"id": f"clip_{uuid.uuid4().hex[:8]}", "source_start": round(cut_t, 3)}
+    def _build_freeze():
+        freeze_mp4 = create_freeze_frame_video(project_id, src_asset, req.source_time, req.duration)
+        meta = probe_media(freeze_mp4)
+        aid = f"asset_{uuid.uuid4().hex[:8]}"
+        new_asset = MediaAsset(
+            id=aid,
+            name=freeze_mp4.name,
+            source_path=str(freeze_mp4.resolve()),
+            duration=meta["duration"],
+            width=meta["width"],
+            height=meta["height"],
+            fps=meta["fps"],
+            codec=meta["codec"],
+            pix_fmt=meta["pix_fmt"],
+            bit_depth=meta["bit_depth"],
+            device_type=src_asset.device_type,
+            device_label="定格画面",
+            creation_time=meta["creation_time"],
+            has_audio=False,
+            default_lut_id=src_clip.color.lut_id,
+            proxy_status="running",
         )
-        new_clips[clip_idx : clip_idx + 1] = [left_c, freeze_clip, right_c]
-    else:
-        new_clips.insert(clip_idx + 1, freeze_clip)
+        return generate_proxy_and_assets(project_id, new_asset)
 
-    project.clips = new_clips
-    recompute_v1_timeline(project.clips)
-    save_project(project)
-    return {"project": project, "freeze_clip_id": freeze_clip.id}
+    new_asset = await asyncio.to_thread(_build_freeze)
+
+    def _mut(p: ProjectState):
+        p.assets.append(new_asset)
+        clip_idx = next((i for i, c in enumerate(p.clips) if c.id == req.clip_id), None)
+        if clip_idx is None:
+            raise ValueError("未找到目标片段")
+        cur_clip = p.clips[clip_idx]
+        freeze_clip = TimelineClip(
+            id=f"clip_{uuid.uuid4().hex[:8]}",
+            asset_id=new_asset.id,
+            track=cur_clip.track,
+            source_start=0.0,
+            source_end=new_asset.duration,
+            timeline_start=cur_clip.timeline_start,
+            speed=1.0,
+            color=cur_clip.color.model_copy(),
+            transform=cur_clip.transform.model_copy(),
+        )
+        cut_t = max(cur_clip.source_start, min(cur_clip.source_end, req.source_time))
+        new_clips = list(p.clips)
+        if cut_t - cur_clip.source_start >= 0.08 and cur_clip.source_end - cut_t >= 0.08:
+            left_c = cur_clip.model_copy(update={"source_end": round(cut_t, 3)})
+            right_c = cur_clip.model_copy(
+                update={"id": f"clip_{uuid.uuid4().hex[:8]}", "source_start": round(cut_t, 3)}
+            )
+            new_clips[clip_idx : clip_idx + 1] = [left_c, freeze_clip, right_c]
+        else:
+            new_clips.insert(clip_idx + 1, freeze_clip)
+        p.clips = new_clips
+        recompute_v1_timeline(p.clips, getattr(p, "magnet_enabled", True))
+        return freeze_clip.id
+
+    project, freeze_clip_id = mutate_project(project_id, _mut)
+    return {"project": project, "freeze_clip_id": freeze_clip_id}
 
 
 @app.post("/api/luts/import-paths")
@@ -638,10 +931,44 @@ def api_import_lut_paths(req: ImportLocalPathsRequest):
     return {"imported": copied, "luts": list_luts()}
 
 
-# ---------------- 100% Local Offline AI Endpoints: TTS, Translation, Stabilize, Reverse & Color Match ---------------- #
+# ---------------- 100% Local Offline AI Endpoints: Model Hub, TTS, Translation, Stabilize, Reverse & Color Match ---------------- #
 @app.get("/api/models/offline-status")
 def api_offline_models_status():
     return get_offline_models_status()
+
+
+@app.post("/api/models/strict-offline")
+def api_set_strict_offline(req: StrictOfflineRequest):
+    enabled = set_strict_offline_mode(req.enabled)
+    return {"strict_offline": enabled, "status": get_offline_models_status()}
+
+
+@app.post("/api/models/download")
+def api_download_offline_model(req: ModelManageRequest):
+    def _job(cb, task_id):
+        return download_offline_model(
+            req.model_key,
+            progress_cb=cb,
+            cancel_check=lambda: task_manager.is_cancelled(task_id),
+        )
+
+    return task_manager.submit(
+        kind="ai_model",
+        project_id="__global__",
+        title=f"下载本地模型: {req.model_key}",
+        fn=_job,
+    )
+
+
+@app.post("/api/models/delete")
+async def api_delete_offline_model(req: ModelManageRequest):
+    try:
+        res = await asyncio.to_thread(delete_offline_model, req.model_key)
+        return {"result": res, "status": get_offline_models_status()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"删除模型缓存失败: {exc}")
 
 
 @app.get("/api/tts/voices")
@@ -653,7 +980,7 @@ def api_list_tts_voices():
 async def api_generate_tts(project_id: str, req: TtsRequest):
     if not req.text.strip():
         raise HTTPException(status_code=400, detail="请输入需要朗读的旁白文案")
-    project = load_project(project_id)
+    load_project(project_id)
     audio_dir = project_dir(project_id) / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
     uid = uuid.uuid4().hex[:6]
@@ -673,8 +1000,11 @@ async def api_generate_tts(project_id: str, req: TtsRequest):
         timeline_start=max(0.0, float(req.timeline_start)),
         volume=1.1,
     )
-    project.voiceover_clips.append(vo)
-    save_project(project)
+
+    def _mut(p: ProjectState):
+        p.voiceover_clips.append(vo)
+
+    project, _ = mutate_project(project_id, _mut)
     return {"project": project, "voiceover": vo}
 
 
@@ -690,12 +1020,18 @@ def api_translate_subtitles(project_id: str, req: TranslateSubtitlesRequest):
             progress_cb=cb,
             cancel_check=lambda: task_manager.is_cancelled(task_id),
         )
-        proj.subtitles = updated
-        save_project(proj)
-        return {"translated": sum(1 for s in updated if s.secondary_text)}
+        translated_map = {s.id: s.secondary_text for s in updated if s.secondary_text}
+
+        def _mut(p: ProjectState):
+            for s in p.subtitles:
+                if s.id in translated_map:
+                    s.secondary_text = translated_map[s.id]
+
+        mutate_project(project_id, _mut)
+        return {"translated": len(translated_map)}
 
     return task_manager.submit(
-        kind="transcribe",
+        kind="translate",
         project_id=project_id,
         title=f"本地离线双语翻译 ({req.target_lang})",
         fn=_job,
@@ -708,10 +1044,9 @@ def api_stabilize_clip(project_id: str, req: StabilizeClipRequest):
 
     def _job(cb, task_id):
         proj = load_project(project_id)
-        clip_idx = next((i for i, c in enumerate(proj.clips) if c.id == req.clip_id), None)
-        if clip_idx is None:
+        clip = next((c for c in proj.clips if c.id == req.clip_id), None)
+        if not clip:
             raise ValueError("未找到要防抖的目标片段")
-        clip = proj.clips[clip_idx]
         asset = next((a for a in proj.assets if a.id == clip.asset_id), None)
         if not asset:
             raise ValueError("未找到关联原素材")
@@ -724,6 +1059,8 @@ def api_stabilize_clip(project_id: str, req: StabilizeClipRequest):
             progress_cb=cb,
             proc_cb=lambda p: task_manager.register_process(task_id, p),
         )
+        if task_manager.is_cancelled(task_id):
+            raise TaskCancelledError("任务已取消")
         meta = probe_media(out_mp4)
         aid = f"asset_{uuid.uuid4().hex[:8]}"
         new_asset = MediaAsset(
@@ -744,23 +1081,29 @@ def api_stabilize_clip(project_id: str, req: StabilizeClipRequest):
             default_lut_id=clip.color.lut_id,
             proxy_status="running",
         )
-        new_asset = generate_proxy_and_assets(project_id, new_asset)
+        new_asset = generate_proxy_and_assets(
+            project_id,
+            new_asset,
+            proc_cb=lambda p: task_manager.register_process(task_id, p),
+            cancel_check=lambda: task_manager.is_cancelled(task_id),
+        )
 
-        p_latest = load_project(project_id)
-        p_latest.assets.append(new_asset)
-        for c in p_latest.clips:
-            if c.id == req.clip_id:
-                c.asset_id = new_asset.id
-                c.source_start = 0.0
-                c.source_end = new_asset.duration
-                break
-        recompute_v1_timeline(p_latest.clips)
-        save_project(p_latest)
+        def _mut(p: ProjectState):
+            p.assets.append(new_asset)
+            for c in p.clips:
+                if c.id == req.clip_id:
+                    c.asset_id = new_asset.id
+                    c.source_start = 0.0
+                    c.source_end = new_asset.duration
+                    break
+            recompute_v1_timeline(p.clips, getattr(p, "magnet_enabled", True))
+
+        mutate_project(project_id, _mut)
         cb(100, f"防抖增稳完成，已替换片段为 {new_asset.name}")
         return {"asset_id": new_asset.id}
 
     return task_manager.submit(
-        kind="proxy",
+        kind="stabilize",
         project_id=project_id,
         title=f"本地视频防抖 ({req.strength})",
         fn=_job,
@@ -787,6 +1130,8 @@ def api_reverse_clip(project_id: str, req: ReverseClipRequest):
             progress_cb=cb,
             proc_cb=lambda p: task_manager.register_process(task_id, p),
         )
+        if task_manager.is_cancelled(task_id):
+            raise TaskCancelledError("任务已取消")
         meta = probe_media(out_mp4)
         aid = f"asset_{uuid.uuid4().hex[:8]}"
         new_asset = MediaAsset(
@@ -807,23 +1152,29 @@ def api_reverse_clip(project_id: str, req: ReverseClipRequest):
             default_lut_id=clip.color.lut_id,
             proxy_status="running",
         )
-        new_asset = generate_proxy_and_assets(project_id, new_asset)
+        new_asset = generate_proxy_and_assets(
+            project_id,
+            new_asset,
+            proc_cb=lambda p: task_manager.register_process(task_id, p),
+            cancel_check=lambda: task_manager.is_cancelled(task_id),
+        )
 
-        p_latest = load_project(project_id)
-        p_latest.assets.append(new_asset)
-        for c in p_latest.clips:
-            if c.id == req.clip_id:
-                c.asset_id = new_asset.id
-                c.source_start = 0.0
-                c.source_end = new_asset.duration
-                break
-        recompute_v1_timeline(p_latest.clips)
-        save_project(p_latest)
+        def _mut(p: ProjectState):
+            p.assets.append(new_asset)
+            for c in p.clips:
+                if c.id == req.clip_id:
+                    c.asset_id = new_asset.id
+                    c.source_start = 0.0
+                    c.source_end = new_asset.duration
+                    break
+            recompute_v1_timeline(p.clips, getattr(p, "magnet_enabled", True))
+
+        mutate_project(project_id, _mut)
         cb(100, f"倒放渲染完成，已替换片段为 {new_asset.name}")
         return {"asset_id": new_asset.id}
 
     return task_manager.submit(
-        kind="proxy",
+        kind="reverse",
         project_id=project_id,
         title="本地视频倒放",
         fn=_job,
@@ -831,7 +1182,7 @@ def api_reverse_clip(project_id: str, req: ReverseClipRequest):
 
 
 @app.post("/api/projects/{project_id}/media/color-match")
-def api_color_match_clip(project_id: str, req: ColorMatchRequest):
+async def api_color_match_clip(project_id: str, req: ColorMatchRequest):
     project = load_project(project_id)
     tgt_clip = next((c for c in project.clips if c.id == req.target_clip_id), None)
     ref_clip = next((c for c in project.clips if c.id == req.reference_clip_id), None)
@@ -842,44 +1193,89 @@ def api_color_match_clip(project_id: str, req: ColorMatchRequest):
     if not tgt_asset or not ref_asset:
         raise HTTPException(status_code=404, detail="未找到关联素材")
     try:
-        patch = compute_shot_color_match(ref_asset, ref_clip, tgt_asset, tgt_clip)
+        patch = await asyncio.to_thread(compute_shot_color_match, ref_asset, ref_clip, tgt_asset, tgt_clip)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"镜头色彩匹配失败: {exc}")
     return {"color_patch": patch}
 
 
 @app.post("/api/projects/{project_id}/media/relink")
-def api_relink_missing_media(project_id: str, req: RelinkAssetRequest):
-    project = load_project(project_id)
+async def api_relink_missing_media(project_id: str, req: RelinkAssetRequest):
+    load_project(project_id)
     p = Path(req.new_path.strip().strip('"').strip("'"))
     if not p.exists():
         raise HTTPException(status_code=400, detail=f"指定路径不存在: {p}")
 
-    relinked = 0
-    if p.is_file() and req.asset_id:
-        for a in project.assets:
-            if a.id == req.asset_id:
-                a.source_path = str(p.resolve())
-                a.source_missing = False
-                relinked += 1
-                break
-    elif p.is_dir():
-        by_name: Dict[str, Path] = {}
-        for child in p.rglob("*"):
-            if child.is_file() and child.suffix.lower() in VIDEO_EXTS:
-                by_name.setdefault(child.name.lower(), child)
-        for a in project.assets:
-            if req.asset_id and a.id != req.asset_id:
-                continue
-            cand = by_name.get(Path(a.source_path).name.lower()) or by_name.get(a.name.lower())
-            if cand and cand.exists():
-                a.source_path = str(cand.resolve())
-                a.source_missing = False
-                relinked += 1
-    else:
-        raise HTTPException(status_code=400, detail="请选择目标视频文件或包含原素材的文件夹")
+    all_relink_exts = MEDIA_EXTS | AUDIO_EXTS
 
-    save_project(project)
+    def _scan_dir(root: Path) -> Dict[str, Path]:
+        by_name: Dict[str, Path] = {}
+
+        def _walk(d: Path) -> None:
+            try:
+                entries = list(d.iterdir())
+            except Exception:
+                return
+            for child in entries:
+                low = child.name.lower()
+                if child.is_dir():
+                    if low.startswith(".") or low in _SKIP_SCAN_DIRS:
+                        continue
+                    _walk(child)
+                elif child.is_file() and child.suffix.lower() in all_relink_exts:
+                    by_name.setdefault(low, child)
+
+        _walk(root)
+        return by_name
+
+    by_name: Dict[str, Path] = {}
+    if p.is_dir():
+        by_name = await asyncio.to_thread(_scan_dir, p)
+
+    def _mut(proj: ProjectState) -> int:
+        relinked = 0
+        if p.is_file() and req.asset_id:
+            for a in proj.assets:
+                if a.id == req.asset_id:
+                    a.source_path = str(p.resolve())
+                    a.source_missing = False
+                    relinked += 1
+                    break
+        elif p.is_dir():
+            for a in proj.assets:
+                if req.asset_id and a.id != req.asset_id:
+                    continue
+                if not req.asset_id and Path(a.source_path).exists():
+                    a.source_missing = False
+                    continue
+                cand = by_name.get(Path(a.source_path).name.lower()) or by_name.get(a.name.lower())
+                if cand and cand.exists():
+                    a.source_path = str(cand.resolve())
+                    a.source_missing = False
+                    relinked += 1
+            if not req.asset_id:
+                for b in proj.bgm_clips:
+                    if b.file_path and Path(b.file_path).exists():
+                        continue
+                    cand = by_name.get(Path(b.file_path).name.lower()) or by_name.get(b.name.lower())
+                    if cand and cand.exists():
+                        b.file_path = str(cand.resolve())
+                        relinked += 1
+                for v in proj.voiceover_clips:
+                    if v.file_path and Path(v.file_path).exists():
+                        continue
+                    cand = by_name.get(Path(v.file_path).name.lower()) or by_name.get(v.name.lower())
+                    if cand and cand.exists():
+                        v.file_path = str(cand.resolve())
+                        relinked += 1
+        else:
+            raise ValueError("请选择目标媒体文件或包含原素材的文件夹")
+        return relinked
+
+    try:
+        project, relinked = mutate_project(project_id, _mut)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return {"project": project, "relinked": relinked}
 
 
@@ -963,12 +1359,12 @@ def api_export_srt_only(project_id: str):
     }
 
 
-# ---------------- Stage 3/4 Smart Vision: Auto-Reframe, Subject Tracking, Semantic Search & Highlights ---------------- #
+# ---------------- Stage 3/4 Smart Vision: Auto-Reframe, Subject Tracking, Privacy Blur, Semantic Search & Highlights ---------------- #
 @app.post("/api/projects/{project_id}/media/auto-reframe")
 def api_auto_reframe_clip(project_id: str, req: AutoReframeRequest):
     load_project(project_id)
 
-    def _job(cb):
+    def _job(cb, task_id):
         proj = load_project(project_id)
         clip = next((c for c in proj.clips if c.id == req.clip_id), None)
         if not clip:
@@ -977,18 +1373,22 @@ def api_auto_reframe_clip(project_id: str, req: AutoReframeRequest):
         if not asset:
             raise ValueError("未找到关联素材")
         kfs = auto_reframe_clip(asset, clip, smoothness=req.smoothness, progress_cb=cb)
-        p_latest = load_project(project_id)
-        for c in p_latest.clips:
-            if c.id == req.clip_id:
-                c.transform.fit_mode = "cover"
-                c.keyframes = kfs
-                break
-        p_latest.aspect_ratio = "9:16"
-        save_project(p_latest)
+        if task_manager.is_cancelled(task_id):
+            raise TaskCancelledError("任务已取消")
+
+        def _mut(p: ProjectState):
+            for c in p.clips:
+                if c.id == req.clip_id:
+                    c.transform.fit_mode = "cover"
+                    c.keyframes = kfs
+                    break
+            p.aspect_ratio = "9:16"
+
+        mutate_project(project_id, _mut)
         return {"keyframes": len(kfs)}
 
     return task_manager.submit(
-        kind="proxy",
+        kind="vision",
         project_id=project_id,
         title="横转竖自动追人重构图 (9:16)",
         fn=_job,
@@ -999,7 +1399,7 @@ def api_auto_reframe_clip(project_id: str, req: AutoReframeRequest):
 def api_track_subject(project_id: str, req: SubjectTrackRequest):
     load_project(project_id)
 
-    def _job(cb):
+    def _job(cb, task_id):
         proj = load_project(project_id)
         clip = next((c for c in proj.clips if c.id == req.clip_id), None)
         if not clip:
@@ -1015,19 +1415,21 @@ def api_track_subject(project_id: str, req: SubjectTrackRequest):
             init_y=req.init_y,
             progress_cb=cb,
         )
-        p_latest = load_project(project_id)
-        dur = max(0.5, (clip.source_end - clip.source_start) / max(0.1, clip.speed))
-        if req.overlay_id:
-            for ov in p_latest.text_overlays:
-                if ov.id == req.overlay_id:
-                    ov.timeline_start = clip.timeline_start
-                    ov.duration = dur
-                    ov.track_keyframes = tkfs
-                    break
-            ov_id = req.overlay_id
-        else:
+        if task_manager.is_cancelled(task_id):
+            raise TaskCancelledError("任务已取消")
+        dur = max(0.5, clip_effective_duration(clip))
+
+        def _mut(p: ProjectState) -> str:
+            if req.overlay_id:
+                for ov in p.text_overlays:
+                    if ov.id == req.overlay_id:
+                        ov.timeline_start = clip.timeline_start
+                        ov.duration = dur
+                        ov.track_keyframes = tkfs
+                        break
+                return req.overlay_id
             ov_id = f"ov_tr_{uuid.uuid4().hex[:6]}"
-            p_latest.text_overlays.append(
+            p.text_overlays.append(
                 TextOverlay(
                     id=ov_id,
                     text=req.label_text.strip() or "📍 主体跟随",
@@ -1041,13 +1443,93 @@ def api_track_subject(project_id: str, req: SubjectTrackRequest):
                     track_keyframes=tkfs,
                 )
             )
-        save_project(p_latest)
+            return ov_id
+
+        _, ov_id = mutate_project(project_id, _mut)
         return {"overlay_id": ov_id, "points": len(tkfs)}
 
     return task_manager.submit(
-        kind="proxy",
+        kind="vision",
         project_id=project_id,
         title="本地主体跟踪绑定贴片",
+        fn=_job,
+    )
+
+
+@app.post("/api/projects/{project_id}/media/privacy-blur")
+def api_privacy_blur(project_id: str, req: PrivacyBlurRequest):
+    load_project(project_id)
+
+    def _job(cb, task_id):
+        proj = load_project(project_id)
+        clip = next((c for c in proj.clips if c.id == req.clip_id), None)
+        if not clip:
+            raise ValueError("未找到目标片段")
+        asset = next((a for a in proj.assets if a.id == clip.asset_id), None)
+        if not asset:
+            raise ValueError("未找到关联素材")
+
+        out_mp4 = render_privacy_blur_video(
+            project_id,
+            asset,
+            clip,
+            init_x=req.x,
+            init_y=req.y,
+            radius=req.radius,
+            strength=req.strength,
+            track_motion=req.track_motion,
+            progress_cb=cb,
+            proc_cb=lambda p: task_manager.register_process(task_id, p),
+            cancel_check=lambda: task_manager.is_cancelled(task_id),
+        )
+        if task_manager.is_cancelled(task_id):
+            raise TaskCancelledError("任务已取消")
+
+        meta = probe_media(out_mp4)
+        aid = f"asset_{uuid.uuid4().hex[:8]}"
+        new_asset = MediaAsset(
+            id=aid,
+            name=out_mp4.name,
+            source_path=str(out_mp4.resolve()),
+            duration=meta["duration"],
+            width=meta["width"],
+            height=meta["height"],
+            fps=meta["fps"],
+            codec=meta["codec"],
+            pix_fmt=meta["pix_fmt"],
+            bit_depth=meta["bit_depth"],
+            device_type=asset.device_type,
+            device_label="局部隐私打码",
+            creation_time=meta["creation_time"],
+            has_audio=meta["has_audio"],
+            default_lut_id=clip.color.lut_id,
+            proxy_status="running",
+        )
+        new_asset = generate_proxy_and_assets(
+            project_id,
+            new_asset,
+            proc_cb=lambda p: task_manager.register_process(task_id, p),
+            cancel_check=lambda: task_manager.is_cancelled(task_id),
+        )
+
+        def _mut(p: ProjectState):
+            p.assets.append(new_asset)
+            for c in p.clips:
+                if c.id == req.clip_id:
+                    c.asset_id = new_asset.id
+                    c.source_start = 0.0
+                    c.source_end = new_asset.duration
+                    break
+            recompute_v1_timeline(p.clips, getattr(p, "magnet_enabled", True))
+
+        mutate_project(project_id, _mut)
+        cb(100, f"局部隐私打码完成，已替换为 {new_asset.name}")
+        return {"asset_id": new_asset.id}
+
+    return task_manager.submit(
+        kind="privacy_blur",
+        project_id=project_id,
+        title="局部隐私跟踪打码",
         fn=_job,
     )
 
@@ -1056,12 +1538,16 @@ def api_track_subject(project_id: str, req: SubjectTrackRequest):
 def api_index_project_visuals(project_id: str):
     load_project(project_id)
 
-    def _job(cb):
+    def _job(cb, task_id):
         proj = load_project(project_id)
-        return index_project_visuals(proj, progress_cb=cb)
+        return index_project_visuals(
+            proj,
+            progress_cb=cb,
+            cancel_check=lambda: task_manager.is_cancelled(task_id),
+        )
 
     return task_manager.submit(
-        kind="proxy",
+        kind="vision",
         project_id=project_id,
         title="构建本地中文 CLIP 视觉索引",
         fn=_job,
@@ -1069,19 +1555,19 @@ def api_index_project_visuals(project_id: str):
 
 
 @app.post("/api/projects/{project_id}/search/query")
-def api_search_project_visuals(project_id: str, req: VisualSearchRequest):
+async def api_search_project_visuals(project_id: str, req: VisualSearchRequest):
     proj = load_project(project_id)
     try:
-        return search_project_visuals(proj, req.query, top_k=req.top_k)
+        return await asyncio.to_thread(search_project_visuals, proj, req.query, req.top_k)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"本地语义搜镜头失败: {exc}")
 
 
 @app.post("/api/projects/{project_id}/media/auto-highlights")
-def api_auto_highlights(project_id: str, req: AutoHighlightsRequest):
+async def api_auto_highlights(project_id: str, req: AutoHighlightsRequest):
     proj = load_project(project_id)
     try:
-        return analyze_highlight_shots(proj, max_shots=req.max_shots, clip_len_sec=req.clip_len_sec)
+        return await asyncio.to_thread(analyze_highlight_shots, proj, req.max_shots, req.clip_len_sec)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"精彩镜头分析失败: {exc}")
 
@@ -1107,7 +1593,7 @@ def api_get_cache_stats():
     exports_b = 0
     if PROJECTS_DIR.exists():
         for pdir in PROJECTS_DIR.iterdir():
-            if not pdir.is_dir():
+            if not pdir.is_dir() or pdir.name.startswith("_"):
                 continue
             proxies_b += _dir_size_bytes(pdir / "proxies")
             thumbs_b += _dir_size_bytes(pdir / "thumbs")
@@ -1130,9 +1616,11 @@ def api_get_cache_stats():
 @app.post("/api/system/cache/clean")
 def api_clean_cache(req: CleanCacheRequest):
     freed = 0
+    cleaned_targets = set(req.targets)
+    affected_projects = 0
     if PROJECTS_DIR.exists():
         for pdir in PROJECTS_DIR.iterdir():
-            if not pdir.is_dir():
+            if not pdir.is_dir() or pdir.name.startswith("_"):
                 continue
             for sub in req.targets:
                 target_dir = pdir / sub
@@ -1146,7 +1634,30 @@ def api_clean_cache(req: CleanCacheRequest):
                                 shutil.rmtree(child, ignore_errors=True)
                         except Exception:
                             pass
-    return {"freed_mb": round(freed / (1024 * 1024), 1), "cache": api_get_cache_stats()}
+            # Sync project.json so stale proxy/thumb URLs don't cause 404 black screens
+            if (pdir / "project.json").exists() and (
+                "proxies" in cleaned_targets or "thumbs" in cleaned_targets
+            ):
+                try:
+                    def _clear_urls(p: ProjectState):
+                        for a in p.assets:
+                            if "proxies" in cleaned_targets:
+                                a.proxy_path = None
+                                a.proxy_url = None
+                                a.proxy_status = "pending"
+                            if "thumbs" in cleaned_targets:
+                                a.thumbnail_url = None
+                                a.filmstrip_url = None
+
+                    mutate_project(pdir.name, _clear_urls)
+                    affected_projects += 1
+                except Exception:
+                    pass
+    return {
+        "freed_mb": round(freed / (1024 * 1024), 1),
+        "affected_projects": affected_projects,
+        "cache": api_get_cache_stats(),
+    }
 
 
 # ---------------- SVIP Wave-2 AI Endpoints: Portrait Matting, Smart NG & Auto Chapters ---------------- #
@@ -1154,7 +1665,7 @@ def api_clean_cache(req: CleanCacheRequest):
 def api_portrait_matting(project_id: str, req: PortraitMattingRequest):
     load_project(project_id)
 
-    def _job(cb):
+    def _job(cb, task_id):
         proj = load_project(project_id)
         clip = next((c for c in proj.clips if c.id == req.clip_id), None)
         if not clip:
@@ -1170,7 +1681,11 @@ def api_portrait_matting(project_id: str, req: PortraitMattingRequest):
             mode=req.mode,
             blur_strength=req.blur_strength,
             progress_cb=cb,
+            proc_cb=lambda p: task_manager.register_process(task_id, p),
+            cancel_check=lambda: task_manager.is_cancelled(task_id),
         )
+        if task_manager.is_cancelled(task_id):
+            raise TaskCancelledError("任务已取消")
         meta = probe_media(out_mp4)
         aid = f"asset_{uuid.uuid4().hex[:8]}"
         mode_lbl = {
@@ -1198,36 +1713,41 @@ def api_portrait_matting(project_id: str, req: PortraitMattingRequest):
             proxy_status="running",
             alpha_packed=is_alpha_packed,
         )
-        new_asset = generate_proxy_and_assets(project_id, new_asset)
+        new_asset = generate_proxy_and_assets(
+            project_id,
+            new_asset,
+            proc_cb=lambda p: task_manager.register_process(task_id, p),
+            cancel_check=lambda: task_manager.is_cancelled(task_id),
+        )
 
-        p_latest = load_project(project_id)
-        p_latest.assets.append(new_asset)
-        if is_alpha_packed:
-            # Place transparent portrait cutout directly on V2 track at same timeline position!
-            v2_clip = TimelineClip(
-                id=f"clip_{uuid.uuid4().hex[:8]}",
-                asset_id=new_asset.id,
-                track="V2",
-                source_start=0.0,
-                source_end=new_asset.duration,
-                timeline_start=clip.timeline_start,
-                speed=clip.speed,
-                color=clip.color.model_copy(),
-                transform=clip.transform.model_copy(),
-            )
-            p_latest.clips.append(v2_clip)
-            done_msg = f"AI 无绿幕人像抠像完成，已自动叠加到 V2 透明轨道 ({new_asset.name})"
-        else:
-            for c in p_latest.clips:
-                if c.id == req.clip_id:
-                    c.asset_id = new_asset.id
-                    c.source_start = 0.0
-                    c.source_end = new_asset.duration
-                    break
-            done_msg = f"{mode_lbl} 渲染完成，已替换当前片段 ({new_asset.name})"
+        def _mut(p: ProjectState) -> str:
+            p.assets.append(new_asset)
+            if is_alpha_packed:
+                v2_clip = TimelineClip(
+                    id=f"clip_{uuid.uuid4().hex[:8]}",
+                    asset_id=new_asset.id,
+                    track="V2",
+                    source_start=0.0,
+                    source_end=new_asset.duration,
+                    timeline_start=clip.timeline_start,
+                    speed=clip.speed,
+                    color=clip.color.model_copy(),
+                    transform=clip.transform.model_copy(),
+                )
+                p.clips.append(v2_clip)
+                msg = f"AI 无绿幕人像抠像完成，已自动叠加到 V2 透明轨道 ({new_asset.name})"
+            else:
+                for c in p.clips:
+                    if c.id == req.clip_id:
+                        c.asset_id = new_asset.id
+                        c.source_start = 0.0
+                        c.source_end = new_asset.duration
+                        break
+                msg = f"{mode_lbl} 渲染完成，已替换当前片段 ({new_asset.name})"
+            recompute_v1_timeline(p.clips, getattr(p, "magnet_enabled", True))
+            return msg
 
-        recompute_v1_timeline(p_latest.clips)
-        save_project(p_latest)
+        _, done_msg = mutate_project(project_id, _mut)
         cb(100, done_msg)
         return {"asset_id": new_asset.id, "alpha_packed": is_alpha_packed}
 
@@ -1235,7 +1755,7 @@ def api_portrait_matting(project_id: str, req: PortraitMattingRequest):
         req.mode, "人像抠像"
     )
     return task_manager.submit(
-        kind="proxy",
+        kind="matting",
         project_id=project_id,
         title=f"AI {mode_title}",
         fn=_job,
@@ -1257,9 +1777,9 @@ def api_generate_chapters(project_id: str, req: GenerateChaptersRequest):
 # ---------------- AI Operations: Vocal/BG Separation & Transcription ---------------- #
 @app.post("/api/projects/{project_id}/separate")
 def api_separate_audio(project_id: str, req: SeparateRequest):
-    load_project(project_id)  # verify exists
+    load_project(project_id)
 
-    def _job(cb):
+    def _job(cb, task_id):
         proj = load_project(project_id)
         targets = [a for a in proj.assets if a.id in req.asset_ids and a.has_audio]
         if not targets:
@@ -1268,12 +1788,15 @@ def api_separate_audio(project_id: str, req: SeparateRequest):
         total = len(targets)
         results = []
         for idx, asset in enumerate(targets):
-            # Mark running
-            p_cur = load_project(project_id)
-            for x in p_cur.assets:
-                if x.id == asset.id:
-                    x.separation_status = "running"
-            save_project(p_cur)
+            if task_manager.is_cancelled(task_id):
+                raise TaskCancelledError("任务已取消")
+
+            def _mark_run(p: ProjectState, aid=asset.id):
+                for x in p.assets:
+                    if x.id == aid:
+                        x.separation_status = "running"
+
+            mutate_project(project_id, _mark_run)
 
             def sub_cb(sub_pct: float, msg: str):
                 overall = (idx / total) * 100.0 + (sub_pct / total)
@@ -1281,25 +1804,40 @@ def api_separate_audio(project_id: str, req: SeparateRequest):
 
             try:
                 voc_p, bg_p, model_name = separate_asset_audio(
-                    project_id, asset, quality=req.quality, progress_cb=sub_cb
+                    project_id,
+                    asset,
+                    quality=req.quality,
+                    progress_cb=sub_cb,
+                    cancel_check=lambda: task_manager.is_cancelled(task_id),
                 )
-                p_done = load_project(project_id)
-                for x in p_done.assets:
-                    if x.id == asset.id:
-                        x.vocals_wav_path = str(voc_p)
-                        x.background_wav_path = str(bg_p)
-                        x.vocals_url = f"/api/projects/{project_id}/files/audio/{voc_p.name}"
-                        x.background_url = f"/api/projects/{project_id}/files/audio/{bg_p.name}"
-                        x.separation_status = "done"
-                        x.separation_model = model_name
-                save_project(p_done)
+
+                def _mark_done(p: ProjectState, aid=asset.id, vp=voc_p, bp=bg_p, mn=model_name):
+                    for x in p.assets:
+                        if x.id == aid:
+                            x.vocals_wav_path = str(vp)
+                            x.background_wav_path = str(bp)
+                            x.vocals_url = f"/api/projects/{project_id}/files/audio/{vp.name}"
+                            x.background_url = f"/api/projects/{project_id}/files/audio/{bp.name}"
+                            x.separation_status = "done"
+                            x.separation_model = mn
+
+                mutate_project(project_id, _mark_done)
                 results.append({"asset_id": asset.id, "model": model_name})
+            except TaskCancelledError:
+                def _mark_idle(p: ProjectState, aid=asset.id):
+                    for x in p.assets:
+                        if x.id == aid and x.separation_status == "running":
+                            x.separation_status = "idle"
+
+                mutate_project(project_id, _mark_idle)
+                raise
             except Exception:
-                p_err = load_project(project_id)
-                for x in p_err.assets:
-                    if x.id == asset.id:
-                        x.separation_status = "error"
-                save_project(p_err)
+                def _mark_err(p: ProjectState, aid=asset.id):
+                    for x in p.assets:
+                        if x.id == aid:
+                            x.separation_status = "error"
+
+                mutate_project(project_id, _mark_err)
                 raise
 
         cb(100, f"已完成 {total} 个素材的人声与背景分离")
@@ -1317,7 +1855,7 @@ def api_separate_audio(project_id: str, req: SeparateRequest):
 def api_transcribe(project_id: str, req: TranscribeRequest):
     load_project(project_id)
 
-    def _job(cb):
+    def _job(cb, task_id):
         proj = load_project(project_id)
         targets = [a for a in proj.assets if a.id in req.asset_ids and a.has_audio]
         if not targets:
@@ -1326,11 +1864,15 @@ def api_transcribe(project_id: str, req: TranscribeRequest):
         total = len(targets)
         total_subs = 0
         for idx, asset in enumerate(targets):
-            p_cur = load_project(project_id)
-            for x in p_cur.assets:
-                if x.id == asset.id:
-                    x.transcription_status = "running"
-            save_project(p_cur)
+            if task_manager.is_cancelled(task_id):
+                raise TaskCancelledError("任务已取消")
+
+            def _mark_run(p: ProjectState, aid=asset.id):
+                for x in p.assets:
+                    if x.id == aid:
+                        x.transcription_status = "running"
+
+            mutate_project(project_id, _mark_run)
 
             def sub_cb(sub_pct: float, msg: str):
                 overall = (idx / total) * 100.0 + (sub_pct / total)
@@ -1344,21 +1886,32 @@ def api_transcribe(project_id: str, req: TranscribeRequest):
                     detect_silence=req.detect_silence,
                     min_silence_sec=req.min_silence_sec,
                     progress_cb=sub_cb,
+                    cancel_check=lambda: task_manager.is_cancelled(task_id),
                 )
-                p_done = load_project(project_id)
-                # Replace subtitles for this asset while preserving other assets' subtitles
-                p_done.subtitles = [s for s in p_done.subtitles if s.asset_id != asset.id] + subs
-                for x in p_done.assets:
-                    if x.id == asset.id:
-                        x.transcription_status = "done"
-                save_project(p_done)
+
+                def _mark_done(p: ProjectState, aid=asset.id, new_subs=subs):
+                    p.subtitles = [s for s in p.subtitles if s.asset_id != aid] + new_subs
+                    for x in p.assets:
+                        if x.id == aid:
+                            x.transcription_status = "done"
+
+                mutate_project(project_id, _mark_done)
                 total_subs += len(subs)
+            except TaskCancelledError:
+                def _mark_idle(p: ProjectState, aid=asset.id):
+                    for x in p.assets:
+                        if x.id == aid and x.transcription_status == "running":
+                            x.transcription_status = "idle"
+
+                mutate_project(project_id, _mark_idle)
+                raise
             except Exception:
-                p_err = load_project(project_id)
-                for x in p_err.assets:
-                    if x.id == asset.id:
-                        x.transcription_status = "error"
-                save_project(p_err)
+                def _mark_err(p: ProjectState, aid=asset.id):
+                    for x in p.assets:
+                        if x.id == aid:
+                            x.transcription_status = "error"
+
+                mutate_project(project_id, _mark_err)
                 raise
 
         cb(100, f"语音转文字完成，共生成 {total_subs} 条台词与静音标记")
@@ -1392,7 +1945,7 @@ def api_get_sfx_file(sfx_id: str):
 
 @app.post("/api/projects/{project_id}/sfx/add")
 def api_add_sfx_to_project(project_id: str, req: AddSfxRequest):
-    project = load_project(project_id)
+    load_project(project_id)
     items = ensure_builtin_sfx_library()
     item = next((x for x in items if x["id"] == req.sfx_id), None)
     if not item:
@@ -1407,7 +1960,7 @@ def api_add_sfx_to_project(project_id: str, req: AddSfxRequest):
     wf_url = None
     try:
         wf_path = audio_dir / f"{cid}_waveform.json"
-        if compute_audio_waveform_json(dst, wf_path):
+        if compute_audio_waveform_json(dst, wf_path, dur):
             wf_url = f"/api/projects/{project_id}/files/audio/{wf_path.name}"
     except Exception:
         wf_url = None
@@ -1429,15 +1982,18 @@ def api_add_sfx_to_project(project_id: str, req: AddSfxRequest):
         kind="sfx",
         waveform_url=wf_url,
     )
-    project.bgm_clips.append(clip)
-    if clip.track_index + 1 > project.audio_track_count:
-        project.audio_track_count = min(8, clip.track_index + 1)
-    save_project(project)
+
+    def _mut(p: ProjectState):
+        p.bgm_clips.append(clip)
+        if clip.track_index + 1 > p.audio_track_count:
+            p.audio_track_count = min(8, clip.track_index + 1)
+
+    project, _ = mutate_project(project_id, _mut)
     return {"project": project, "clip": clip}
 
 
 @app.post("/api/projects/{project_id}/audio/{bgm_id}/detect-beats")
-def api_detect_bgm_beats(project_id: str, bgm_id: str, req: BeatDetectRequest):
+async def api_detect_bgm_beats(project_id: str, bgm_id: str, req: BeatDetectRequest):
     project = load_project(project_id)
     bgm = next((b for b in project.bgm_clips if b.id == bgm_id), None)
     if not bgm:
@@ -1445,9 +2001,15 @@ def api_detect_bgm_beats(project_id: str, bgm_id: str, req: BeatDetectRequest):
     p = Path(bgm.file_path)
     if not p.exists():
         raise HTTPException(status_code=404, detail="音频源文件不存在")
-    beats = detect_audio_beats(p, sensitivity=req.sensitivity)
-    bgm.beat_markers = beats
-    save_project(project)
+    beats = await asyncio.to_thread(detect_audio_beats, p, req.sensitivity)
+
+    def _mut(proj: ProjectState):
+        for b in proj.bgm_clips:
+            if b.id == bgm_id:
+                b.beat_markers = beats
+                break
+
+    project, _ = mutate_project(project_id, _mut)
     return {"project": project, "beats": beats}
 
 
@@ -1458,7 +2020,7 @@ async def api_upload_sticker(
     timeline_start: float = Form(0.0),
     duration: float = Form(3.0),
 ):
-    project = load_project(project_id)
+    load_project(project_id)
     ext = Path(file.filename or "sticker.png").suffix.lower()
     if ext not in {".png", ".gif", ".webp", ".jpg", ".jpeg", ".bmp"}:
         raise HTTPException(status_code=400, detail="仅支持 PNG/GIF/WebP/JPG 贴纸图片")
@@ -1483,8 +2045,11 @@ async def api_upload_sticker(
         rotation=0.0,
         opacity=1.0,
     )
-    project.sticker_clips.append(sticker)
-    save_project(project)
+
+    def _mut(p: ProjectState):
+        p.sticker_clips.append(sticker)
+
+    project, _ = mutate_project(project_id, _mut)
     return {"project": project, "sticker": sticker}
 
 
@@ -1517,6 +2082,56 @@ def api_export_mp4(project_id: str, req: ExportMp4Request):
     )
 
 
+@app.post("/api/projects/{project_id}/export/batch-sequences")
+def api_export_batch_sequences(project_id: str, req: ExportBatchSequencesRequest):
+    proj_check = load_project(project_id)
+    target_ids = list(req.sequence_ids) if req.sequence_ids else [s.id for s in proj_check.sequences]
+    if not target_ids:
+        target_ids = [""]
+
+    def _job(cb, task_id):
+        proj = load_project(project_id)
+        outputs = []
+        total = len(target_ids)
+        for idx, seq_id in enumerate(target_ids):
+            if task_manager.is_cancelled(task_id):
+                raise TaskCancelledError("任务已取消")
+            seq_obj = next((s for s in proj.sequences if s.id == seq_id), None)
+            seq_label = seq_obj.name if seq_obj else (proj.name or "主序列")
+            sub_req = req.export_opts.model_copy(
+                update={
+                    "sequence_id": seq_id or None,
+                    "filename": (
+                        f"{req.export_opts.filename}_{seq_label}"
+                        if req.export_opts.filename
+                        else f"{proj.name}_{seq_label}"
+                    ),
+                }
+            )
+
+            def sub_cb(pct: float, msg: str, i=idx, lbl=seq_label):
+                overall = (i / total) * 100.0 + (pct / total)
+                cb(overall, f"[{i + 1}/{total} {lbl}] {msg}")
+
+            res = render_export_mp4(
+                proj,
+                sub_req,
+                progress_cb=sub_cb,
+                proc_cb=lambda p: task_manager.register_process(task_id, p),
+                cancel_check=lambda: task_manager.is_cancelled(task_id),
+            )
+            outputs.append({"sequence_id": seq_id, "sequence_name": seq_label, **res})
+        cb(100, f"批量导出完成，共生成 {len(outputs)} 个成品文件")
+        return {"outputs": outputs, "count": len(outputs)}
+
+    return task_manager.submit(
+        kind="export_mp4",
+        project_id=project_id,
+        title=f"批量导出 {len(target_ids)} 个序列",
+        fn=_job,
+    )
+
+
 @app.post("/api/projects/{project_id}/export/jianying")
 def api_export_jianying(project_id: str, req: ExportJianyingRequest):
     load_project(project_id)
@@ -1531,6 +2146,85 @@ def api_export_jianying(project_id: str, req: ExportJianyingRequest):
         title=f"导出剪映草稿 ({'色彩预还原' if req.log_mode == 'lut_baked' else '极速原片'})",
         fn=_job,
     )
+
+
+# ---------------- Local AI Agent Control Bridge (MCP / CLI / HTTP Live Control) ---------------- #
+@app.get("/api/agent/schema")
+def api_agent_schema(request: Request):
+    base = str(request.base_url).rstrip("/")
+    return get_agent_bridge_info(base_url=base or "http://127.0.0.1:8765")
+
+
+@app.get("/api/agent/context")
+def api_agent_context(project_id: Optional[str] = None):
+    try:
+        return build_agent_context(project_id=project_id)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/api/agent/active-project")
+def api_agent_set_active_project(req: AgentActiveProjectRequest):
+    load_project(req.project_id)
+    set_active_project_id(req.project_id)
+    return {"ok": True, "project_id": req.project_id}
+
+
+@app.get("/api/agent/logs")
+def api_agent_logs(limit: int = 40):
+    return {"logs": get_action_logs(limit=max(1, min(60, limit)))}
+
+
+@app.post("/api/agent/execute")
+def api_agent_execute(req: AgentExecuteRequest):
+    try:
+        return execute_agent_request(req)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"AI 指令执行失败: {exc}")
+
+
+@app.get("/api/agent/assets/{asset_id}/frame")
+def api_agent_asset_frame(asset_id: str, project_id: Optional[str] = None, t: float = 0.0):
+    """Return a JPEG frame for local multimodal AI (Gemini / GPT) to visually inspect a photo or video moment."""
+    import subprocess
+    from services.agent_bridge import get_active_project_id
+
+    pid = get_active_project_id(project_id)
+    project = load_project(pid)
+    asset = next((a for a in project.assets if a.id == asset_id), None)
+    if not asset:
+        raise HTTPException(status_code=404, detail="素材不存在")
+
+    if getattr(asset, "media_type", "video") == "image":
+        out_p = ensure_image_preview_file(pid, asset)
+        return FileResponse(out_p, media_type="image/png" if out_p.suffix.lower() == ".png" else "image/jpeg")
+
+    thumbs_dir = project_dir(pid) / "thumbs"
+    thumbs_dir.mkdir(parents=True, exist_ok=True)
+    safe_t = max(0.0, min(max(0.0, asset.duration - 0.05), float(t)))
+    out_jpg = thumbs_dir / f"{asset.id}_ai_frame_{int(round(safe_t * 10))}.jpg"
+    if not out_jpg.exists():
+        cmd = [
+            FFMPEG_BIN,
+            "-y",
+            "-ss",
+            f"{safe_t:.3f}",
+            "-i",
+            asset.source_path,
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=960:-2:flags=lanczos",
+            "-q:v",
+            "3",
+            str(out_jpg),
+        ]
+        subprocess.run(cmd, capture_output=True, check=False)
+    if not out_jpg.exists():
+        raise HTTPException(status_code=500, detail="抽取视频帧失败")
+    return FileResponse(out_jpg, media_type="image/jpeg")
 
 
 # ---------------- Task Status & WebSocket ---------------- #

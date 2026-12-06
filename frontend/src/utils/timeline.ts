@@ -11,8 +11,10 @@ import type {
   SpeedCurvePoint,
   SpeedCurvePreset,
   SubtitleSegment,
+  SubtitleStyle,
   TimelineClip,
   TransitionType,
+  VoiceoverClip,
 } from '../types'
 
 export const TRANSITION_OPTIONS: Array<{ value: TransitionType; label: string }> = [
@@ -205,6 +207,20 @@ export function evaluateSpeedCurveAt(curve: SpeedCurvePoint[], u: number): numbe
 }
 
 export function clipDuration(clip: TimelineClip): number {
+  if (clip.is_compound && Array.isArray(clip.compound_children) && clip.compound_children.length > 0) {
+    let total = 0
+    let prev: TimelineClip | null = null
+    for (const raw of clip.compound_children) {
+      const ch = raw as unknown as TimelineClip
+      if (!ch || ch.disabled) continue
+      const d = clipDuration(ch)
+      if (d <= 0) continue
+      const ov = prev ? computeTransitionOverlap(prev, ch) : 0
+      total += Math.max(0.05, d - ov)
+      prev = ch
+    }
+    return Math.max(0.1, total)
+  }
   const srcDur = Math.max(0, clip.source_end - clip.source_start)
   if (srcDur <= 0) return 0
   if (!clipHasSpeedCurve(clip)) {
@@ -218,6 +234,55 @@ export function clipDuration(clip: TimelineClip): number {
     total += (srcDur * du) / Math.max(0.1, spd)
   }
   return Math.max(0.05, total)
+}
+
+export function computeTransitionOverlap(
+  prevClip: TimelineClip | null | undefined,
+  nextClip: TimelineClip | null | undefined,
+): number {
+  if (!prevClip || !nextClip) return 0
+  const tr = nextClip.transition_in
+  if (!tr || !tr.type || tr.type === 'none') return 0
+  const raw = Math.max(0.1, Number(tr.duration || 0.5))
+  const cap = Math.min(clipDuration(prevClip), clipDuration(nextClip)) * 0.45
+  return Math.round(Math.max(0, Math.min(raw, cap)) * 10000) / 10000
+}
+
+export function expandCompoundClip(clip: TimelineClip): TimelineClip[] {
+  if (!clip.is_compound || !Array.isArray(clip.compound_children) || clip.compound_children.length === 0) {
+    return [clip]
+  }
+  const out: TimelineClip[] = []
+  let cursor = clip.timeline_start || 0
+  let prev: TimelineClip | null = null
+  for (let i = 0; i < clip.compound_children.length; i++) {
+    const raw = clip.compound_children[i] as unknown as TimelineClip
+    if (!raw || raw.disabled) continue
+    const ch: TimelineClip = {
+      ...raw,
+      id: raw.id || `${clip.id}_ch_${i}`,
+      track: clip.track,
+      disabled: clip.disabled || raw.disabled,
+    }
+    const ov = prev ? computeTransitionOverlap(prev, ch) : 0
+    const start = Math.max(0, cursor - ov)
+    out.push({ ...ch, timeline_start: Math.round(start * 10000) / 10000 })
+    cursor = start + clipDuration(ch)
+    prev = ch
+  }
+  return out.length ? out : [clip]
+}
+
+export function expandCompoundClips(clips: TimelineClip[]): TimelineClip[] {
+  const out: TimelineClip[] = []
+  for (const c of clips) {
+    if (c.is_compound && Array.isArray(c.compound_children) && c.compound_children.length > 0) {
+      out.push(...expandCompoundClip(c))
+    } else {
+      out.push(c)
+    }
+  }
+  return out
 }
 
 export function sourceOffsetToTimelineOffset(clip: TimelineClip, srcOffset: number): number {
@@ -277,28 +342,38 @@ export function timelineOffsetToSourceInfo(
 export function recomputeV1(clips: TimelineClip[], magnetEnabled = true): TimelineClip[] {
   if (magnetEnabled) {
     let cursor = 0
+    let prevActive: TimelineClip | null = null
     return clips.map((c) => {
       if (c.track !== 'V1') return c
-      const updated: TimelineClip = { ...c, timeline_start: Math.round(cursor * 10000) / 10000 }
-      if (!c.disabled) {
-        cursor += clipDuration(c)
+      if (c.disabled) {
+        return { ...c, timeline_start: Math.round(cursor * 10000) / 10000 }
       }
+      const ov = prevActive ? computeTransitionOverlap(prevActive, c) : 0
+      const start = Math.max(0, cursor - ov)
+      const updated: TimelineClip = { ...c, timeline_start: Math.round(start * 10000) / 10000 }
+      cursor = start + clipDuration(c)
+      prevActive = updated
       return updated
     })
   }
-  // Non-magnetic V1: preserve intentional gaps while avoiding overlaps
+  // Non-magnetic V1: preserve intentional gaps while avoiding overlaps (apply xfade only on adjacent clips)
   const v1Indices = clips
     .map((c, idx) => ({ c, idx }))
     .filter(({ c }) => c.track === 'V1')
     .sort((a, b) => a.c.timeline_start - b.c.timeline_start)
   const startByIdx = new Map<number, number>()
   let cursor = 0
+  let prevActive: TimelineClip | null = null
   for (const { c, idx } of v1Indices) {
     let s = Math.max(0, c.timeline_start || 0)
     if (!c.disabled) {
-      if (s < cursor) s = cursor
+      const ov = prevActive && s <= cursor + 0.002 ? computeTransitionOverlap(prevActive, c) : 0
+      const minAllowed = Math.max(0, cursor - ov)
+      if (s < minAllowed) s = minAllowed
+      else if (ov > 0 && s <= cursor + 0.002) s = minAllowed
       startByIdx.set(idx, Math.round(s * 10000) / 10000)
       cursor = s + clipDuration(c)
+      prevActive = { ...c, timeline_start: s }
     } else {
       startByIdx.set(idx, Math.round(s * 10000) / 10000)
     }
@@ -306,12 +381,44 @@ export function recomputeV1(clips: TimelineClip[], magnetEnabled = true): Timeli
   return clips.map((c, idx) => (startByIdx.has(idx) ? { ...c, timeline_start: startByIdx.get(idx)! } : c))
 }
 
-export function getTimelineDuration(clips: TimelineClip[]): number {
+export function getTimelineDuration(clips: TimelineClip[], project?: ProjectState | null): number {
   let maxEnd = 0
   for (const c of clips) {
-    if (c.track === 'V1' && !c.disabled) {
+    if (!c.disabled) {
       const end = (c.timeline_start || 0) + clipDuration(c)
       if (end > maxEnd) maxEnd = end
+    }
+  }
+  if (project) {
+    for (const b of project.bgm_clips || []) {
+      if (b.disabled) continue
+      const spd = Math.max(0.2, b.speed ?? 1)
+      const end = (b.timeline_start || 0) + Math.max(0, (b.source_end ?? b.duration) - (b.source_start ?? 0)) / spd
+      if (end > maxEnd) maxEnd = end
+    }
+    for (const v of project.voiceover_clips || []) {
+      if (v.disabled) continue
+      const spd = Math.max(0.2, v.speed ?? 1)
+      const end = (v.timeline_start || 0) + Math.max(0, (v.source_end ?? v.duration) - (v.source_start ?? 0)) / spd
+      if (end > maxEnd) maxEnd = end
+    }
+    for (const ov of project.text_overlays || []) {
+      const end = (ov.timeline_start || 0) + (ov.duration || 0)
+      if (end > maxEnd) maxEnd = end
+    }
+    for (const fx of project.effect_clips || []) {
+      if (fx.disabled) continue
+      const end = (fx.timeline_start || 0) + (fx.duration || 0)
+      if (end > maxEnd) maxEnd = end
+    }
+    for (const st of project.sticker_clips || []) {
+      if (st.disabled) continue
+      const end = (st.timeline_start || 0) + (st.duration || 0)
+      if (end > maxEnd) maxEnd = end
+    }
+    for (const sub of project.subtitles || []) {
+      if (sub.deleted || sub.is_silence) continue
+      if (sub.timeline_end != null && sub.timeline_end > maxEnd) maxEnd = sub.timeline_end
     }
   }
   return Math.max(0, maxEnd)
@@ -326,11 +433,13 @@ export interface ActiveClipHit {
 }
 
 export function findActiveV1AtTime(clips: TimelineClip[], t: number): ActiveClipHit | null {
-  const active = clips
+  const active = expandCompoundClips(clips)
     .filter((c) => c.track === 'V1' && !c.disabled)
     .sort((a, b) => a.timeline_start - b.timeline_start)
   if (!active.length) return null
   const clamped = Math.max(0, t)
+  // Prefer later overlapping clip during xfade transition midpoint, otherwise normal range match
+  let match: ActiveClipHit | null = null
   for (let i = 0; i < active.length; i++) {
     const c = active[i]
     const dur = clipDuration(c)
@@ -340,7 +449,7 @@ export function findActiveV1AtTime(clips: TimelineClip[], t: number): ActiveClip
       const local = Math.max(0, Math.min(dur, clamped - c.timeline_start))
       const info = timelineOffsetToSourceInfo(c, local)
       const src = Math.min(c.source_end, c.source_start + info.sourceOffset)
-      return {
+      match = {
         clip: c,
         clipLocalTime: local,
         sourceTime: src,
@@ -349,7 +458,7 @@ export function findActiveV1AtTime(clips: TimelineClip[], t: number): ActiveClip
       }
     }
   }
-  return null
+  return match
 }
 
 export function evaluateAudioVolume(
@@ -524,6 +633,12 @@ export function sourceTimeToTimeline(
   return null
 }
 
+export interface TimelineMappedWord {
+  word: string
+  start: number
+  end: number
+}
+
 export interface MappedSubtitle {
   id: string
   asset_id: string
@@ -534,6 +649,8 @@ export interface MappedSubtitle {
   clip_id: string
   track_index: number
   is_standalone: boolean
+  words?: TimelineMappedWord[]
+  style_override?: Partial<SubtitleStyle> | null
 }
 
 export function evaluateClipTransform(clip: TimelineClip, clipLocalTime: number) {
@@ -560,8 +677,17 @@ export function evaluateClipTransform(clip: TimelineClip, clipLocalTime: number)
     if (clipLocalTime >= a.time && clipLocalTime <= b.time) {
       const span = Math.max(0.0001, b.time - a.time)
       const rawT = (clipLocalTime - a.time) / span
-      // Smooth ease-in-out cubic interpolation like CapCut/Jianying
-      const t = rawT < 0.5 ? 2 * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 2) / 2
+      const easing = a.easing || 'ease_in_out'
+      let t = rawT
+      if (easing === 'linear') {
+        t = rawT
+      } else if (easing === 'ease_in') {
+        t = rawT * rawT
+      } else if (easing === 'ease_out') {
+        t = 1 - (1 - rawT) * (1 - rawT)
+      } else {
+        t = rawT < 0.5 ? 2 * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 2) / 2
+      }
       return {
         ...base,
         scale: a.scale + (b.scale - a.scale) * t,
@@ -586,7 +712,7 @@ export function getSubtitleTrackCount(project: ProjectState): number {
 }
 
 export function mapSubtitlesToTimeline(project: ProjectState): MappedSubtitle[] {
-  const activeV1 = recomputeV1(project.clips, project.magnet_enabled ?? true).filter(
+  const activeV1 = expandCompoundClips(recomputeV1(project.clips, project.magnet_enabled ?? true)).filter(
     (c) => c.track === 'V1' && !c.disabled,
   )
   const out: MappedSubtitle[] = []
@@ -596,7 +722,6 @@ export function mapSubtitlesToTimeline(project: ProjectState): MappedSubtitle[] 
     const trackIdx = sub.track_index ?? 0
     const isStandalone = (sub.timeline_start != null && sub.timeline_end != null) || !sub.asset_id
 
-    // Standalone / independent timeline subtitle (keep visible on timeline even while user clears text to retype!)
     if (isStandalone) {
       const s = Math.max(0, sub.timeline_start ?? sub.source_start ?? 0)
       const e = sub.timeline_end ?? sub.source_end ?? s + 3
@@ -611,6 +736,7 @@ export function mapSubtitlesToTimeline(project: ProjectState): MappedSubtitle[] 
         clip_id: '',
         track_index: trackIdx,
         is_standalone: true,
+        style_override: sub.style_override ?? null,
       })
       continue
     }
@@ -624,6 +750,20 @@ export function mapSubtitlesToTimeline(project: ProjectState): MappedSubtitle[] 
       if (ovEnd - ovStart < 0.06) continue
       const tlStart = clip.timeline_start + sourceOffsetToTimelineOffset(clip, ovStart - clip.source_start)
       const tlEnd = clip.timeline_start + sourceOffsetToTimelineOffset(clip, ovEnd - clip.source_start)
+      const mappedWords: TimelineMappedWord[] = []
+      if (sub.words && sub.words.length > 0) {
+        for (const w of sub.words) {
+          if (w.deleted || !w.word) continue
+          const ws = Math.max(w.start, clip.source_start)
+          const we = Math.min(w.end, clip.source_end)
+          if (we <= ws) continue
+          mappedWords.push({
+            word: w.word,
+            start: clip.timeline_start + sourceOffsetToTimelineOffset(clip, ws - clip.source_start),
+            end: clip.timeline_start + sourceOffsetToTimelineOffset(clip, we - clip.source_start),
+          })
+        }
+      }
       out.push({
         id: sub.id,
         asset_id: sub.asset_id,
@@ -634,6 +774,8 @@ export function mapSubtitlesToTimeline(project: ProjectState): MappedSubtitle[] 
         clip_id: clip.id,
         track_index: trackIdx,
         is_standalone: false,
+        words: mappedWords.length ? mappedWords : undefined,
+        style_override: sub.style_override ?? null,
       })
     }
   }
@@ -650,6 +792,7 @@ export function cutSourceIntervalOnV1(
   cutStart: number,
   cutEnd: number,
   isSilence: boolean,
+  magnetEnabled = true,
 ): TimelineClip[] {
   if (cutEnd - cutStart < 0.06) return clips
   const result: TimelineClip[] = []
@@ -696,7 +839,7 @@ export function cutSourceIntervalOnV1(
     }
   }
 
-  return recomputeV1(result)
+  return recomputeV1(result, magnetEnabled)
 }
 
 export function restoreSourceIntervalOnV1(
@@ -704,6 +847,7 @@ export function restoreSourceIntervalOnV1(
   assetId: string,
   start: number,
   end: number,
+  magnetEnabled = true,
 ): TimelineClip[] {
   const updated = clips.map((c) => {
     if (c.track !== 'V1' || !c.disabled || c.asset_id !== assetId) return c
@@ -714,7 +858,7 @@ export function restoreSourceIntervalOnV1(
     }
     return c
   })
-  return recomputeV1(updated)
+  return recomputeV1(updated, magnetEnabled)
 }
 
 export function formatTimecode(sec: number): string {
@@ -782,11 +926,24 @@ export function applySubtitlePreset(
   }
 }
 
-export function getActiveSpeechWindows(subtitles: SubtitleSegment[], clips: TimelineClip[]): Array<[number, number]> {
-  const activeV1 = recomputeV1(clips).filter((c) => c.track === 'V1' && !c.disabled)
+export function getActiveSpeechWindows(
+  subtitles: SubtitleSegment[],
+  clips: TimelineClip[],
+  magnetEnabled = true,
+  voiceoverClips: VoiceoverClip[] = [],
+): Array<[number, number]> {
+  const activeV1 = expandCompoundClips(recomputeV1(clips, magnetEnabled)).filter(
+    (c) => c.track === 'V1' && !c.disabled,
+  )
   const windows: Array<[number, number]> = []
   for (const sub of subtitles) {
     if (sub.deleted || sub.is_silence || !sub.text.trim()) continue
+    if (sub.timeline_start != null && sub.timeline_end != null) {
+      if (sub.timeline_end - sub.timeline_start >= 0.05) {
+        windows.push([sub.timeline_start, sub.timeline_end])
+      }
+      continue
+    }
     for (const clip of activeV1) {
       if (clip.asset_id !== sub.asset_id) continue
       const ovStart = Math.max(sub.source_start, clip.source_start)
@@ -795,6 +952,14 @@ export function getActiveSpeechWindows(subtitles: SubtitleSegment[], clips: Time
       const tlStart = clip.timeline_start + sourceOffsetToTimelineOffset(clip, ovStart - clip.source_start)
       const tlEnd = clip.timeline_start + sourceOffsetToTimelineOffset(clip, ovEnd - clip.source_start)
       windows.push([tlStart, tlEnd])
+    }
+  }
+  for (const vo of voiceoverClips) {
+    if (vo.disabled) continue
+    const spd = Math.max(0.2, vo.speed ?? 1)
+    const dur = Math.max(0, (vo.source_end ?? vo.duration) - (vo.source_start ?? 0)) / spd
+    if (dur >= 0.05) {
+      windows.push([vo.timeline_start || 0, (vo.timeline_start || 0) + dur])
     }
   }
   return windows

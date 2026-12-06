@@ -160,9 +160,9 @@ def main() -> int:
             source_end=clip_dur,
             timeline_start=0.0,
             color=ColorSettings(
-                exposure=0.04,
+                brightness=0.04,
                 contrast=1.06,
-                skin_smooth=0.35,
+                beauty_smooth=0.35,
                 tone_curve=[
                     ToneCurvePoint(x=0.0, y=0.0),
                     ToneCurvePoint(x=0.25, y=0.19),
@@ -183,7 +183,7 @@ def main() -> int:
             source_end=min(clip_dur, 1.8),
             timeline_start=0.3,
             transform=TransformSettings(scale=0.36, pos_x=0.28, pos_y=-0.22, opacity=0.95),
-            mask=MaskSettings(type="circle", center_x=0.5, center_y=0.5, width=0.72, height=0.72, feather=0.16, invert=False),
+            mask=MaskSettings(type="circle", center_x=0.5, center_y=0.5, size=0.72, feather=0.16, invert=False),
         )
         proj.clips = [v1_clip, v2_clip]
 

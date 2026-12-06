@@ -178,3 +178,15 @@ def get_lut_path(lut_id: Optional[str]) -> Optional[Path]:
     if candidate.exists() and candidate.suffix.lower() == ".cube":
         return candidate
     return None
+
+
+def delete_lut(lut_id: str) -> bool:
+    """Delete a user-imported .cube LUT file. Built-in LUTs are protected."""
+    safe = Path(lut_id).name
+    if safe.startswith("Builtin_"):
+        raise ValueError("内置 LUT 不可删除")
+    candidate = LUTS_DIR / safe
+    if not candidate.exists() or candidate.suffix.lower() != ".cube":
+        raise FileNotFoundError(f"未找到 LUT: {lut_id}")
+    candidate.unlink()
+    return True

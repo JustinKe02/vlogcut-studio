@@ -1,15 +1,18 @@
 import type {
-  AiConfig,
-  AiRoughCutPlan,
+  AgentActionLog,
+  AgentBridgeInfo,
   AspectRatio,
   CacheStats,
   ChaptersResult,
   ColorSettings,
+  DeviceType,
   HighlightShot,
+  LocalFontInfo,
   LutPreset,
   MediaAsset,
   NgCandidate,
   OfflineModelsStatus,
+  ProjectBackupInfo,
   ProjectState,
   ProjectSummary,
   SfxItem,
@@ -19,6 +22,7 @@ import type {
   TtsVoice,
   UserPresets,
   VisualSearchHit,
+  VramStatus,
   WaveformData,
 } from '../types'
 import { resolveApiUrl } from '../utils/nativeBridge'
@@ -41,6 +45,12 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getSystemInfo: () => req<SystemInfo>('/api/system/info'),
+  listFonts: () => req<{ fonts: LocalFontInfo[] }>('/api/system/fonts'),
+  getVramStatus: () => req<VramStatus>('/api/system/vram'),
+  unloadVram: () =>
+    req<{ ok: boolean; unloaded: string[]; vram: VramStatus }>('/api/system/vram/unload', {
+      method: 'POST',
+    }),
 
   // Projects
   listProjects: () => req<ProjectSummary[]>('/api/projects'),
@@ -49,6 +59,20 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name, aspect_ratio }),
+    }),
+  duplicateProject: (id: string, newName?: string) =>
+    req<ProjectState>(`/api/projects/${id}/duplicate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ new_name: newName || null }),
+    }),
+  listBackups: (id: string) =>
+    req<{ backups: ProjectBackupInfo[] }>(`/api/projects/${id}/backups`),
+  restoreBackupFile: (id: string, filename?: string) =>
+    req<{ project: ProjectState }>(`/api/projects/${id}/backups/restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename: filename || null }),
     }),
   getProject: (id: string) => req<ProjectState>(`/api/projects/${id}`),
   saveProject: (project: ProjectState) =>
@@ -59,6 +83,41 @@ export const api = {
     }),
   deleteProject: (id: string) =>
     req<{ ok: boolean }>(`/api/projects/${id}`, { method: 'DELETE' }),
+
+  // Asset Management & Proxy Rebuild
+  deleteAsset: (projectId: string, assetId: string) =>
+    req<{ project: ProjectState }>(`/api/projects/${projectId}/assets/${assetId}`, {
+      method: 'DELETE',
+    }),
+  updateAsset: (
+    projectId: string,
+    assetId: string,
+    patch: {
+      name?: string
+      folder?: string
+      tag?: 'none' | 'highlight' | 'maybe' | 'reject'
+      ambient_protected?: boolean
+      creation_time?: string
+      device_type?: DeviceType
+    },
+  ) =>
+    req<{ project: ProjectState; asset: MediaAsset }>(
+      `/api/projects/${projectId}/assets/${assetId}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      },
+    ),
+  rebuildProxies: (projectId: string, assetIds: string[] = [], force = false) =>
+    req<{ project: ProjectState; tasks: TaskInfo[]; rebuilt: number }>(
+      `/api/projects/${projectId}/assets/rebuild-proxies`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ asset_ids: assetIds, force }),
+      },
+    ),
 
   // Media Import
   uploadMedia: async (projectId: string, files: File[]) => {
@@ -188,6 +247,10 @@ export const api = {
     if (!res.ok) throw new Error(`LUT 加载失败: ${lutId}`)
     return res.text()
   },
+  deleteLut: (lutId: string) =>
+    req<{ ok: boolean; luts: LutPreset[] }>(`/api/luts/${encodeURIComponent(lutId)}`, {
+      method: 'DELETE',
+    }),
 
   // SVIP AI: Neural TTS, Bilingual Translation & Video Stabilization
   listTtsVoices: () => req<TtsVoice[]>('/api/tts/voices'),
@@ -259,8 +322,42 @@ export const api = {
       body: JSON.stringify({ image_data_url: imageDataUrl, filename }),
     }),
 
-  // Offline Status, Personal Presets, Glossary & F-Drive Cache
+  // Offline Model Hub, Personal Presets, Glossary & Cache
   getOfflineModelsStatus: () => req<OfflineModelsStatus>('/api/models/offline-status'),
+  downloadOfflineModel: (modelKey: string) =>
+    req<TaskInfo>('/api/models/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model_key: modelKey }),
+    }),
+  deleteOfflineModel: (modelKey: string) =>
+    req<{ result: Record<string, unknown>; status: OfflineModelsStatus }>('/api/models/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model_key: modelKey }),
+    }),
+  setStrictOfflineMode: (enabled: boolean) =>
+    req<{ strict_offline: boolean; status: OfflineModelsStatus }>('/api/models/strict-offline', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    }),
+  privacyBlurClip: (
+    projectId: string,
+    opts: {
+      clip_id: string
+      x: number
+      y: number
+      radius?: number
+      strength?: number
+      track_motion?: boolean
+    },
+  ) =>
+    req<TaskInfo>(`/api/projects/${projectId}/media/privacy-blur`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(opts),
+    }),
   getPresets: () => req<UserPresets>('/api/presets'),
   updateGlossary: (terms: string[], replacements: Array<{ wrong: string; right: string }>) =>
     req<UserPresets>('/api/presets/glossary', {
@@ -302,7 +399,14 @@ export const api = {
     }),
   trackSubject: (
     projectId: string,
-    opts: { clip_id: string; label_text: string; target_mode: 'person' | 'point'; init_x?: number; init_y?: number },
+    opts: {
+      clip_id: string
+      label_text: string
+      target_mode: 'person' | 'point'
+      init_x?: number
+      init_y?: number
+      overlay_id?: string | null
+    },
   ) =>
     req<TaskInfo>(`/api/projects/${projectId}/media/track-subject`, {
       method: 'POST',
@@ -366,10 +470,15 @@ export const api = {
     projectId: string,
     opts: {
       filename?: string
+      output_dir?: string | null
       resolution: '1080p' | '4k' | '720p'
       fps?: 24 | 30 | 60
       quality?: 'high' | 'medium' | 'low'
       bit_depth: 8 | 10
+      codec?: 'auto' | 'h264' | 'hevc' | 'prores'
+      audio_bitrate?: '128k' | '192k' | '256k' | '320k'
+      custom_crf?: number | null
+      sequence_id?: string | null
       burn_subtitles: boolean
       export_srt: boolean
       use_hw_accel: boolean
@@ -382,6 +491,30 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(opts),
+    }),
+
+  exportBatchSequences: (
+    projectId: string,
+    sequenceIds: string[],
+    exportOpts: {
+      filename?: string
+      output_dir?: string | null
+      resolution: '1080p' | '4k' | '720p'
+      fps?: 24 | 30 | 60
+      quality?: 'high' | 'medium' | 'low'
+      bit_depth: 8 | 10
+      codec?: 'auto' | 'h264' | 'hevc' | 'prores'
+      audio_bitrate?: '128k' | '192k' | '256k' | '320k'
+      burn_subtitles: boolean
+      export_srt: boolean
+      use_hw_accel: boolean
+      export_format?: 'mp4' | 'mp3' | 'wav' | 'gif'
+    },
+  ) =>
+    req<TaskInfo>(`/api/projects/${projectId}/export/batch-sequences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sequence_ids: sequenceIds, export_opts: exportOpts }),
     }),
 
   exportJianying: (
@@ -426,42 +559,26 @@ export const api = {
       body: JSON.stringify(opts),
     }),
 
-  // Configurable AI Assistant API
-  getAiConfig: () => req<AiConfig>('/api/ai/config'),
-  saveAiConfig: (opts: {
-    provider?: string
-    base_url?: string
-    api_key?: string
-    model?: string
-    temperature?: number
-    max_tokens?: number
+  // Local AI Agent Control Bridge (MCP / CLI / HTTP Live Control)
+  getAgentSchema: () => req<AgentBridgeInfo>('/api/agent/schema'),
+  getAgentContext: (projectId?: string) =>
+    req<Record<string, unknown>>(projectId ? `/api/agent/context?project_id=${projectId}` : '/api/agent/context'),
+  getAgentLogs: () => req<{ logs: AgentActionLog[] }>('/api/agent/logs'),
+  executeAgentActions: (opts: {
+    project_id?: string
+    action?: string
+    params?: Record<string, unknown>
+    actions?: Array<{ action: string; params?: Record<string, unknown> }>
+    source?: string
   }) =>
-    req<AiConfig>('/api/ai/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(opts),
-    }),
-  testAiConnection: (opts?: {
-    provider?: string
-    base_url?: string
-    api_key?: string
-    model?: string
-  }) =>
-    req<{ ok: boolean; model: string; latency_ms: number; reply: string }>('/api/ai/test', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(opts || {}),
-    }),
-  generateAiRoughCut: (
-    projectId: string,
-    opts: {
-      instruction: string
-      mode?: 'rough_cut' | 'polish_subtitles' | 'chapters_and_titles' | 'highlights'
-      target_duration_sec?: number | null
-      include_thumbnails?: boolean
-    },
-  ) =>
-    req<AiRoughCutPlan>(`/api/projects/${projectId}/ai/rough-cut`, {
+    req<{
+      ok: boolean
+      project_id: string
+      mutated: boolean
+      summary: string
+      results: Array<Record<string, unknown>>
+      log_entry?: AgentActionLog
+    }>('/api/agent/execute', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(opts),

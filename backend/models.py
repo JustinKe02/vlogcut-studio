@@ -45,6 +45,7 @@ class ColorSettings(BaseModel):
     contrast: float = Field(default=1.0, ge=0.5, le=2.0)
     saturation: float = Field(default=1.0, ge=0.0, le=2.0)
     temperature: float = Field(default=0.0, ge=-1.0, le=1.0)
+    tint: float = Field(default=0.0, ge=-1.0, le=1.0)
     highlights: float = Field(default=0.0, ge=-1.0, le=1.0)
     shadows: float = Field(default=0.0, ge=-1.0, le=1.0)
     sharpness: float = Field(default=0.0, ge=0.0, le=1.0)
@@ -52,18 +53,25 @@ class ColorSettings(BaseModel):
     vignette: float = Field(default=0.0, ge=0.0, le=1.0)
     enhance_quality: bool = False
     filter_preset: Literal["none", "teal_orange", "jp_fresh", "fuji_film", "black_gold", "warm_retro", "bw_doc"] = "none"
+    hdr_tone_map: Literal["none", "hlg_to_709", "pq_to_709"] = "none"
     hsl: Dict[str, HslChannel] = Field(default_factory=dict)
     tone_curve: List[ToneCurvePoint] = Field(default_factory=list)
-    # 3-Way Color Wheels (Shadows / Midtones / Highlights RGB shifts in [-0.5, 0.5])
+    tone_curve_r: List[ToneCurvePoint] = Field(default_factory=list)
+    tone_curve_g: List[ToneCurvePoint] = Field(default_factory=list)
+    tone_curve_b: List[ToneCurvePoint] = Field(default_factory=list)
+    # 3-Way Color Wheels (Shadows / Midtones / Highlights RGB shifts in [-0.5, 0.5] + Lift/Gamma/Gain luma)
     wheel_shadows_r: float = Field(default=0.0, ge=-0.5, le=0.5)
     wheel_shadows_g: float = Field(default=0.0, ge=-0.5, le=0.5)
     wheel_shadows_b: float = Field(default=0.0, ge=-0.5, le=0.5)
+    wheel_shadows_y: float = Field(default=0.0, ge=-0.5, le=0.5)
     wheel_mids_r: float = Field(default=0.0, ge=-0.5, le=0.5)
     wheel_mids_g: float = Field(default=0.0, ge=-0.5, le=0.5)
     wheel_mids_b: float = Field(default=0.0, ge=-0.5, le=0.5)
+    wheel_mids_y: float = Field(default=0.0, ge=-0.5, le=0.5)
     wheel_highs_r: float = Field(default=0.0, ge=-0.5, le=0.5)
     wheel_highs_g: float = Field(default=0.0, ge=-0.5, le=0.5)
     wheel_highs_b: float = Field(default=0.0, ge=-0.5, le=0.5)
+    wheel_highs_y: float = Field(default=0.0, ge=-0.5, le=0.5)
     beauty_smooth: float = Field(default=0.0, ge=0.0, le=1.0)
     beauty_whiten: float = Field(default=0.0, ge=0.0, le=1.0)
     beauty_rosy: float = Field(default=0.0, ge=0.0, le=1.0)
@@ -99,6 +107,7 @@ class ClipKeyframe(BaseModel):
     pos_y: float = 0.0
     rotation: float = 0.0
     opacity: float = 1.0
+    easing: Literal["linear", "ease_in_out", "ease_in", "ease_out"] = "ease_in_out"
 
 
 class CropSettings(BaseModel):
@@ -339,6 +348,7 @@ class BgmClip(BaseModel):
     volume_keyframes: List[AudioKeyframe] = Field(default_factory=list)
     beat_markers: List[float] = Field(default_factory=list)
     waveform_url: Optional[str] = None
+    loop: bool = False
     disabled: bool = False
 
 
@@ -362,6 +372,7 @@ class SubtitleSegment(BaseModel):
     words: List[TranscriptWord] = Field(default_factory=list)
     is_silence: bool = False
     deleted: bool = False
+    style_override: Optional[Dict[str, object]] = None
 
 
 class SubtitleStyle(BaseModel):
@@ -375,9 +386,15 @@ class SubtitleStyle(BaseModel):
     shadow_enabled: bool = True
     bg_color: str = "rgba(0,0,0,0.58)"
     bg_enabled: bool = False
-    pos_y: float = Field(default=0.88, ge=0.1, le=0.96)
+    pos_y: float = Field(default=0.88, ge=0.05, le=0.96)
     animation: Literal["none", "karaoke", "pop", "highlight"] = "none"
     highlight_color: str = "#FFE047"
+    secondary_enabled: bool = True
+    secondary_font_size: int = 32
+    secondary_color: str = "#E2E8F0"
+    letter_spacing: int = 0
+    bold: bool = True
+    italic: bool = False
 
 
 class TimelineSequence(BaseModel):
@@ -402,10 +419,19 @@ class ProjectState(BaseModel):
     name: str
     created_at: str
     updated_at: str
+    revision: int = 0
     aspect_ratio: Literal["16:9", "9:16", "4:3"] = "16:9"
     fps: float = 30.0
     normalize_loudness: bool = True
     magnet_enabled: bool = True
+    track_locks: Dict[str, bool] = Field(default_factory=dict)
+    track_hidden: Dict[str, bool] = Field(default_factory=dict)
+    track_muted: Dict[str, bool] = Field(default_factory=dict)
+    track_solo: Dict[str, bool] = Field(default_factory=dict)
+    track_volumes: Dict[str, float] = Field(default_factory=dict)
+    track_pans: Dict[str, float] = Field(default_factory=dict)
+    master_volume: float = Field(default=1.0, ge=0.0, le=2.0)
+    subtitle_track_styles: Dict[str, Dict[str, object]] = Field(default_factory=dict)
     assets: List[MediaAsset] = Field(default_factory=list)
     media_folders: List[str] = Field(default_factory=list)
     clips: List[TimelineClip] = Field(default_factory=list)
@@ -464,16 +490,21 @@ class TranscribeRequest(BaseModel):
 
 class ExportMp4Request(BaseModel):
     filename: Optional[str] = None
+    output_dir: Optional[str] = None
     resolution: Literal["1080p", "4k", "720p"] = "1080p"
     fps: Literal[24, 30, 60] = 30
     quality: Literal["high", "medium", "low"] = "high"
     bit_depth: Literal[8, 10] = 8
+    codec: Literal["auto", "h264", "hevc", "prores"] = "auto"
+    audio_bitrate: Literal["128k", "192k", "256k", "320k"] = "192k"
+    custom_crf: Optional[int] = Field(default=None, ge=10, le=35)
     burn_subtitles: bool = True
     export_srt: bool = True
     use_hw_accel: bool = True
     export_format: Literal["mp4", "mp3", "wav", "gif"] = "mp4"
     range_start: Optional[float] = None
     range_end: Optional[float] = None
+    sequence_id: Optional[str] = None
 
 
 class BeatDetectRequest(BaseModel):
@@ -496,30 +527,32 @@ class ExportJianyingRequest(BaseModel):
 
 
 class CropSaveImageRequest(BaseModel):
-    top: float = Field(default=0.0, ge=0.0, le=0.45)
-    bottom: float = Field(default=0.0, ge=0.0, le=0.45)
-    left: float = Field(default=0.0, ge=0.0, le=0.45)
-    right: float = Field(default=0.0, ge=0.0, le=0.45)
+    top: float = Field(default=0.0, ge=0.0, le=0.48)
+    bottom: float = Field(default=0.0, ge=0.0, le=0.48)
+    left: float = Field(default=0.0, ge=0.0, le=0.48)
+    right: float = Field(default=0.0, ge=0.0, le=0.48)
     rotation: float = 0.0
     flip_horizontal: bool = False
+    ratio: Optional[str] = None
     ratio_label: str = "16x9"
+    replace_clip_id: Optional[str] = None
 
 
-class AiConfigUpdateRequest(BaseModel):
-    provider: Literal["deepseek", "qwen", "gemini", "openai", "ollama", "custom"] = "deepseek"
-    base_url: str = "https://api.deepseek.com/v1"
-    api_key: Optional[str] = None
-    model: str = "deepseek-chat"
-    temperature: float = Field(default=0.3, ge=0.0, le=1.5)
-    send_thumbnails: bool = False
-    system_prompt_extra: str = ""
+class AgentActionItem(BaseModel):
+    action: str
+    params: Dict[str, object] = Field(default_factory=dict)
 
 
-class AiRoughCutRequest(BaseModel):
-    instruction: str
-    mode: Literal["smart_cut", "reorder_highlights", "script_polish", "chat_only"] = "smart_cut"
-    target_duration_sec: Optional[float] = None
-    include_thumbnails: bool = False
+class AgentExecuteRequest(BaseModel):
+    project_id: Optional[str] = None
+    action: Optional[str] = None
+    params: Dict[str, object] = Field(default_factory=dict)
+    actions: Optional[List[AgentActionItem]] = None
+    source: str = "local_ai"
+
+
+class AgentActiveProjectRequest(BaseModel):
+    project_id: str
 
 
 class FreezeFrameRequest(BaseModel):
@@ -530,7 +563,7 @@ class FreezeFrameRequest(BaseModel):
 
 class TtsRequest(BaseModel):
     text: str
-    voice: str = "zh-CN-XiaoxiaoNeural"
+    voice: str = "win_local::auto"
     rate: str = "+0%"
     timeline_start: float = 0.0
     name: str = ""
@@ -610,3 +643,47 @@ class VisualSearchRequest(BaseModel):
 class AutoHighlightsRequest(BaseModel):
     max_shots: int = Field(default=6, ge=2, le=15)
     clip_len_sec: float = Field(default=4.0, ge=2.0, le=12.0)
+
+
+class UpdateAssetRequest(BaseModel):
+    name: Optional[str] = None
+    folder: Optional[str] = None
+    tag: Optional[Literal["none", "highlight", "maybe", "reject"]] = None
+    ambient_protected: Optional[bool] = None
+    creation_time: Optional[str] = None
+    device_type: Optional[Literal["dji_action5_log", "phone_log", "standard"]] = None
+
+
+class RebuildProxiesRequest(BaseModel):
+    asset_ids: Optional[List[str]] = None
+    force: bool = False
+
+
+class RestoreBackupRequest(BaseModel):
+    filename: Optional[str] = None
+
+
+class DuplicateProjectRequest(BaseModel):
+    new_name: Optional[str] = None
+
+
+class ModelManageRequest(BaseModel):
+    model_key: str
+
+
+class StrictOfflineRequest(BaseModel):
+    enabled: bool
+
+
+class PrivacyBlurRequest(BaseModel):
+    clip_id: str
+    x: float = Field(default=0.5, ge=0.05, le=0.95)
+    y: float = Field(default=0.35, ge=0.05, le=0.95)
+    radius: float = Field(default=0.14, ge=0.04, le=0.4)
+    strength: int = Field(default=24, ge=8, le=60)
+    track_motion: bool = True
+
+
+class ExportBatchSequencesRequest(BaseModel):
+    sequence_ids: List[str] = Field(default_factory=list)
+    export_opts: ExportMp4Request = Field(default_factory=ExportMp4Request)

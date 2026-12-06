@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertTriangle,
   Camera,
   Columns2,
   Crop,
+  Crosshair,
   Eye,
   EyeOff,
   Film,
@@ -14,11 +16,21 @@ import {
   RotateCcw,
   SkipBack,
   SkipForward,
+  Sliders,
   Volume2,
 } from 'lucide-react'
 import { api } from '../api/client'
 import { useEditorStore } from '../store/editorStore'
-import type { BgmClip, ColorSettings, CropSettings, MediaAsset, TextFontPreset } from '../types'
+import type {
+  AudioEqPreset,
+  BgmClip,
+  ColorSettings,
+  CropSettings,
+  MediaAsset,
+  SubtitleStyle,
+  TextFontPreset,
+  VoiceoverClip,
+} from '../types'
 import { resolveApiUrl } from '../utils/nativeBridge'
 import {
   clipDuration,
@@ -116,22 +128,61 @@ function mergeAdjustmentColor(base: ColorSettings, adj?: ColorSettings | null): 
     lut_id: adj.lut_enabled && adj.lut_id ? adj.lut_id : base.lut_id,
     lut_enabled: (adj.lut_enabled && Boolean(adj.lut_id)) || base.lut_enabled,
     lut_intensity: adj.lut_enabled && adj.lut_id ? adj.lut_intensity : base.lut_intensity,
+    hdr_tone_map: adj.hdr_tone_map && adj.hdr_tone_map !== 'none' ? adj.hdr_tone_map : base.hdr_tone_map,
     brightness: (base.brightness || 0) + (adj.brightness || 0),
     contrast: (base.contrast ?? 1) * (adj.contrast ?? 1),
     saturation: (base.saturation ?? 1) * (adj.saturation ?? 1),
     temperature: (base.temperature || 0) + (adj.temperature || 0),
+    tint: (base.tint || 0) + (adj.tint || 0),
+    highlights: (base.highlights || 0) + (adj.highlights || 0),
+    shadows: (base.shadows || 0) + (adj.shadows || 0),
     vignette: Math.min(1, (base.vignette || 0) + (adj.vignette || 0)),
     filter_preset: adj.filter_preset && adj.filter_preset !== 'none' ? adj.filter_preset : base.filter_preset,
     tone_curve: adj.tone_curve && adj.tone_curve.length >= 2 ? adj.tone_curve : base.tone_curve,
+    tone_curve_r: adj.tone_curve_r && adj.tone_curve_r.length >= 2 ? adj.tone_curve_r : base.tone_curve_r,
+    tone_curve_g: adj.tone_curve_g && adj.tone_curve_g.length >= 2 ? adj.tone_curve_g : base.tone_curve_g,
+    tone_curve_b: adj.tone_curve_b && adj.tone_curve_b.length >= 2 ? adj.tone_curve_b : base.tone_curve_b,
     wheel_shadows_r: (base.wheel_shadows_r || 0) + (adj.wheel_shadows_r || 0),
     wheel_shadows_g: (base.wheel_shadows_g || 0) + (adj.wheel_shadows_g || 0),
     wheel_shadows_b: (base.wheel_shadows_b || 0) + (adj.wheel_shadows_b || 0),
+    wheel_shadows_y: (base.wheel_shadows_y || 0) + (adj.wheel_shadows_y || 0),
     wheel_mids_r: (base.wheel_mids_r || 0) + (adj.wheel_mids_r || 0),
     wheel_mids_g: (base.wheel_mids_g || 0) + (adj.wheel_mids_g || 0),
     wheel_mids_b: (base.wheel_mids_b || 0) + (adj.wheel_mids_b || 0),
+    wheel_mids_y: (base.wheel_mids_y || 0) + (adj.wheel_mids_y || 0),
     wheel_highs_r: (base.wheel_highs_r || 0) + (adj.wheel_highs_r || 0),
     wheel_highs_g: (base.wheel_highs_g || 0) + (adj.wheel_highs_g || 0),
     wheel_highs_b: (base.wheel_highs_b || 0) + (adj.wheel_highs_b || 0),
+    wheel_highs_y: (base.wheel_highs_y || 0) + (adj.wheel_highs_y || 0),
+  }
+}
+
+function applyEqNodeParams(eq: AudioEqPreset | undefined, hp: BiquadFilterNode, lp: BiquadFilterNode, peak: BiquadFilterNode) {
+  if (eq === 'telephone') {
+    hp.frequency.value = 420
+    lp.frequency.value = 3200
+    peak.frequency.value = 1500
+    peak.gain.value = 4
+  } else if (eq === 'radio') {
+    hp.frequency.value = 320
+    lp.frequency.value = 4200
+    peak.frequency.value = 2200
+    peak.gain.value = 5.5
+  } else if (eq === 'bass_boost') {
+    hp.frequency.value = 20
+    lp.frequency.value = 20000
+    peak.frequency.value = 110
+    peak.gain.value = 6.5
+  } else if (eq === 'bright') {
+    hp.frequency.value = 60
+    lp.frequency.value = 20000
+    peak.frequency.value = 3800
+    peak.gain.value = 4.5
+  } else {
+    hp.frequency.value = 20
+    lp.frequency.value = 20000
+    peak.frequency.value = 1000
+    peak.gain.value = 0
   }
 }
 
@@ -233,22 +284,47 @@ const ExtraVideoOverlayLayer: React.FC<{
   )
 }
 
-/** Synced independent audio track player for multi-track A1..A8 BGM / SFX / Extracted Audio (with speed & volume keyframes!) */
+/** Synced independent audio track player for multi-track A1..A8 BGM / SFX / Extracted Audio (with Web Audio Gain >100%, Pan, EQ, Loop & Ducking!) */
 const MultiAudioTrackItem: React.FC<{
   bgm: BgmClip
   playhead: number
+  totalDuration: number
   isPlaying: boolean
   shuttleSpeed: number
   muted: boolean
   isSpeaking: boolean
-}> = ({ bgm, playhead, isPlaying, shuttleSpeed, muted, isSpeaking }) => {
+  trackVolume: number
+  trackPan: number
+  masterVolume: number
+}> = ({
+  bgm,
+  playhead,
+  totalDuration,
+  isPlaying,
+  shuttleSpeed,
+  muted,
+  isSpeaking,
+  trackVolume,
+  trackPan,
+  masterVolume,
+}) => {
   const aRef = useRef<HTMLAudioElement>(null)
+  const webAudioRef = useRef<{
+    ctx: AudioContext
+    gain: GainNode
+    panner: StereoPannerNode
+    hp: BiquadFilterNode
+    lp: BiquadFilterNode
+    peak: BiquadFilterNode
+  } | null>(null)
   const src = resolveApiUrl(bgm.audio_url)
   const s0 = bgm.source_start || 0
   const s1 = bgm.source_end > s0 ? bgm.source_end : bgm.duration
   const spd = Math.max(0.5, Math.min(3.0, bgm.speed || 1.0))
-  const dur = Math.max(0.1, (s1 - s0) / spd)
-  const active = !bgm.disabled && playhead >= bgm.timeline_start && playhead <= bgm.timeline_start + dur
+  const singleDur = Math.max(0.1, (s1 - s0) / spd)
+  const effectiveDur = bgm.loop ? Math.max(singleDur, totalDuration - bgm.timeline_start) : singleDur
+  const active =
+    !bgm.disabled && playhead >= bgm.timeline_start && playhead <= bgm.timeline_start + effectiveDur
 
   useEffect(() => {
     const el = aRef.current
@@ -261,6 +337,17 @@ const MultiAudioTrackItem: React.FC<{
   }, [src])
 
   useEffect(() => {
+    return () => {
+      try {
+        webAudioRef.current?.ctx.close()
+      } catch {
+        // ignore
+      }
+      webAudioRef.current = null
+    }
+  }, [])
+
+  useEffect(() => {
     const el = aRef.current
     if (!el) return
     if (!active || muted) {
@@ -271,17 +358,61 @@ const MultiAudioTrackItem: React.FC<{
     const local = Math.max(0, playhead - bgm.timeline_start)
     let env = 1
     if (bgm.fade_in > 0.01 && local < bgm.fade_in) env = Math.min(env, local / bgm.fade_in)
-    if (bgm.fade_out > 0.01 && dur - local < bgm.fade_out) env = Math.min(env, Math.max(0, (dur - local) / bgm.fade_out))
+    if (bgm.fade_out > 0.01 && effectiveDur - local < bgm.fade_out) {
+      env = Math.min(env, Math.max(0, (effectiveDur - local) / bgm.fade_out))
+    }
     const kfVol = evaluateAudioVolume(bgm.volume, bgm.volume_keyframes, local)
     const baseVol = bgm.ducking_enabled && isSpeaking ? Math.min(kfVol, bgm.ducking_volume) : kfVol
-    el.volume = Math.max(0, Math.min(1, baseVol * env))
+    const totalGain = Math.max(0, Math.min(3.0, baseVol * env * trackVolume * masterVolume))
+
+    const needWebAudio =
+      totalGain > 1.0 ||
+      Math.abs(trackPan) > 0.02 ||
+      (bgm.eq_preset && bgm.eq_preset !== 'none')
+    if (needWebAudio && !webAudioRef.current && typeof AudioContext !== 'undefined') {
+      try {
+        const ctx = new AudioContext()
+        const srcNode = ctx.createMediaElementSource(el)
+        const hp = ctx.createBiquadFilter()
+        hp.type = 'highpass'
+        const lp = ctx.createBiquadFilter()
+        lp.type = 'lowpass'
+        const peak = ctx.createBiquadFilter()
+        peak.type = 'peaking'
+        peak.Q.value = 1.2
+        const gain = ctx.createGain()
+        const panner = ctx.createStereoPanner()
+        srcNode.connect(hp)
+        hp.connect(lp)
+        lp.connect(peak)
+        peak.connect(gain)
+        gain.connect(panner)
+        panner.connect(ctx.destination)
+        webAudioRef.current = { ctx, gain, panner, hp, lp, peak }
+      } catch {
+        // ignore
+      }
+    }
+    const wa = webAudioRef.current
+    if (wa) {
+      if (isPlaying && wa.ctx.state === 'suspended') wa.ctx.resume().catch(() => {})
+      applyEqNodeParams(bgm.eq_preset, wa.hp, wa.lp, wa.peak)
+      wa.gain.gain.value = totalGain
+      wa.panner.pan.value = Math.max(-1, Math.min(1, trackPan))
+      el.volume = 1
+    } else {
+      el.volume = Math.max(0, Math.min(1, totalGain))
+    }
+
     try {
       el.playbackRate = Math.max(0.25, Math.min(4, spd * Math.max(0.25, Math.abs(shuttleSpeed || 1))))
     } catch {
       // ignore
     }
 
-    const targetT = Math.min(bgm.duration, s0 + local * spd)
+    const spanSrc = Math.max(0.1, s1 - s0)
+    const offsetInSrc = bgm.loop ? (local * spd) % spanSrc : local * spd
+    const targetT = Math.min(bgm.duration, s0 + offsetInSrc)
     if (el.readyState >= 1 && (!isPlaying || Math.abs(el.currentTime - targetT) > 0.35)) {
       try {
         el.currentTime = targetT
@@ -291,7 +422,145 @@ const MultiAudioTrackItem: React.FC<{
     }
     if (isPlaying && shuttleSpeed > 0) el.play().catch(() => {})
     else el.pause()
-  }, [active, muted, playhead, isPlaying, shuttleSpeed, isSpeaking, bgm, s0, dur, spd])
+  }, [
+    active,
+    muted,
+    playhead,
+    isPlaying,
+    shuttleSpeed,
+    isSpeaking,
+    bgm,
+    s0,
+    s1,
+    effectiveDur,
+    spd,
+    trackVolume,
+    trackPan,
+    masterVolume,
+  ])
+
+  return <audio ref={aRef} preload="auto" crossOrigin="anonymous" className="hidden" />
+}
+
+/** Synced independent Voiceover track player supporting simultaneous overlapping voiceovers, fades, keyframes, EQ, pan & >100% gain! */
+const MultiVoiceoverTrackItem: React.FC<{
+  vo: VoiceoverClip
+  playhead: number
+  isPlaying: boolean
+  shuttleSpeed: number
+  muted: boolean
+  trackVolume: number
+  trackPan: number
+  masterVolume: number
+}> = ({ vo, playhead, isPlaying, shuttleSpeed, muted, trackVolume, trackPan, masterVolume }) => {
+  const aRef = useRef<HTMLAudioElement>(null)
+  const webAudioRef = useRef<{
+    ctx: AudioContext
+    gain: GainNode
+    panner: StereoPannerNode
+    hp: BiquadFilterNode
+    lp: BiquadFilterNode
+    peak: BiquadFilterNode
+  } | null>(null)
+  const src = resolveApiUrl(vo.audio_url)
+  const s0 = vo.source_start ?? 0
+  const s1 = vo.source_end && vo.source_end > s0 ? vo.source_end : vo.duration
+  const spd = Math.max(0.5, Math.min(3.0, vo.speed || 1.0))
+  const dur = Math.max(0.1, (s1 - s0) / spd)
+  const active = !vo.disabled && playhead >= vo.timeline_start && playhead <= vo.timeline_start + dur
+
+  useEffect(() => {
+    const el = aRef.current
+    if (!el || !src) return
+    if (el.getAttribute('data-src') !== src) {
+      el.setAttribute('data-src', src)
+      el.src = src
+      el.load()
+    }
+  }, [src])
+
+  useEffect(() => {
+    return () => {
+      try {
+        webAudioRef.current?.ctx.close()
+      } catch {
+        // ignore
+      }
+      webAudioRef.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    const el = aRef.current
+    if (!el) return
+    if (!active || muted || shuttleSpeed < 0) {
+      el.volume = 0
+      el.pause()
+      return
+    }
+    const local = Math.max(0, playhead - vo.timeline_start)
+    let env = 1
+    const fi = vo.fade_in || 0
+    const fo = vo.fade_out || 0
+    if (fi > 0.01 && local < fi) env = Math.min(env, local / fi)
+    if (fo > 0.01 && dur - local < fo) env = Math.min(env, Math.max(0, (dur - local) / fo))
+    const kfVol = evaluateAudioVolume(vo.volume, vo.volume_keyframes, local)
+    const totalGain = Math.max(0, Math.min(3.0, kfVol * env * trackVolume * masterVolume))
+
+    const needWebAudio =
+      totalGain > 1.0 || Math.abs(trackPan) > 0.02 || (vo.eq_preset && vo.eq_preset !== 'none')
+    if (needWebAudio && !webAudioRef.current && typeof AudioContext !== 'undefined') {
+      try {
+        const ctx = new AudioContext()
+        const srcNode = ctx.createMediaElementSource(el)
+        const hp = ctx.createBiquadFilter()
+        hp.type = 'highpass'
+        const lp = ctx.createBiquadFilter()
+        lp.type = 'lowpass'
+        const peak = ctx.createBiquadFilter()
+        peak.type = 'peaking'
+        peak.Q.value = 1.2
+        const gain = ctx.createGain()
+        const panner = ctx.createStereoPanner()
+        srcNode.connect(hp)
+        hp.connect(lp)
+        lp.connect(peak)
+        peak.connect(gain)
+        gain.connect(panner)
+        panner.connect(ctx.destination)
+        webAudioRef.current = { ctx, gain, panner, hp, lp, peak }
+      } catch {
+        // ignore
+      }
+    }
+    const wa = webAudioRef.current
+    if (wa) {
+      if (isPlaying && wa.ctx.state === 'suspended') wa.ctx.resume().catch(() => {})
+      applyEqNodeParams(vo.eq_preset, wa.hp, wa.lp, wa.peak)
+      wa.gain.gain.value = totalGain
+      wa.panner.pan.value = Math.max(-1, Math.min(1, trackPan))
+      el.volume = 1
+    } else {
+      el.volume = Math.max(0, Math.min(1, totalGain))
+    }
+
+    try {
+      el.playbackRate = Math.max(0.25, Math.min(4, spd * Math.max(0.25, Math.abs(shuttleSpeed || 1))))
+    } catch {
+      // ignore
+    }
+
+    const targetT = Math.min(vo.duration, s0 + local * spd)
+    if (el.readyState >= 1 && (!isPlaying || Math.abs(el.currentTime - targetT) > 0.3)) {
+      try {
+        el.currentTime = targetT
+      } catch {
+        // ignore
+      }
+    }
+    if (isPlaying && shuttleSpeed > 0) el.play().catch(() => {})
+    else el.pause()
+  }, [active, muted, playhead, isPlaying, shuttleSpeed, vo, s0, dur, spd, trackVolume, trackPan, masterVolume])
 
   return <audio ref={aRef} preload="auto" crossOrigin="anonymous" className="hidden" />
 }
@@ -308,7 +577,6 @@ async function fetchCachedLut(lutId: string): Promise<ParsedCubeLut> {
 export const PreviewPlayer: React.FC = () => {
   const {
     project,
-    waveforms,
     selectedClipId,
     selectedStickerId,
     selectedOverlayId,
@@ -332,6 +600,8 @@ export const PreviewPlayer: React.FC = () => {
     mutedSubTracks,
     trackHidden,
     trackSolo,
+    audioMixerOpen,
+    trackPointPickMode,
     setPreviewMode,
     setSourcePlayhead,
     setSourceIn,
@@ -344,6 +614,9 @@ export const PreviewPlayer: React.FC = () => {
     setSplitCompare,
     setSplitPos,
     setPreviewFullscreen,
+    setAudioMixerOpen,
+    setTrackPointPickMode,
+    setPickedTrackPoint,
     openCoverMaker,
     openCropModal,
     pushUndoSnapshot,
@@ -369,11 +642,9 @@ export const PreviewPlayer: React.FC = () => {
   const v2VideoRef = useRef<HTMLVideoElement>(null)
   const v2ImageRef = useRef<HTMLImageElement>(null)
 
-  // Audio refs + Web Audio API Real-Time Denoise / Voice Enhance / A/B Filter Chain
+  // Audio refs + Web Audio API Real-Time Denoise / Voice Enhance / Gain (>100%) / Pan / Stereo VU Analyser
   const vocalsAudioRef = useRef<HTMLAudioElement>(null)
   const bgAudioRef = useRef<HTMLAudioElement>(null)
-  const bgmAudioRef = useRef<HTMLAudioElement>(null)
-  const voAudioRef = useRef<HTMLAudioElement>(null)
   const audioFxRef = useRef<{
     ctx: AudioContext
     hp: BiquadFilterNode
@@ -381,6 +652,14 @@ export const PreviewPlayer: React.FC = () => {
     lowEq: BiquadFilterNode
     highEq: BiquadFilterNode
     comp: DynamicsCompressorNode
+    v1Gain: GainNode
+    v1Pan: StereoPannerNode
+    bgGain: GainNode
+    masterGain: GainNode
+    analyserL: AnalyserNode
+    analyserR: AnalyserNode
+    bufL: Uint8Array<ArrayBuffer>
+    bufR: Uint8Array<ArrayBuffer>
   } | null>(null)
 
   const stageRef = useRef<HTMLDivElement>(null)
@@ -429,7 +708,7 @@ export const PreviewPlayer: React.FC = () => {
       : playhead
 
   const totalDuration = useMemo(
-    () => (project ? getTimelineDuration(project.clips) : 0),
+    () => (project ? getTimelineDuration(project.clips, project) : 0),
     [project],
   )
   const mappedSubtitles = useMemo(
@@ -437,7 +716,15 @@ export const PreviewPlayer: React.FC = () => {
     [project],
   )
   const speechWindows = useMemo(
-    () => (project ? getActiveSpeechWindows(project.subtitles, project.clips) : []),
+    () =>
+      project
+        ? getActiveSpeechWindows(
+            project.subtitles,
+            project.clips,
+            project.magnet_enabled ?? true,
+            project.voiceover_clips || [],
+          )
+        : [],
     [project],
   )
 
@@ -535,6 +822,7 @@ export const PreviewPlayer: React.FC = () => {
     if (!project || previewMode !== 'timeline') return null
     return (
       (project.voiceover_clips || []).find((v) => {
+        if (v.disabled) return false
         const vs = v.source_start ?? 0
         const ve = v.source_end && v.source_end > vs ? v.source_end : v.duration
         const vSpd = Math.max(0.5, Math.min(3.0, v.speed || 1.0))
@@ -752,9 +1040,6 @@ export const PreviewPlayer: React.FC = () => {
   const v2MediaSrcReady = isV2Image ? Boolean(v2ImageSrc) : Boolean(v2ProxySrc)
   const vocalsSrc = resolveApiUrl(activeAsset?.vocals_url)
   const bgSrc = resolveApiUrl(activeAsset?.background_url)
-  const activeBgm = previewMode === 'timeline' ? project?.bgm_clips[0] ?? null : null
-  const bgmSrc = resolveApiUrl(activeBgm?.audio_url)
-  const voSrc = resolveApiUrl(activeVoiceover?.audio_url)
 
   const useStems = Boolean(
     previewMode === 'timeline' &&
@@ -862,31 +1147,23 @@ export const PreviewPlayer: React.FC = () => {
     }
   }, [vocalsSrc, bgSrc])
 
+  // Clean up Web AudioContext on unmount
   useEffect(() => {
-    const ma = bgmAudioRef.current
-    if (ma && bgmSrc && ma.getAttribute('data-src') !== bgmSrc) {
-      ma.setAttribute('data-src', bgmSrc)
-      ma.src = bgmSrc
-      ma.load()
+    return () => {
+      try {
+        audioFxRef.current?.ctx.close()
+      } catch {
+        // ignore
+      }
+      audioFxRef.current = null
     }
-  }, [bgmSrc])
+  }, [])
 
-  useEffect(() => {
-    const vo = voAudioRef.current
-    if (vo && voSrc && vo.getAttribute('data-src') !== voSrc) {
-      vo.setAttribute('data-src', voSrc)
-      vo.src = voSrc
-      vo.load()
-    }
-  }, [voSrc])
-
-  // Real-time audio volumes, fades, ducking, and J/K/L playback rate
+  // Real-time audio volumes, fades, Web Audio Gain (>100%), Pan, Denoise/Voice Enhance, and J/K/L playback rate
   useEffect(() => {
     const vid = videoRef.current
     const va = vocalsAudioRef.current
     const ba = bgAudioRef.current
-    const ma = bgmAudioRef.current
-    const vo = voAudioRef.current
     if (!vid) return
 
     const baseSpd =
@@ -907,100 +1184,24 @@ export const PreviewPlayer: React.FC = () => {
       // ignore
     }
 
-    if (shuttleSpeed < 0) {
-      vid.muted = true
-      if (va) va.volume = 0
-      if (ba) ba.volume = 0
-      if (ma) ma.volume = 0
-      if (vo) vo.volume = 0
-      return
-    }
+    const masterVol = project?.master_volume ?? 1.0
+    const v1TrackVol = project?.track_volumes?.['V1_AUDIO'] ?? 1.0
+    const v1TrackPan = project?.track_pans?.['V1_AUDIO'] ?? 0.0
 
-    if (previewMode === 'source' || !activeClip) {
-      vid.muted = false
-      vid.volume = 1
-      if (va) va.volume = 0
-      if (ba) ba.volume = 0
-      if (ma) ma.volume = 0
-      if (vo) vo.volume = 0
-      return
-    }
+    // Lazily mount Web Audio graph once playback starts (or if gain/pan/denoise/enhance needed) for >100% gain + real stereo VU meter
+    const denoiseOn = previewMode === 'timeline' && Boolean(activeClip) && !audioAbBypass && Boolean(activeClip?.audio.denoise_enabled)
+    const denoiseStr = activeClip?.audio.denoise_strength ?? 0.6
+    const enhanceOn = previewMode === 'timeline' && Boolean(activeClip) && !audioAbBypass && Boolean(activeClip?.audio.voice_enhance)
+    const needFx =
+      isPlaying ||
+      denoiseOn ||
+      enhanceOn ||
+      Math.abs(v1TrackPan) > 0.01 ||
+      v1TrackVol > 1.0 ||
+      masterVol !== 1.0 ||
+      (activeClip?.audio.vocals_volume ?? 1) > 1.0
 
-    // Apply clip fade_in / fade_out envelope live in preview!
-    let env = 1.0
-    if (activeHit) {
-      const cDur = Math.max(0.05, clipDuration(activeClip))
-      if (activeClip.audio.fade_in > 0.01 && activeHit.clipLocalTime < activeClip.audio.fade_in) {
-        env = Math.min(env, activeHit.clipLocalTime / activeClip.audio.fade_in)
-      }
-      if (activeClip.audio.fade_out > 0.01 && cDur - activeHit.clipLocalTime < activeClip.audio.fade_out) {
-        env = Math.min(env, Math.max(0, (cDur - activeHit.clipLocalTime) / activeClip.audio.fade_out))
-      }
-    }
-
-    const muteSpeed = activeClip.audio.mute_on_speedup && baseSpd >= 1.5
-    const anySolo = Object.values(trackSolo).some(Boolean)
-    const v1MutedByTrack = Boolean(trackHidden['V1_AUDIO']) || (anySolo && !trackSolo['V1_AUDIO'])
-    if (muteSpeed || v1MutedByTrack) {
-      vid.muted = true
-      if (va) va.volume = 0
-      if (ba) ba.volume = 0
-    } else if (useStems && va && ba) {
-      vid.muted = true
-      let vVol = activeClip.audio.vocals_volume
-      let bVol = activeClip.audio.background_volume
-      if (activeClip.audio.mode === 'vocals_only') bVol = 0
-      if (activeClip.audio.mode === 'background_only') vVol = 0
-      if (trackMuted.A1) vVol = 0
-      if (trackMuted.A2) bVol = 0
-      va.volume = Math.max(0, Math.min(1, vVol * env))
-      ba.volume = Math.max(0, Math.min(1, bVol * env))
-    } else {
-      vid.muted = false
-      vid.volume = Math.max(0, Math.min(1, activeClip.audio.vocals_volume * env))
-      if (va) va.volume = 0
-      if (ba) ba.volume = 0
-    }
-
-    if (ma) {
-      ma.volume = 0
-      ma.pause()
-    }
-
-    if (vo) {
-      const voTrackKey = activeVoiceover ? `A${(activeVoiceover.track_index ?? 1) + 1}` : 'A2'
-      const voMuted = Boolean(trackHidden[voTrackKey]) || (anySolo && !trackSolo[voTrackKey]) || Boolean(activeVoiceover?.disabled)
-      vo.volume = activeVoiceover && !voMuted ? Math.max(0, Math.min(1, activeVoiceover.volume)) : 0
-      try {
-        vo.playbackRate = Math.max(0.5, Math.min(3, (activeVoiceover?.speed || 1) * absShuttle))
-      } catch {
-        // ignore
-      }
-    }
-
-    // V2 Overlay Embedded Audio Playback (overlay_audio_enabled)
-    const v2El = v2VideoRef.current
-    if (v2El) {
-      const wantV2Audio =
-        previewMode === 'timeline' &&
-        Boolean(activeV2Clip) &&
-        Boolean(activeV2Asset?.has_audio) &&
-        (activeV2Clip?.overlay_audio_enabled ?? true) &&
-        (activeV2Clip?.audio.vocals_volume ?? 1) > 0.01 &&
-        !trackHidden[activeV2Clip?.track || 'V2'] &&
-        !(anySolo && !trackSolo[activeV2Clip?.track || 'V2']) &&
-        shuttleSpeed > 0
-      v2El.muted = !wantV2Audio
-      if (wantV2Audio && activeV2Clip) {
-        v2El.volume = Math.max(0, Math.min(1, activeV2Clip.audio.vocals_volume))
-      }
-    }
-
-    // Real-time Web Audio API Denoise + Voice Enhance + A/B Raw Compare
-    const denoiseOn = !audioAbBypass && Boolean(activeClip.audio.denoise_enabled)
-    const denoiseStr = activeClip.audio.denoise_strength ?? 0.6
-    const enhanceOn = !audioAbBypass && Boolean(activeClip.audio.voice_enhance)
-    if ((denoiseOn || enhanceOn) && !audioFxRef.current && typeof AudioContext !== 'undefined') {
+    if (needFx && !audioFxRef.current && typeof AudioContext !== 'undefined') {
       try {
         const ctx = new AudioContext()
         const hp = ctx.createBiquadFilter()
@@ -1022,6 +1223,15 @@ export const PreviewPlayer: React.FC = () => {
         const comp = ctx.createDynamicsCompressor()
         comp.threshold.value = -2
         comp.ratio.value = 1
+        const v1Gain = ctx.createGain()
+        const v1Pan = ctx.createStereoPanner()
+        const bgGain = ctx.createGain()
+        const masterGain = ctx.createGain()
+        const splitter = ctx.createChannelSplitter(2)
+        const analyserL = ctx.createAnalyser()
+        const analyserR = ctx.createAnalyser()
+        analyserL.fftSize = 256
+        analyserR.fftSize = 256
 
         const srcVid = ctx.createMediaElementSource(vid)
         srcVid.connect(hp)
@@ -1033,12 +1243,42 @@ export const PreviewPlayer: React.FC = () => {
         lp.connect(lowEq)
         lowEq.connect(highEq)
         highEq.connect(comp)
-        comp.connect(ctx.destination)
-        audioFxRef.current = { ctx, hp, lp, lowEq, highEq, comp }
+        comp.connect(v1Gain)
+        v1Gain.connect(v1Pan)
+        v1Pan.connect(masterGain)
+
+        if (ba) {
+          const srcBg = ctx.createMediaElementSource(ba)
+          srcBg.connect(bgGain)
+          bgGain.connect(v1Pan)
+        }
+
+        masterGain.connect(ctx.destination)
+        masterGain.connect(splitter)
+        splitter.connect(analyserL, 0)
+        splitter.connect(analyserR, 1)
+
+        audioFxRef.current = {
+          ctx,
+          hp,
+          lp,
+          lowEq,
+          highEq,
+          comp,
+          v1Gain,
+          v1Pan,
+          bgGain,
+          masterGain,
+          analyserL,
+          analyserR,
+          bufL: new Uint8Array(analyserL.fftSize),
+          bufR: new Uint8Array(analyserR.fftSize),
+        }
       } catch {
         // ignore if already bound or blocked
       }
     }
+
     const fx = audioFxRef.current
     if (fx) {
       if (isPlaying && fx.ctx.state === 'suspended') {
@@ -1050,31 +1290,152 @@ export const PreviewPlayer: React.FC = () => {
       fx.highEq.gain.value = enhanceOn ? 3.2 : 0
       fx.comp.threshold.value = enhanceOn ? -18 : -1
       fx.comp.ratio.value = enhanceOn ? 3.5 : 1
+      fx.masterGain.gain.value = Math.max(0, Math.min(2, masterVol))
     }
-  }, [previewMode, activeClip, activeHit, activeV2Clip, shuttleSpeed, useStems, trackMuted, trackHidden, trackSolo, activeBgm, activeVoiceover, speechWindows, playhead, audioAbBypass, isPlaying])
+
+    if (shuttleSpeed < 0) {
+      vid.muted = true
+      if (va) va.volume = 0
+      if (ba) ba.volume = 0
+      if (fx) {
+        fx.v1Gain.gain.value = 0
+        fx.bgGain.gain.value = 0
+      }
+      return
+    }
+
+    if (previewMode === 'source' || !activeClip) {
+      vid.muted = false
+      vid.volume = 1
+      if (va) va.volume = 0
+      if (ba) ba.volume = 0
+      if (fx) {
+        fx.v1Gain.gain.value = 1
+        fx.v1Pan.pan.value = 0
+        fx.bgGain.gain.value = 0
+      }
+      return
+    }
+
+    // Apply clip fade_in / fade_out envelope live in preview!
+    let env = 1.0
+    if (activeHit) {
+      const cDur = Math.max(0.05, clipDuration(activeClip))
+      if (activeClip.audio.fade_in > 0.01 && activeHit.clipLocalTime < activeClip.audio.fade_in) {
+        env = Math.min(env, activeHit.clipLocalTime / activeClip.audio.fade_in)
+      }
+      if (activeClip.audio.fade_out > 0.01 && cDur - activeHit.clipLocalTime < activeClip.audio.fade_out) {
+        env = Math.min(env, Math.max(0, (cDur - activeHit.clipLocalTime) / activeClip.audio.fade_out))
+      }
+    }
+
+    const muteSpeed = activeClip.audio.mute_on_speedup && baseSpd >= 1.5
+    const anySolo = Object.values(trackSolo).some(Boolean)
+    const v1MutedByTrack =
+      Boolean(trackHidden['V1_AUDIO']) ||
+      Boolean(trackMuted['V1_AUDIO']) ||
+      (anySolo && !trackSolo['V1_AUDIO'])
+
+    if (muteSpeed || v1MutedByTrack) {
+      vid.muted = true
+      if (va) va.volume = 0
+      if (ba) ba.volume = 0
+      if (fx) {
+        fx.v1Gain.gain.value = 0
+        fx.bgGain.gain.value = 0
+      }
+    } else if (useStems && va && ba) {
+      vid.muted = true
+      let vVol = activeClip.audio.vocals_volume
+      let bVol = activeClip.audio.background_volume
+      if (activeClip.audio.mode === 'vocals_only') bVol = 0
+      if (activeClip.audio.mode === 'background_only') vVol = 0
+      if (trackMuted.A1) vVol = 0
+      if (trackMuted.A2) bVol = 0
+      const vGainVal = Math.max(0, Math.min(2.5, vVol * env * v1TrackVol))
+      const bGainVal = Math.max(0, Math.min(2.5, bVol * env * v1TrackVol))
+      if (fx) {
+        va.volume = 1
+        ba.volume = 1
+        fx.v1Gain.gain.value = vGainVal
+        fx.bgGain.gain.value = bGainVal
+        fx.v1Pan.pan.value = Math.max(-1, Math.min(1, v1TrackPan))
+      } else {
+        va.volume = Math.min(1, vGainVal * masterVol)
+        ba.volume = Math.min(1, bGainVal * masterVol)
+      }
+    } else {
+      vid.muted = false
+      const gainVal = Math.max(0, Math.min(2.5, activeClip.audio.vocals_volume * env * v1TrackVol))
+      if (fx) {
+        vid.volume = 1
+        fx.v1Gain.gain.value = gainVal
+        fx.bgGain.gain.value = 0
+        fx.v1Pan.pan.value = Math.max(-1, Math.min(1, v1TrackPan))
+      } else {
+        vid.volume = Math.min(1, gainVal * masterVol)
+      }
+      if (va) va.volume = 0
+      if (ba) ba.volume = 0
+    }
+
+    // V2 Overlay Embedded Audio Playback (overlay_audio_enabled)
+    const v2El = v2VideoRef.current
+    if (v2El) {
+      const wantV2Audio =
+        previewMode === 'timeline' &&
+        Boolean(activeV2Clip) &&
+        Boolean(activeV2Asset?.has_audio) &&
+        (activeV2Clip?.overlay_audio_enabled ?? true) &&
+        (activeV2Clip?.audio.vocals_volume ?? 1) > 0.01 &&
+        !trackHidden[activeV2Clip?.track || 'V2'] &&
+        !(anySolo && !trackSolo[activeV2Clip?.track || 'V2']) &&
+        shuttleSpeed > 0
+      v2El.muted = !wantV2Audio
+      if (wantV2Audio && activeV2Clip) {
+        v2El.volume = Math.max(0, Math.min(1, activeV2Clip.audio.vocals_volume * masterVol))
+      }
+    }
+  }, [
+    previewMode,
+    activeClip,
+    activeHit,
+    activeV2Clip,
+    activeV2Hit,
+    activeV2Asset,
+    shuttleSpeed,
+    useStems,
+    trackMuted,
+    trackHidden,
+    trackSolo,
+    project?.master_volume,
+    project?.track_volumes,
+    project?.track_pans,
+    playhead,
+    audioAbBypass,
+    isPlaying,
+  ])
 
   const targetSourceTime =
     previewMode === 'source' ? sourcePlayhead : activeHit ? activeHit.sourceTime : 0
 
-  // Sync V1, V2, dual audio, BGM, and Voiceover seeking
+  // Sync V1, V2, and dual stem audio seeking
   useEffect(() => {
     const vid = videoRef.current
     const v2 = v2VideoRef.current
     const va = vocalsAudioRef.current
     const ba = bgAudioRef.current
-    const ma = bgmAudioRef.current
-    const vo = voAudioRef.current
     if (!vid || !activeAsset) return
 
     const forceSeek = !isPlaying || shuttleSpeed < 0 || barDrag !== null
-    if (vid.readyState >= 1 && (forceSeek || Math.abs(vid.currentTime - targetSourceTime) > 0.28)) {
+    if (!isActiveImage && vid.readyState >= 1 && (forceSeek || Math.abs(vid.currentTime - targetSourceTime) > 0.28)) {
       try {
         vid.currentTime = targetSourceTime
       } catch {
         // ignore
       }
     }
-    if (v2 && activeV2Hit && v2.readyState >= 1) {
+    if (v2 && activeV2Hit && !isV2Image && v2.readyState >= 1) {
       if (forceSeek || Math.abs(v2.currentTime - activeV2Hit.sourceTime) > 0.28) {
         try {
           v2.currentTime = activeV2Hit.sourceTime
@@ -1093,27 +1454,6 @@ export const PreviewPlayer: React.FC = () => {
         }
       }
     }
-    if (ma && activeBgm && ma.readyState >= 1 && shuttleSpeed > 0) {
-      const bgmT = Math.max(0, playhead - activeBgm.timeline_start + activeBgm.source_start)
-      if (!isPlaying || Math.abs(ma.currentTime - bgmT) > 0.35) {
-        try {
-          ma.currentTime = bgmT % Math.max(0.5, activeBgm.duration)
-        } catch {
-          // ignore
-        }
-      }
-    }
-    if (vo && activeVoiceover && vo.readyState >= 1 && shuttleSpeed > 0) {
-      const voOffset = activeVoiceover.source_start ?? 0
-      const voT = Math.max(0, playhead - activeVoiceover.timeline_start + voOffset)
-      if (!isPlaying || Math.abs(vo.currentTime - voT) > 0.3) {
-        try {
-          vo.currentTime = voT
-        } catch {
-          // ignore
-        }
-      }
-    }
     drawCurrentFrame()
   }, [
     activeAsset?.id,
@@ -1125,13 +1465,13 @@ export const PreviewPlayer: React.FC = () => {
     shuttleSpeed,
     barDrag,
     useStems,
-    activeBgm,
-    activeVoiceover,
     playhead,
     videoReady,
     imageReady,
     v2Ready,
     v2ImageReady,
+    isActiveImage,
+    isV2Image,
     drawCurrentFrame,
   ])
 
@@ -1141,8 +1481,6 @@ export const PreviewPlayer: React.FC = () => {
     const v2 = v2VideoRef.current
     const va = vocalsAudioRef.current
     const ba = bgAudioRef.current
-    const ma = bgmAudioRef.current
-    const vo = voAudioRef.current
 
     if (isPlaying && shuttleSpeed > 0 && activeAsset) {
       if (!isActiveImage) vid?.play().catch(() => {})
@@ -1156,16 +1494,11 @@ export const PreviewPlayer: React.FC = () => {
         va?.pause()
         ba?.pause()
       }
-      ma?.pause()
-      if (activeVoiceover) vo?.play().catch(() => {})
-      else vo?.pause()
     } else {
       vid?.pause()
       v2?.pause()
       va?.pause()
       ba?.pause()
-      ma?.pause()
-      vo?.pause()
     }
   }, [
     isPlaying,
@@ -1175,57 +1508,54 @@ export const PreviewPlayer: React.FC = () => {
     activeV2Hit?.clip.id,
     v2ProxySrc,
     useStems,
-    activeBgm?.id,
-    activeVoiceover?.id,
-    trackMuted.A3,
     videoReady,
     isActiveImage,
     isV2Image,
   ])
 
-  // Real-time VU Meter calculation from live waveform peaks + mix gains
+  // On-demand WebGL redraw when PAUSED (0% idle GPU usage!)
   useEffect(() => {
-    if (!isPlaying || shuttleSpeed < 0 || !activeAsset) {
+    if (!isPlaying) {
+      drawCurrentFrame()
+    }
+  }, [
+    isPlaying,
+    project,
+    effectiveTime,
+    previewMode,
+    sourcePreviewAssetId,
+    sourcePlayhead,
+    globalLutBypass,
+    splitCompare,
+    splitPos,
+    trackHidden,
+    trackMuted,
+    videoReady,
+    imageReady,
+    v2Ready,
+    v2ImageReady,
+    drawCurrentFrame,
+  ])
+
+  // Playback-only RAF loop (playhead advance + live WebGL draw + real Web Audio Stereo VU Meter!)
+  useEffect(() => {
+    if (!isPlaying) {
       setVuLevel({ l: 0, r: 0 })
       return
     }
-    const wf = waveforms[activeAsset.id]
-    if (!wf) return
-    const idx = Math.floor(targetSourceTime * (wf.points_per_sec || 20))
-    const vPeak = wf.vocals?.[idx] ?? wf.original?.[idx] ?? 0
-    const bPeak = wf.background?.[idx] ?? wf.original?.[idx] ?? 0
-
-    let level = 0
-    if (previewMode === 'source' || !activeClip) {
-      level = wf.original?.[idx] ?? 0
-    } else if (activeClip.audio.mode === 'vocals_only') {
-      level = trackMuted.A1 ? 0 : vPeak * activeClip.audio.vocals_volume
-    } else if (activeClip.audio.mode === 'background_only') {
-      level = trackMuted.A2 ? 0 : bPeak * activeClip.audio.background_volume
-    } else if (activeClip.audio.mode === 'custom') {
-      const vl = trackMuted.A1 ? 0 : vPeak * activeClip.audio.vocals_volume
-      const bl = trackMuted.A2 ? 0 : bPeak * activeClip.audio.background_volume
-      level = Math.min(1, vl * 0.78 + bl * 0.55)
-    } else {
-      level = (wf.original?.[idx] ?? 0) * activeClip.audio.vocals_volume
-    }
-    if (activeBgm && !trackMuted.A3) {
-      level = Math.min(1, level + activeBgm.volume * 0.25)
-    }
-    if (activeVoiceover) {
-      level = Math.min(1, Math.max(level, 0.55))
-    }
-    const jitter = ((idx % 7) - 3) * 0.015
-    setVuLevel({
-      l: Math.max(0, Math.min(1, level + jitter)),
-      r: Math.max(0, Math.min(1, level - jitter)),
-    })
-  }, [isPlaying, shuttleSpeed, activeAsset, waveforms, targetSourceTime, previewMode, activeClip, trackMuted, activeBgm, activeVoiceover])
-
-  // Continuous RAF playback & WebGL draw loop
-  useEffect(() => {
     let rafId = 0
     let lastTs = performance.now()
+    let vuTick = 0
+
+    const computeRms = (analyser: AnalyserNode, buf: Uint8Array<ArrayBuffer>) => {
+      analyser.getByteTimeDomainData(buf)
+      let sum = 0
+      for (let i = 0; i < buf.length; i++) {
+        const v = (buf[i] - 128) / 128
+        sum += v * v
+      }
+      return Math.min(1, Math.sqrt(sum / buf.length) * 2.6)
+    }
 
     const tick = (now: number) => {
       const dt = Math.min(0.1, (now - lastTs) / 1000)
@@ -1248,7 +1578,7 @@ export const PreviewPlayer: React.FC = () => {
             st.setSourcePlayhead(nextS)
           }
         } else {
-          const dur = getTimelineDuration(proj.clips)
+          const dur = getTimelineDuration(proj.clips, proj)
           const nextT = st.playhead + dt * rate
           if (rate > 0 && nextT >= dur) {
             st.setPlayhead(dur)
@@ -1263,12 +1593,26 @@ export const PreviewPlayer: React.FC = () => {
       }
 
       drawCurrentFrame()
+
+      // Sample real Web Audio stereo AnalyserNode ~15fps while playing
+      vuTick++
+      if (vuTick % 4 === 0) {
+        const fx = audioFxRef.current
+        if (fx && st.shuttleSpeed > 0) {
+          const l = computeRms(fx.analyserL, fx.bufL)
+          const r = computeRms(fx.analyserR, fx.bufR)
+          setVuLevel({ l, r })
+        } else {
+          setVuLevel({ l: 0, r: 0 })
+        }
+      }
+
       rafId = requestAnimationFrame(tick)
     }
 
     rafId = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(rafId)
-  }, [drawCurrentFrame])
+  }, [isPlaying, drawCurrentFrame])
 
   // Direct On-Canvas Move, 4-Corner Scale & Rotation Handle
   useEffect(() => {
@@ -1651,13 +1995,76 @@ export const PreviewPlayer: React.FC = () => {
                 return
               }
               try {
-                openCoverMaker(c.toDataURL('image/png'))
+                // Full-stage composite capture (aspect ratio + V1 transform + V2 + cinema bars)
+                const ar = project?.aspect_ratio || '16:9'
+                const outW = ar === '9:16' ? 1080 : ar === '4:3' ? 1440 : 1920
+                const outH = ar === '9:16' ? 1920 : 1080
+                const comp = document.createElement('canvas')
+                comp.width = outW
+                comp.height = outH
+                const ctx = comp.getContext('2d')
+                if (!ctx) {
+                  openCoverMaker(c.toDataURL('image/png'))
+                  return
+                }
+                ctx.fillStyle = '#000000'
+                ctx.fillRect(0, 0, outW, outH)
+
+                const drawLayer = (
+                  srcCanvas: HTMLCanvasElement,
+                  fitMode: string,
+                  txPct: number,
+                  tyPct: number,
+                  sx: number,
+                  sy: number,
+                  rotDeg: number,
+                  op: number,
+                ) => {
+                  const sw = srcCanvas.width || outW
+                  const sh = srcCanvas.height || outH
+                  const scaleFit =
+                    fitMode === 'cover'
+                      ? Math.max(outW / sw, outH / sh)
+                      : Math.min(outW / sw, outH / sh)
+                  const dw = sw * scaleFit
+                  const dh = sh * scaleFit
+                  ctx.save()
+                  ctx.globalAlpha = Math.max(0, Math.min(1, op))
+                  ctx.translate(outW / 2 + (txPct / 100) * outW, outH / 2 + (tyPct / 100) * outH)
+                  ctx.rotate((rotDeg * Math.PI) / 180)
+                  ctx.scale(sx, sy)
+                  ctx.drawImage(srcCanvas, -dw / 2, -dh / 2, dw, dh)
+                  ctx.restore()
+                }
+
+                if (activeClip?.transform.fit_mode === 'blur_bg') {
+                  ctx.save()
+                  ctx.filter = 'blur(26px) brightness(0.75)'
+                  drawLayer(c, 'cover', 0, 0, 1.08, 1.08, 0, 1)
+                  ctx.restore()
+                }
+                drawLayer(c, activeClip?.transform.fit_mode || 'contain', v1Tx, v1Ty, v1FlipX, v1ScaleY, v1Rot, v1Op)
+
+                const v2c = v2CanvasRef.current
+                if (activeV2Clip && v2c && v2c.width > 0 && v2c.height > 0) {
+                  drawLayer(v2c, 'contain', v2Tx, v2Ty, v2FlipX, v2ScaleY, v2Rot, v2Op)
+                }
+
+                for (const ef of activeEffects) {
+                  if (ef.effect_type === 'cinema_bars') {
+                    const barH = Math.round((Math.max(4, Math.min(18, ef.intensity * 13)) / 100) * outH)
+                    ctx.fillStyle = '#000000'
+                    ctx.fillRect(0, 0, outW, barH)
+                    ctx.fillRect(0, outH - barH, outW, barH)
+                  }
+                }
+                openCoverMaker(comp.toDataURL('image/png'))
               } catch (e) {
                 showToast(`截取当前帧失败: ${String(e)}`, 'error')
               }
             }}
             className="flex items-center gap-1 px-2 py-1 rounded text-[11px] border bg-[#1A1C21] border-[#2A2D35] text-zinc-300 hover:text-[#00D4DA] hover:border-[#00D4DA]/50 transition"
-            title="截取当前 LUT 调色画面制作 Vlog 高清封面图"
+            title="截取当前全画面合成帧制作 Vlog 高清封面图"
           >
             <Camera className="w-3 h-3" />
             <span>做封面</span>
@@ -1778,14 +2185,15 @@ export const PreviewPlayer: React.FC = () => {
           />
           <audio ref={vocalsAudioRef} preload="auto" crossOrigin="anonymous" className="hidden" />
           <audio ref={bgAudioRef} preload="auto" crossOrigin="anonymous" className="hidden" />
-          <audio ref={bgmAudioRef} preload="auto" crossOrigin="anonymous" className="hidden" />
-          <audio ref={voAudioRef} preload="auto" crossOrigin="anonymous" className="hidden" />
-          {/* Multi-Track Independent Audio Players (A1..A8 simultaneous BGM / SFX / Extracted Audio) */}
+          {/* Multi-Track Independent Audio Players (A1..A8 simultaneous BGM / SFX / Extracted Audio + Loop + EQ + Mixer) */}
           {previewMode === 'timeline' &&
             (project?.bgm_clips || []).map((bgm) => {
               const aKey = `A${(bgm.track_index ?? 0) + 1}`
               const anySolo = Object.values(trackSolo).some(Boolean)
-              const muted = Boolean(trackHidden[aKey]) || (anySolo && !trackSolo[aKey])
+              const muted =
+                Boolean(trackHidden[aKey]) ||
+                Boolean(trackMuted[aKey]) ||
+                (anySolo && !trackSolo[aKey])
               const isSpeaking =
                 Boolean(activeVoiceover) || speechWindows.some(([s, e]) => playhead >= s && playhead <= e)
               return (
@@ -1793,19 +2201,65 @@ export const PreviewPlayer: React.FC = () => {
                   key={bgm.id}
                   bgm={bgm}
                   playhead={playhead}
+                  totalDuration={totalDuration}
                   isPlaying={isPlaying}
                   shuttleSpeed={shuttleSpeed}
                   muted={muted}
                   isSpeaking={isSpeaking}
+                  trackVolume={project?.track_volumes?.[aKey] ?? 1.0}
+                  trackPan={project?.track_pans?.[aKey] ?? 0.0}
+                  masterVolume={project?.master_volume ?? 1.0}
                 />
               )
             })}
+          {/* Multi-Track Simultaneous Voiceover Players (supports overlapping voiceovers, fades, keyframes, EQ & mixer!) */}
+          {previewMode === 'timeline' &&
+            (project?.voiceover_clips || []).map((vo) => {
+              const aKey = `A${(vo.track_index ?? 1) + 1}`
+              const anySolo = Object.values(trackSolo).some(Boolean)
+              const muted =
+                Boolean(trackHidden[aKey]) ||
+                Boolean(trackMuted[aKey]) ||
+                (anySolo && !trackSolo[aKey])
+              return (
+                <MultiVoiceoverTrackItem
+                  key={vo.id}
+                  vo={vo}
+                  playhead={playhead}
+                  isPlaying={isPlaying}
+                  shuttleSpeed={shuttleSpeed}
+                  muted={muted}
+                  trackVolume={project?.track_volumes?.[aKey] ?? 1.0}
+                  trackPan={project?.track_pans?.[aKey] ?? 0.0}
+                  masterVolume={project?.master_volume ?? 1.0}
+                />
+              )
+            })}
+
+          {/* Blur-BG Backdrop when fit_mode === 'blur_bg' */}
+          {previewMode === 'timeline' && activeClip?.transform.fit_mode === 'blur_bg' && activeAsset && (
+            <div
+              className="absolute inset-0 pointer-events-none overflow-hidden"
+              style={{
+                backgroundImage:
+                  isActiveImage && imageSrc
+                    ? `url(${imageSrc})`
+                    : activeAsset.thumbnail_url
+                      ? `url(${resolveApiUrl(activeAsset.thumbnail_url)})`
+                      : undefined,
+                backgroundSize: 'cover',
+                backgroundPosition: 'center',
+                filter: 'blur(26px) brightness(0.68)',
+                transform: 'scale(1.12)',
+              }}
+            />
+          )}
 
           {/* V1 Main WebGL Canvas (draggable in select mode, with WebGL crop + animation!) */}
           <canvas
             ref={canvasRef}
             onMouseDown={(e) => activeClip && startCanvasMove(e, activeClip)}
-            className={`w-full h-full ${
+            className={`relative z-[1] w-full h-full ${
               activeClip?.transform.fit_mode === 'cover' ? 'object-cover' : 'object-contain'
             } ${activeAsset && mediaSrcReady ? 'block' : 'invisible'} ${
               !splitCompare && previewMode === 'timeline' ? 'cursor-move' : ''
@@ -2115,7 +2569,9 @@ export const PreviewPlayer: React.FC = () => {
             }
             const isSel = selectedOverlayId === ov.id
             const isEditing = editingOverlayId === ov.id
-            const ovScale = ov.scale ?? 1
+            const ovLocalT = Math.max(0, effectiveTime - ov.timeline_start)
+            const ovAnim = evaluateClipAnimation(ov.animation, ovLocalT, ov.duration)
+            const ovScale = (ov.scale ?? 1) * ovAnim.scale
             const ovRot = ov.rotation ?? 0
             const presetStyle = getTextPresetStyle(ov.font_preset, ov.color, ov.bg_color)
             const isCenter = !hasTrack && (ov.style === 'chapter_title' || ov.style === 'center_big') && Math.abs(ov.pos_x - 0.5) < 0.02
@@ -2135,7 +2591,7 @@ export const PreviewPlayer: React.FC = () => {
                     startY: e.clientY,
                     origX: px,
                     origY: py,
-                    origScale: ovScale,
+                    origScale: ov.scale ?? 1,
                     origRot: ovRot,
                   })
                 }}
@@ -2145,8 +2601,10 @@ export const PreviewPlayer: React.FC = () => {
                   setEditingOverlayId(ov.id)
                 }}
                 style={{
-                  left: `${px * 100}%`,
-                  top: `${py * 100}%`,
+                  left: `calc(${px * 100}% + ${ovAnim.txPct * 0.4}%)`,
+                  top: `calc(${py * 100}% + ${ovAnim.tyPct * 0.4}%)`,
+                  opacity: ovAnim.opacity,
+                  filter: ovAnim.blurPx > 0.2 ? `blur(${ovAnim.blurPx.toFixed(1)}px)` : undefined,
                   transform: `${isCenter || hasTrack ? 'translate(-50%, -50%)' : ''} scale(${ovScale}) rotate(${ovRot}deg)`,
                 }}
                 className={`absolute z-20 cursor-move rounded-lg px-2 py-1 shadow-lg transition-shadow ${
@@ -2245,12 +2703,55 @@ export const PreviewPlayer: React.FC = () => {
             </div>
           )}
 
+          {/* Interactive On-Canvas Point Picker for Subject Tracking & Privacy Blur */}
+          {trackPointPickMode && (
+            <div
+              onClick={(e) => {
+                e.stopPropagation()
+                const rect = stageRef.current?.getBoundingClientRect()
+                if (!rect) return
+                const rx = Math.round(Math.max(0.02, Math.min(0.98, (e.clientX - rect.left) / Math.max(1, rect.width))) * 1000) / 1000
+                const ry = Math.round(Math.max(0.02, Math.min(0.98, (e.clientY - rect.top) / Math.max(1, rect.height))) * 1000) / 1000
+                setPickedTrackPoint({ x: rx, y: ry })
+                setTrackPointPickMode(null)
+                showToast(`已拾取目标坐标 (${Math.round(rx * 100)}%, ${Math.round(ry * 100)}%)`, 'success')
+              }}
+              className="absolute inset-0 z-40 cursor-crosshair bg-cyan-500/10 border-2 border-dashed border-[#00D4DA] flex items-start justify-center pt-3"
+            >
+              <div className="px-3 py-1 rounded-full bg-black/85 border border-[#00D4DA] text-[#00D4DA] text-xs font-medium flex items-center gap-1.5 shadow-lg">
+                <Crosshair className="w-3.5 h-3.5" />
+                <span>
+                  {trackPointPickMode.target === 'privacy_blur'
+                    ? '请点击画面中要局部打码的目标中心点'
+                    : '请点击画面中要跟踪绑定的主体位置'}
+                </span>
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    setTrackPointPickMode(null)
+                  }}
+                  className="ml-1 text-zinc-400 hover:text-white text-[11px]"
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Missing Media Offline Warning Pill */}
+          {activeAsset?.source_missing && (
+            <div className="absolute top-2 left-2 z-30 px-2.5 py-1 rounded bg-red-950/90 border border-red-500/70 text-red-200 text-[11px] flex items-center gap-1.5 shadow-lg">
+              <AlertTriangle className="w-3.5 h-3.5 text-red-400" />
+              <span>原素材文件已脱机/移动，请在左侧素材库重新链接</span>
+            </div>
+          )}
+
           {/* Empty / Loading Overlay */}
           {!activeAsset ? (
             <div className="absolute inset-0 flex flex-col items-center justify-center text-center text-zinc-500 px-6 space-y-1.5">
               <div className="text-sm text-zinc-300 font-medium">拖入 Vlog 视频或图片即可开始智能粗剪</div>
               <div className="text-xs text-zinc-500">
-                支持 Action 5 Pro 10-bit D-Log M / 手机照片裁剪 · WebGL 实时 LUT · 双轨人声分离
+                支持 10-bit Log / HDR 视频与高清照片裁剪 · WebGL 实时 LUT · 双轨人声分离
               </div>
             </div>
           ) : !mediaSrcReady || !frameReady ? (
@@ -2287,16 +2788,25 @@ export const PreviewPlayer: React.FC = () => {
             </>
           )}
 
-          {/* Real-time Multi-Track Independent Subtitles Preview (Full Style + Karaoke / Pop / Keyword Highlight FX) */}
+          {/* Real-time Multi-Track Independent Subtitles Preview (Per-Track/Per-Seg Style + Word-Level Karaoke + Bilingual Style) */}
           {project?.subtitle_style.enabled &&
             !trackMuted.T &&
             activeSubtitles.map((activeSubtitle) => {
-              const st = project.subtitle_style
+              const trackKey = String(activeSubtitle.track_index ?? 0)
+              const trackOv = project.subtitle_track_styles?.[trackKey] || {}
+              const st: SubtitleStyle = {
+                ...project.subtitle_style,
+                ...trackOv,
+                ...(activeSubtitle.style_override || {}),
+              }
               const anim = st.animation || 'none'
               const hiColor = st.highlight_color || '#FFE047'
               const progress = Math.max(
                 0,
-                Math.min(1, (playhead - activeSubtitle.start) / Math.max(0.08, activeSubtitle.end - activeSubtitle.start)),
+                Math.min(
+                  1,
+                  (effectiveTime - activeSubtitle.start) / Math.max(0.08, activeSubtitle.end - activeSubtitle.start),
+                ),
               )
               const popScale = anim === 'pop' ? (progress < 0.14 ? 0.84 + (progress / 0.14) * 0.2 : 1.0) : 1.0
               const chars = Array.from(activeSubtitle.text)
@@ -2309,6 +2819,8 @@ export const PreviewPlayer: React.FC = () => {
                 shadowParts.push(`0 2px 4px rgba(0,0,0,0.92)`)
               }
               const trackOffsetPx = (activeSubtitle.track_index ?? 0) * Math.max(24, Math.round(st.font_size * 0.68))
+              const showSecondary = (st.secondary_enabled ?? true) && Boolean(activeSubtitle.secondary_text)
+              const secPx = Math.max(10, Math.round((st.secondary_font_size || st.font_size * 0.72) * 0.42))
               return (
                 <div
                   key={`${activeSubtitle.id}_${activeSubtitle.start}`}
@@ -2319,9 +2831,12 @@ export const PreviewPlayer: React.FC = () => {
                   }}
                 >
                   <span
-                    className="px-2.5 py-0.5 rounded font-semibold text-center leading-snug max-w-[90%]"
+                    className="px-2.5 py-0.5 rounded text-center leading-snug max-w-[90%]"
                     style={{
                       fontFamily: `"${st.font_family || 'Microsoft YaHei'}", sans-serif`,
+                      fontWeight: st.bold === false ? 400 : 600,
+                      fontStyle: st.italic ? 'italic' : 'normal',
+                      letterSpacing: st.letter_spacing ? `${st.letter_spacing}px` : undefined,
                       color: st.color,
                       fontSize: `${Math.max(13, Math.round(st.font_size * 0.42))}px`,
                       backgroundColor: st.bg_enabled ? st.bg_color : 'transparent',
@@ -2330,11 +2845,20 @@ export const PreviewPlayer: React.FC = () => {
                   >
                     <div>
                       {anim === 'karaoke'
-                        ? chars.map((ch, idx) => (
-                            <span key={idx} style={{ color: idx < litCount ? hiColor : st.color }}>
-                              {ch}
-                            </span>
-                          ))
+                        ? activeSubtitle.words && activeSubtitle.words.length > 0
+                          ? activeSubtitle.words.map((w, idx) => (
+                              <span
+                                key={idx}
+                                style={{ color: effectiveTime >= w.start ? hiColor : st.color }}
+                              >
+                                {w.word}
+                              </span>
+                            ))
+                          : chars.map((ch, idx) => (
+                              <span key={idx} style={{ color: idx < litCount ? hiColor : st.color }}>
+                                {ch}
+                              </span>
+                            ))
                         : anim === 'highlight'
                           ? activeSubtitle.text
                               .split(/(\d+(?:\.\d+)?%?|[A-Za-z0-9\-]+|非常|最美|必去|推荐|日落|好吃|震撼|重要|第一)/g)
@@ -2352,8 +2876,14 @@ export const PreviewPlayer: React.FC = () => {
                               )
                           : activeSubtitle.text}
                     </div>
-                    {activeSubtitle.secondary_text && (
-                      <div className="text-[0.76em] font-medium text-zinc-200/95 mt-0.5">
+                    {showSecondary && (
+                      <div
+                        className="font-medium mt-0.5"
+                        style={{
+                          fontSize: `${secPx}px`,
+                          color: st.secondary_color || '#E5E7EB',
+                        }}
+                      >
                         {activeSubtitle.secondary_text}
                       </div>
                     )}
@@ -2497,11 +3027,11 @@ export const PreviewPlayer: React.FC = () => {
 
         <div className="flex items-center gap-2">
           <button
-            onClick={() =>
-              previewMode === 'source'
-                ? setSourcePlayhead(Math.max(0, sourcePlayhead - 1 / 30))
-                : setPlayhead(Math.max(0, playhead - 1 / 30))
-            }
+            onClick={() => {
+              const step = 1 / Math.max(1, project?.fps || 30)
+              if (previewMode === 'source') setSourcePlayhead(Math.max(0, sourcePlayhead - step))
+              else setPlayhead(Math.max(0, playhead - step))
+            }}
             className="p-1.5 rounded hover:bg-[#22252C] text-zinc-300 hover:text-white transition"
             title="上一帧 (←)"
           >
@@ -2517,11 +3047,11 @@ export const PreviewPlayer: React.FC = () => {
           </button>
 
           <button
-            onClick={() =>
-              previewMode === 'source'
-                ? setSourcePlayhead(Math.min(assetDur, sourcePlayhead + 1 / 30))
-                : setPlayhead(Math.min(totalDuration, playhead + 1 / 30))
-            }
+            onClick={() => {
+              const step = 1 / Math.max(1, project?.fps || 30)
+              if (previewMode === 'source') setSourcePlayhead(Math.min(assetDur, sourcePlayhead + step))
+              else setPlayhead(Math.min(totalDuration, playhead + step))
+            }}
             className="p-1.5 rounded hover:bg-[#22252C] text-zinc-300 hover:text-white transition"
             title="下一帧 (→)"
           >
@@ -2529,9 +3059,23 @@ export const PreviewPlayer: React.FC = () => {
           </button>
         </div>
 
-        <div className="flex items-center gap-1.5 text-[11px] text-zinc-400">
-          <Volume2 className="w-3.5 h-3.5 text-zinc-400" />
-          <span>{useStems ? '双轨实时混音' : '原声监听'}</span>
+        <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+          <button
+            onClick={() => setAudioMixerOpen(!audioMixerOpen)}
+            className={`flex items-center gap-1 px-2 py-1 rounded border text-[11px] transition ${
+              audioMixerOpen
+                ? 'bg-[#00D4DA]/20 border-[#00D4DA] text-[#00D4DA]'
+                : 'bg-[#1A1C21] border-[#2A2D35] text-zinc-300 hover:text-white'
+            }`}
+            title="打开多轨调音台（主控/分轨推子与声像）"
+          >
+            <Sliders className="w-3 h-3" />
+            <span>调音台</span>
+          </button>
+          <div className="hidden sm:flex items-center gap-1">
+            <Volume2 className="w-3.5 h-3.5 text-zinc-400" />
+            <span>{useStems ? '双轨实时混音' : '原声监听'}</span>
+          </div>
         </div>
       </div>
     </section>

@@ -78,12 +78,15 @@ const ClipWaveformCanvas: React.FC<{
     const ctx = canvas.getContext('2d')
     if (!ctx) return
     const dpr = Math.min(2, window.devicePixelRatio || 1)
-    const cw = Math.max(4, Math.floor(width))
+    const cssW = Math.max(4, Math.floor(width))
     const ch = Math.max(8, Math.floor(height))
-    canvas.width = cw * dpr
-    canvas.height = ch * dpr
+    // Cap backing-store width to 4096px so 1-hour zoomed-in clips never overflow browser canvas GPU limits!
+    const maxLogicalW = Math.floor(4096 / dpr)
+    const drawW = Math.min(cssW, maxLogicalW)
+    canvas.width = Math.max(4, Math.floor(drawW * dpr))
+    canvas.height = Math.max(8, Math.floor(ch * dpr))
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-    ctx.clearRect(0, 0, cw, ch)
+    ctx.clearRect(0, 0, drawW, ch)
 
     const arr =
       channel === 'vocals'
@@ -98,7 +101,7 @@ const ClipWaveformCanvas: React.FC<{
 
     if (!arr || !arr.length) {
       ctx.fillStyle = dimmed ? 'rgba(113,113,122,0.25)' : `${color}44`
-      ctx.fillRect(0, ch / 2 - 1, cw, 2)
+      ctx.fillRect(0, ch / 2 - 1, drawW, 2)
       return
     }
 
@@ -111,7 +114,7 @@ const ClipWaveformCanvas: React.FC<{
     const barW = 2
     const gap = 1
     const stepPx = barW + gap
-    const bars = Math.max(1, Math.floor(cw / stepPx))
+    const bars = Math.max(1, Math.floor(drawW / stepPx))
 
     for (let i = 0; i < bars; i++) {
       const a = startIdx + Math.floor((i / bars) * span)
@@ -150,6 +153,7 @@ export const Timeline: React.FC = () => {
     snapEnabled,
     showV1Stems,
     playhead,
+    isPlaying,
     timelineIn,
     timelineOut,
     pxPerSec,
@@ -278,7 +282,19 @@ export const Timeline: React.FC = () => {
   const [editingSeqId, setEditingSeqId] = useState<string | null>(null)
   const [editingSeqName, setEditingSeqName] = useState('')
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; clipId: string } | null>(null)
+  const [itemContextMenu, setItemContextMenu] = useState<{
+    x: number
+    y: number
+    kind: 'adj' | 'fx' | 'stk' | 'ov' | 'sub' | 'bgm' | 'vo' | 'marker'
+    id: string
+    label: string
+    locked?: boolean
+  } | null>(null)
   const [transitionPopover, setTransitionPopover] = useState<{ x: number; y: number; clipId: string } | null>(null)
+  const [timelineHeight, setTimelineHeight] = useState<number>(344)
+  const [resizingHeight, setResizingHeight] = useState<{ startY: number; origH: number } | null>(null)
+  const [scrollWindow, setScrollWindow] = useState<{ left: number; width: number }>({ left: 0, width: 1200 })
+  const marqueeRef = useRef<{ startX: number; startY: number; curX: number; curY: number } | null>(null)
 
   // Microphone voiceover recording state
   const [recState, setRecState] = useState<'idle' | 'countdown' | 'recording'>('idle')
@@ -413,7 +429,7 @@ export const Timeline: React.FC = () => {
     curY: number
   } | null>(null)
 
-  const totalDur = useMemo(() => (project ? getTimelineDuration(project.clips) : 0), [project])
+  const totalDur = useMemo(() => (project ? getTimelineDuration(project.clips, project) : 0), [project])
   const mappedSubs = useMemo(() => (project ? mapSubtitlesToTimeline(project) : []), [project])
 
   // Build snap reference time points (playhead + clip boundaries + markers + BGM BEAT MARKERS!)
@@ -441,24 +457,67 @@ export const Timeline: React.FC = () => {
     for (const v of project.voiceover_clips || []) {
       const s0 = v.source_start ?? 0
       const s1 = v.source_end && v.source_end > s0 ? v.source_end : v.duration
+      const spd = Math.max(0.5, v.speed || 1)
       pts.add(v.timeline_start)
-      pts.add(v.timeline_start + Math.max(0.1, s1 - s0))
+      pts.add(v.timeline_start + Math.max(0.1, (s1 - s0) / spd))
     }
     for (const m of project.markers || []) pts.add(m.time)
     return Array.from(pts)
   }, [project, playhead])
 
+  // Track timeline height resize drag
+  useEffect(() => {
+    if (!resizingHeight) return
+    const onMove = (e: MouseEvent) => {
+      const nextH = Math.max(220, Math.min(window.innerHeight - 240, resizingHeight.origH - (e.clientY - resizingHeight.startY)))
+      setTimelineHeight(nextH)
+    }
+    const onUp = () => setResizingHeight(null)
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+    return () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+  }, [resizingHeight])
+
+  // Track visible scroll window for virtualized ruler ticks
+  useEffect(() => {
+    const el = scrollRef.current
+    if (!el) return
+    const sync = () => setScrollWindow({ left: el.scrollLeft, width: el.clientWidth || 1200 })
+    sync()
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(sync) : null
+    ro?.observe(el)
+    return () => ro?.disconnect()
+  }, [project?.id])
+
+  // Auto-scroll timeline horizontally to follow playhead during playback
+  useEffect(() => {
+    if (!isPlaying) return
+    const el = scrollRef.current
+    if (!el) return
+    const px = playhead * pxPerSec
+    const rightEdge = el.scrollLeft + el.clientWidth - 64
+    if (px > rightEdge) {
+      el.scrollLeft = Math.max(0, px - el.clientWidth * 0.25)
+    } else if (px < el.scrollLeft) {
+      el.scrollLeft = Math.max(0, px - 40)
+    }
+  }, [isPlaying, playhead, pxPerSec])
+
   // Close floating popovers on outside click
   useEffect(() => {
-    if (!contextMenu && !transitionPopover && !showAddTrackMenu) return
+    if (!contextMenu && !itemContextMenu && !transitionPopover && !showAddTrackMenu) return
     const close = () => {
       setContextMenu(null)
+      setItemContextMenu(null)
       setTransitionPopover(null)
       setShowAddTrackMenu(false)
     }
     window.addEventListener('click', close)
     return () => window.removeEventListener('click', close)
-  }, [contextMenu, transitionPopover, showAddTrackMenu])
+  }, [contextMenu, itemContextMenu, transitionPopover, showAddTrackMenu])
 
   // 1. Video clip edge trim (V1 AND V2..V8 overlays!)
   useEffect(() => {
@@ -944,30 +1003,41 @@ export const Timeline: React.FC = () => {
     }
   }, [stkDragState, pxPerSec, snapEnabled, snapPoints, updateStickerClip, pushUndoSnapshot])
 
-  // 14. Rubber-Band Marquee Box Multi-Select across video clips
+  // 14. Rubber-Band Marquee Box Multi-Select (stable listener via ref, no 60fps re-attach churn!)
+  const isMarqueeActive = marquee !== null
   useEffect(() => {
-    if (!marquee) return
+    if (!isMarqueeActive) return
     const onMove = (e: MouseEvent) => {
       const el = scrollRef.current
-      if (!el) return
+      if (!el || !marqueeRef.current) return
       const rect = el.getBoundingClientRect()
       const cx = Math.max(0, e.clientX - rect.left + el.scrollLeft)
       const cy = Math.max(0, e.clientY - rect.top)
-      setMarquee((m) => (m ? { ...m, curX: cx, curY: cy } : null))
+      const next = { ...marqueeRef.current, curX: cx, curY: cy }
+      marqueeRef.current = next
+      setMarquee(next)
     }
     const onUp = () => {
-      const m = marquee
+      const m = marqueeRef.current
+      marqueeRef.current = null
       setMarquee(null)
-      if (!m || !project) return
+      const st = useEditorStore.getState()
+      if (!m || !st.project) return
       if (Math.abs(m.curX - m.startX) < 8) return
-      const tMin = Math.min(m.startX, m.curX) / pxPerSec
-      const tMax = Math.max(m.startX, m.curX) / pxPerSec
-      const hits = project.clips
-        .filter((c) => !c.disabled && c.timeline_start + clipDuration(c) > tMin && c.timeline_start < tMax)
+      const tMin = Math.min(m.startX, m.curX) / st.pxPerSec
+      const tMax = Math.max(m.startX, m.curX) / st.pxPerSec
+      const hits = st.project.clips
+        .filter(
+          (c) =>
+            !c.disabled &&
+            !st.trackLocks[c.track] &&
+            c.timeline_start + clipDuration(c) > tMin &&
+            c.timeline_start < tMax,
+        )
         .map((c) => c.id)
       if (hits.length > 0) {
-        setSelectedClipIds(hits)
-        showToast(`已框选 ${hits.length} 个片段（可批量删除或右键新建复合片段）`, 'info')
+        st.setSelectedClipIds(hits)
+        st.showToast(`已框选 ${hits.length} 个片段（可批量删除或右键新建复合片段）`, 'info')
       }
     }
     window.addEventListener('mousemove', onMove)
@@ -976,7 +1046,7 @@ export const Timeline: React.FC = () => {
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
     }
-  }, [marquee, project, pxPerSec, setSelectedClipIds, showToast])
+  }, [isMarqueeActive])
 
   // Microphone Voiceover Recorder (3-2-1 countdown -> record synced with picture!)
   const handleToggleVoiceover = async (replaceVo?: { id: string; timelineStart: number; name: string }) => {
@@ -1095,8 +1165,11 @@ export const Timeline: React.FC = () => {
   )
   const tickStep = pxPerSec >= 90 ? 1 : pxPerSec >= 35 ? 2 : pxPerSec >= 18 ? 5 : 10
   const maxTickSec = Math.ceil(timelineWidth / pxPerSec)
+  // Virtualize ruler ticks to visible scroll viewport (+200px overscan) so 1-hour timelines stay silky 60fps!
+  const visStartSec = Math.max(0, Math.floor((scrollWindow.left - 200) / pxPerSec / tickStep) * tickStep)
+  const visEndSec = Math.min(maxTickSec, Math.ceil((scrollWindow.left + scrollWindow.width + 200) / pxPerSec))
   const ticks: number[] = []
-  for (let s = 0; s <= maxTickSec; s += tickStep) ticks.push(s)
+  for (let s = visStartSec; s <= visEndSec; s += tickStep) ticks.push(s)
 
   const clientXToPx = (clientX: number) => {
     const el = scrollRef.current
@@ -1105,6 +1178,22 @@ export const Timeline: React.FC = () => {
     return Math.max(0, clientX - rect.left + el.scrollLeft)
   }
   const clientXToTime = (clientX: number) => clientXToPx(clientX) / pxPerSec
+
+  const zoomAnchoredAt = (nextPxPerSec: number, anchorTimeSec: number, anchorViewportX?: number) => {
+    const clamped = Math.max(8, Math.min(200, nextPxPerSec))
+    const el = scrollRef.current
+    if (el) {
+      const targetScreenX = anchorViewportX ?? (anchorTimeSec * pxPerSec - el.scrollLeft)
+      setPxPerSec(clamped)
+      requestAnimationFrame(() => {
+        if (scrollRef.current) {
+          scrollRef.current.scrollLeft = Math.max(0, anchorTimeSec * clamped - targetScreenX)
+        }
+      })
+    } else {
+      setPxPerSec(clamped)
+    }
+  }
 
   const handleRulerMouseDown = (e: React.MouseEvent) => {
     setIsPlaying(false)
@@ -1126,10 +1215,30 @@ export const Timeline: React.FC = () => {
   const handleWheel = (e: React.WheelEvent) => {
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault()
-      setPxPerSec(pxPerSec * (e.deltaY < 0 ? 1.15 : 0.87))
+      const el = scrollRef.current
+      const rect = el?.getBoundingClientRect()
+      const anchorX = rect ? e.clientX - rect.left : undefined
+      const anchorTime = clientXToTime(e.clientX)
+      zoomAnchoredAt(pxPerSec * (e.deltaY < 0 ? 1.15 : 0.87), anchorTime, anchorX)
     } else if (scrollRef.current && Math.abs(e.deltaY) > Math.abs(e.deltaX) && e.shiftKey) {
       scrollRef.current.scrollLeft += e.deltaY
     }
+  }
+
+  const openItemContextMenu = (
+    e: React.MouseEvent,
+    kind: 'adj' | 'fx' | 'stk' | 'ov' | 'sub' | 'bgm' | 'vo' | 'marker',
+    id: string,
+    label: string,
+    locked = false,
+  ) => {
+    e.preventDefault()
+    e.stopPropagation()
+    setContextMenu(null)
+    setTransitionPopover(null)
+    const x = Math.min(e.clientX, window.innerWidth - 190)
+    const y = Math.max(12, Math.min(e.clientY - 12, window.innerHeight - 160))
+    setItemContextMenu({ x, y, kind, id, label, locked })
   }
 
   const handleDropAssetOnTrack = (e: React.DragEvent, track: string) => {
@@ -1180,7 +1289,8 @@ export const Timeline: React.FC = () => {
 
   return (
     <section
-      className="h-[344px] bg-[#141518] border-t border-[#262930] flex flex-col shrink-0 select-none"
+      style={{ height: timelineHeight }}
+      className="bg-[#141518] border-t border-[#262930] flex flex-col shrink-0 select-none relative"
       onMouseUp={() => setScrubbing(false)}
       onMouseLeave={() => {
         setScrubbing(false)
@@ -1188,6 +1298,16 @@ export const Timeline: React.FC = () => {
         setSkimmerTime(null)
       }}
     >
+      {/* Draggable Top Height Splitter */}
+      <div
+        onMouseDown={(e) => {
+          e.preventDefault()
+          setResizingHeight({ startY: e.clientY, origH: timelineHeight })
+        }}
+        onDoubleClick={() => setTimelineHeight(344)}
+        className="absolute -top-1 left-0 right-0 h-2 cursor-ns-resize z-40 hover:bg-[#00D4DA]/40 transition-colors"
+        title="上下拖动调整时间轴高度（双击恢复默认）"
+      />
       {/* Jianying-Style Multi-Timeline Sequence Tabs Bar */}
       <div className="h-6 px-2 bg-[#131418] border-b border-[#22252E] flex items-center gap-1 shrink-0 overflow-x-auto">
         {seqTabs.map((seq) => {
@@ -1617,11 +1737,11 @@ export const Timeline: React.FC = () => {
           <button onClick={() => fitTimelineToWidth(scrollRef.current?.clientWidth || 960)} className="p-1 rounded hover:bg-[#262A33] hover:text-white" title="适配全片 (Shift+Z)">
             <Maximize className="w-3.5 h-3.5" />
           </button>
-          <button onClick={() => setPxPerSec(pxPerSec * 0.78)} className="p-1 rounded hover:bg-[#262A33] hover:text-white" title="缩小">
+          <button onClick={() => zoomAnchoredAt(pxPerSec * 0.78, playhead)} className="p-1 rounded hover:bg-[#262A33] hover:text-white" title="缩小">
             <ZoomOut className="w-3.5 h-3.5" />
           </button>
-          <input type="range" min={8} max={180} value={pxPerSec} onChange={(e) => setPxPerSec(parseFloat(e.target.value))} className="w-16" />
-          <button onClick={() => setPxPerSec(pxPerSec * 1.25)} className="p-1 rounded hover:bg-[#262A33] hover:text-white" title="放大">
+          <input type="range" min={8} max={180} value={pxPerSec} onChange={(e) => zoomAnchoredAt(parseFloat(e.target.value), playhead)} className="w-16" />
+          <button onClick={() => zoomAnchoredAt(pxPerSec * 1.25, playhead)} className="p-1 rounded hover:bg-[#262A33] hover:text-white" title="放大">
             <ZoomIn className="w-3.5 h-3.5" />
           </button>
         </div>
@@ -1631,8 +1751,8 @@ export const Timeline: React.FC = () => {
       <div className="flex-1 min-h-0 flex overflow-y-auto overflow-x-hidden">
         {/* Sticky Left Track Headers (Jianying Pro: Lock 🔒 + Hide 👁 + Mute 🔊 + Solo S) */}
         <div className="w-32 bg-[#16171B] border-r border-[#262930] shrink-0 flex flex-col self-start min-h-full">
-          {/* Ruler Header */}
-          <div className="h-6 border-b border-[#24272F] px-2 flex items-center justify-between text-[10px] font-mono text-zinc-500 shrink-0">
+          {/* Sticky Ruler Header */}
+          <div className="sticky top-0 z-30 h-6 bg-[#16171B] border-b border-[#24272F] px-2 flex items-center justify-between text-[10px] font-mono text-zinc-500 shrink-0">
             <span>{videoTrackCount}V·{audioTrackCount}A·{subTrackCount}T</span>
             {(timelineIn !== null || timelineOut !== null) && (
               <button onClick={clearTimelineInOut} className="text-[9px] text-amber-400 hover:underline">清I/O</button>
@@ -1845,6 +1965,10 @@ export const Timeline: React.FC = () => {
         {/* Scrollable Multi-Track Canvas */}
         <div
           ref={scrollRef}
+          onScroll={(e) => {
+            const el = e.currentTarget
+            setScrollWindow({ left: el.scrollLeft, width: el.clientWidth || 1200 })
+          }}
           onWheel={handleWheel}
           onMouseMove={handleTrackMouseMove}
           onMouseDown={(e) => {
@@ -1854,7 +1978,9 @@ export const Timeline: React.FC = () => {
               const rect = el.getBoundingClientRect()
               const sx = Math.max(0, e.clientX - rect.left + el.scrollLeft)
               const sy = Math.max(0, e.clientY - rect.top)
-              setMarquee({ startX: sx, startY: sy, curX: sx, curY: sy })
+              const initM = { startX: sx, startY: sy, curX: sx, curY: sy }
+              marqueeRef.current = initM
+              setMarquee(initM)
             }
           }}
           onClick={(e) => {
@@ -1868,8 +1994,8 @@ export const Timeline: React.FC = () => {
           }`}
         >
           <div style={{ width: timelineWidth, minWidth: '100%' }} className="relative min-h-full">
-            {/* Time Ruler + Markers + I/O Range */}
-            <div onMouseDown={handleRulerMouseDown} className="h-6 bg-[#17191E] border-b border-[#262930] relative cursor-ew-resize">
+            {/* Sticky Virtualized Time Ruler + Markers + I/O Range */}
+            <div onMouseDown={handleRulerMouseDown} className="sticky top-0 z-30 h-6 bg-[#17191E] border-b border-[#262930] relative cursor-ew-resize">
               {ticks.map((s) => (
                 <div key={s} style={{ left: s * pxPerSec }} className="absolute top-0 bottom-0 border-l border-[#2E323D] pl-1 text-[10px] font-mono text-zinc-500 pointer-events-none">
                   {formatTimecode(s).replace('.0', '')}
@@ -1888,14 +2014,10 @@ export const Timeline: React.FC = () => {
                     e.stopPropagation()
                     setPlayhead(m.time)
                   }}
-                  onContextMenu={(e) => {
-                    e.preventDefault()
-                    e.stopPropagation()
-                    deleteMarker(m.id)
-                  }}
+                  onContextMenu={(e) => openItemContextMenu(e, 'marker', m.id, `标记点: ${m.label}`)}
                   style={{ left: m.time * pxPerSec }}
                   className="absolute top-0.5 -ml-1.5 z-20 cursor-pointer"
-                  title={`${m.label} (${formatTimecode(m.time)}) — 点击跳转，右键删除`}
+                  title={`${m.label} (${formatTimecode(m.time)}) — 点击跳转，右键菜单`}
                 >
                   <div className="w-3 h-4 bg-amber-400 rounded-b-sm shadow flex items-center justify-center text-[8px] font-bold text-black">M</div>
                 </div>
@@ -1925,9 +2047,8 @@ export const Timeline: React.FC = () => {
                           })
                         }}
                         onContextMenu={(e) => {
-                          e.preventDefault()
-                          e.stopPropagation()
-                          if (!trackLocks['ADJ']) deleteAdjustmentClip(adj.id)
+                          selectAdjustment(adj.id)
+                          openItemContextMenu(e, 'adj', adj.id, adj.name, Boolean(trackLocks['ADJ']))
                         }}
                         style={{ left: adj.timeline_start * pxPerSec, width: Math.max(40, adj.duration * pxPerSec) }}
                         className={`group absolute top-0.5 bottom-0.5 rounded px-2 text-[10px] font-medium flex items-center justify-between gap-1 cursor-grab active:cursor-grabbing border transition ${
@@ -1995,9 +2116,8 @@ export const Timeline: React.FC = () => {
                           setEfDragState({ efId: ef.id, mode: 'move', startX: e.clientX, origStart: ef.timeline_start, origDur: ef.duration })
                         }}
                         onContextMenu={(e) => {
-                          e.preventDefault()
-                          e.stopPropagation()
-                          if (!trackLocks['FX']) deleteEffectClip(ef.id)
+                          selectEffect(ef.id)
+                          openItemContextMenu(e, 'fx', ef.id, ef.name, Boolean(trackLocks['FX']))
                         }}
                         style={{ left: ef.timeline_start * pxPerSec, width: Math.max(40, ef.duration * pxPerSec) }}
                         className={`group absolute top-0.5 bottom-0.5 rounded px-2 text-[10px] font-medium flex items-center justify-between gap-1 cursor-grab active:cursor-grabbing border transition ${
@@ -2065,9 +2185,8 @@ export const Timeline: React.FC = () => {
                           setStkDragState({ stkId: stk.id, mode: 'move', startX: e.clientX, origStart: stk.timeline_start, origDur: stk.duration })
                         }}
                         onContextMenu={(e) => {
-                          e.preventDefault()
-                          e.stopPropagation()
-                          if (!trackLocks['STK']) deleteStickerClip(stk.id)
+                          selectSticker(stk.id)
+                          openItemContextMenu(e, 'stk', stk.id, stk.name, Boolean(trackLocks['STK']))
                         }}
                         style={{ left: stk.timeline_start * pxPerSec, width: Math.max(40, stk.duration * pxPerSec) }}
                         className={`group absolute top-0.5 bottom-0.5 rounded px-2 text-[10px] font-medium flex items-center justify-between gap-1 cursor-grab active:cursor-grabbing border transition ${
@@ -2137,9 +2256,8 @@ export const Timeline: React.FC = () => {
                       })
                     }}
                     onContextMenu={(e) => {
-                      e.preventDefault()
-                      e.stopPropagation()
-                      if (!trackLocks['OV']) deleteTextOverlay(ov.id)
+                      selectOverlay(ov.id)
+                      openItemContextMenu(e, 'ov', ov.id, ov.text, Boolean(trackLocks['OV']))
                     }}
                     style={{ left: ov.timeline_start * pxPerSec, width: Math.max(36, ov.duration * pxPerSec) }}
                     className="group absolute top-0.5 bottom-0.5 rounded bg-fuchsia-500/25 border border-fuchsia-400/65 px-2 text-[10px] text-fuchsia-100 flex items-center justify-between gap-1 cursor-grab active:cursor-grabbing hover:bg-fuchsia-500/35 z-10"
@@ -2224,9 +2342,8 @@ export const Timeline: React.FC = () => {
                             })
                           }}
                           onContextMenu={(e) => {
-                            e.preventDefault()
-                            e.stopPropagation()
-                            if (!isLocked) deleteSubtitleOnly(sub.id)
+                            selectSubtitle(sub.id)
+                            openItemContextMenu(e, 'sub', sub.id, sub.text || '字幕', isLocked)
                           }}
                           style={{ left: x, width: w }}
                           className={`group absolute top-0.5 bottom-0.5 rounded px-2 text-[10px] flex items-center justify-between gap-1 cursor-grab active:cursor-grabbing border transition ${
@@ -2493,6 +2610,7 @@ export const Timeline: React.FC = () => {
                     <div
                       draggable={magnetEnabled && toolMode === 'select' && !clip.disabled && !isLocked}
                       onDragStart={() => setDragClipId(clip.id)}
+                      onDragEnd={() => setDragClipId(null)}
                       onDragOver={(e) => e.preventDefault()}
                       onDrop={(e) => {
                         e.preventDefault()
@@ -2563,6 +2681,9 @@ export const Timeline: React.FC = () => {
                           </span>
                         </div>
                         <div className="flex items-center gap-1">
+                          {asset?.source_missing && (
+                            <span className="text-[8px] px-1 rounded bg-red-500 text-white font-bold">脱机</span>
+                          )}
                           {clip.is_compound && (
                             <span className="text-[8px] px-1 rounded bg-indigo-400 text-black font-bold">复合</span>
                           )}
@@ -2804,7 +2925,8 @@ export const Timeline: React.FC = () => {
                   {laneBgms.map((bgm) => {
                     const s0 = bgm.source_start || 0
                     const s1 = bgm.source_end > s0 ? bgm.source_end : bgm.duration
-                    const dur = Math.max(0.2, s1 - s0)
+                    const spd = Math.max(0.5, bgm.speed || 1)
+                    const dur = Math.max(0.2, (s1 - s0) / spd)
                     const x = bgm.timeline_start * pxPerSec
                     const w = Math.max(36, dur * pxPerSec)
                     const isSel = selectedBgmId === bgm.id
@@ -2834,9 +2956,8 @@ export const Timeline: React.FC = () => {
                           })
                         }}
                         onContextMenu={(e) => {
-                          e.preventDefault()
-                          e.stopPropagation()
-                          if (!isLocked) deleteBgm(bgm.id)
+                          selectBgm(bgm.id)
+                          openItemContextMenu(e, 'bgm', bgm.id, bgm.name, isLocked)
                         }}
                         style={{ left: x, width: w }}
                         className={`group absolute top-1 bottom-1 rounded overflow-hidden border transition ${
@@ -2996,7 +3117,8 @@ export const Timeline: React.FC = () => {
                   {laneVos.map((vo) => {
                     const sStart = Math.max(0, vo.source_start ?? 0)
                     const sEnd = vo.source_end && vo.source_end > sStart ? Math.min(vo.duration, vo.source_end) : vo.duration
-                    const effDur = Math.max(0.2, sEnd - sStart)
+                    const spd = Math.max(0.5, vo.speed || 1)
+                    const effDur = Math.max(0.2, (sEnd - sStart) / spd)
                     const isSel = selectedVoiceoverId === vo.id
                     return (
                       <div
@@ -3023,9 +3145,8 @@ export const Timeline: React.FC = () => {
                           })
                         }}
                         onContextMenu={(e) => {
-                          e.preventDefault()
-                          e.stopPropagation()
-                          if (!isLocked) deleteVoiceover(vo.id)
+                          selectVoiceover(vo.id)
+                          openItemContextMenu(e, 'vo', vo.id, vo.name, isLocked)
                         }}
                         style={{ left: vo.timeline_start * pxPerSec, width: Math.max(64, effDur * pxPerSec) }}
                         className={`group absolute top-1 bottom-1 rounded px-2 flex items-center justify-between gap-1 text-[10px] border transition ${
@@ -3319,6 +3440,67 @@ export const Timeline: React.FC = () => {
 
           <button onClick={() => { deleteClip(ctxClip.id); setContextMenu(null) }} className="w-full px-3 py-1.5 hover:bg-red-500/20 text-red-300 flex items-center justify-between">
             <span className="flex items-center gap-2"><Trash2 className="w-3.5 h-3.5" />删除片段</span>
+            <span className="text-[10px] text-red-400/70 font-mono">Del</span>
+          </button>
+        </div>
+      )}
+
+      {/* Unified Non-Destructive Right-Click Context Menu for Audio / Subtitle / Overlay / FX / Sticker / Adjustment / Marker */}
+      {itemContextMenu && (
+        <div
+          style={{ left: itemContextMenu.x, top: itemContextMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+          className="fixed z-50 w-48 bg-[#1C1E24] border border-[#323744] rounded-lg shadow-2xl py-1 text-xs text-zinc-200"
+        >
+          <div className="px-3 py-1 text-[10px] text-zinc-400 border-b border-[#2A2E38] truncate">
+            {itemContextMenu.label}
+          </div>
+          {(itemContextMenu.kind === 'bgm' || itemContextMenu.kind === 'vo') && !itemContextMenu.locked && (
+            <button
+              onClick={() => {
+                if (itemContextMenu.kind === 'bgm') splitBgmAtTime(itemContextMenu.id, playhead)
+                else splitVoiceoverAtTime(itemContextMenu.id, playhead)
+                setItemContextMenu(null)
+              }}
+              className="w-full px-3 py-1.5 hover:bg-[#292D38] flex items-center gap-2"
+            >
+              <Scissors className="w-3.5 h-3.5 text-[#00D4DA]" />
+              <span>在播放头分割</span>
+            </button>
+          )}
+          {(itemContextMenu.kind === 'bgm' || itemContextMenu.kind === 'sub') && !itemContextMenu.locked && (
+            <button
+              onClick={() => {
+                if (itemContextMenu.kind === 'bgm') duplicateBgmClip(itemContextMenu.id)
+                else duplicateSubtitle(itemContextMenu.id)
+                setItemContextMenu(null)
+              }}
+              className="w-full px-3 py-1.5 hover:bg-[#292D38] flex items-center gap-2"
+            >
+              <Copy className="w-3.5 h-3.5 text-zinc-400" />
+              <span>复制一份</span>
+            </button>
+          )}
+          <button
+            disabled={Boolean(itemContextMenu.locked)}
+            onClick={() => {
+              const { kind, id } = itemContextMenu
+              if (kind === 'adj') deleteAdjustmentClip(id)
+              else if (kind === 'fx') deleteEffectClip(id)
+              else if (kind === 'stk') deleteStickerClip(id)
+              else if (kind === 'ov') deleteTextOverlay(id)
+              else if (kind === 'sub') deleteSubtitleOnly(id)
+              else if (kind === 'bgm') deleteBgm(id)
+              else if (kind === 'vo') deleteVoiceover(id)
+              else if (kind === 'marker') deleteMarker(id)
+              setItemContextMenu(null)
+            }}
+            className="w-full px-3 py-1.5 hover:bg-red-500/20 text-red-300 disabled:opacity-40 flex items-center justify-between"
+          >
+            <span className="flex items-center gap-2">
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>{itemContextMenu.locked ? '轨道已锁定' : '删除此项'}</span>
+            </span>
             <span className="text-[10px] text-red-400/70 font-mono">Del</span>
           </button>
         </div>

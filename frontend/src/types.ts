@@ -47,14 +47,19 @@ export interface ToneCurvePoint {
   y: number
 }
 
+export type HdrToneMapMode = 'none' | 'hlg_to_709' | 'pq_to_709'
+export type KeyframeEasing = 'linear' | 'ease_in_out' | 'ease_in' | 'ease_out'
+
 export interface ColorSettings {
   lut_id: string | null
   lut_enabled: boolean
   lut_intensity: number
+  hdr_tone_map?: HdrToneMapMode
   brightness: number
   contrast: number
   saturation: number
   temperature: number
+  tint?: number
   highlights?: number
   shadows?: number
   sharpness?: number
@@ -64,15 +69,21 @@ export interface ColorSettings {
   filter_preset?: FilterPreset
   hsl?: Record<string, HslChannel>
   tone_curve?: ToneCurvePoint[]
+  tone_curve_r?: ToneCurvePoint[]
+  tone_curve_g?: ToneCurvePoint[]
+  tone_curve_b?: ToneCurvePoint[]
   wheel_shadows_r?: number
   wheel_shadows_g?: number
   wheel_shadows_b?: number
+  wheel_shadows_y?: number
   wheel_mids_r?: number
   wheel_mids_g?: number
   wheel_mids_b?: number
+  wheel_mids_y?: number
   wheel_highs_r?: number
   wheel_highs_g?: number
   wheel_highs_b?: number
+  wheel_highs_y?: number
   beauty_smooth?: number
   beauty_whiten?: number
   beauty_rosy?: number
@@ -168,6 +179,7 @@ export interface ClipKeyframe {
   pos_y: number
   rotation: number
   opacity: number
+  easing?: KeyframeEasing
 }
 
 export interface TtsVoice {
@@ -436,6 +448,7 @@ export interface BgmClip {
   source_end: number
   volume: number
   speed?: number
+  loop?: boolean
   ducking_enabled: boolean
   ducking_volume: number
   fade_in: number
@@ -469,6 +482,7 @@ export interface SubtitleSegment {
   words: TranscriptWord[]
   is_silence: boolean
   deleted: boolean
+  style_override?: Partial<SubtitleStyle> | null
 }
 
 export interface SubtitleStyle {
@@ -485,6 +499,12 @@ export interface SubtitleStyle {
   pos_y: number
   animation?: 'none' | 'karaoke' | 'pop' | 'highlight'
   highlight_color?: string
+  secondary_enabled?: boolean
+  secondary_font_size?: number
+  secondary_color?: string
+  letter_spacing?: number
+  bold?: boolean
+  italic?: boolean
 }
 
 export interface TimelineSequence {
@@ -507,6 +527,7 @@ export interface TimelineSequence {
 export interface ProjectState {
   id: string
   name: string
+  revision?: number
   created_at: string
   updated_at: string
   aspect_ratio: AspectRatio
@@ -531,6 +552,14 @@ export interface ProjectState {
   active_sequence_name?: string
   sequences?: TimelineSequence[]
   subtitle_style: SubtitleStyle
+  subtitle_track_styles?: Record<string, Partial<SubtitleStyle>>
+  track_locks?: Record<string, boolean>
+  track_hidden?: Record<string, boolean>
+  track_muted?: Record<string, boolean>
+  track_solo?: Record<string, boolean>
+  track_volumes?: Record<string, number>
+  track_pans?: Record<string, number>
+  master_volume?: number
   device_lut_rules: Record<string, string | null>
 }
 
@@ -587,14 +616,53 @@ export interface CacheStats {
   projects_dir: string
 }
 
+export interface OfflineModelItem {
+  key: string
+  name: string
+  category: string
+  ready: boolean
+  size_mb: number
+  est_mb: number
+  deletable?: boolean
+}
+
 export interface OfflineModelsStatus {
   whisper_cached: boolean
+  whisper_small_cached?: boolean
+  whisper_medium_cached?: boolean
+  whisper_large_cached?: boolean
+  demucs_cached?: boolean
+  bs_roformer_cached?: boolean
   rvm_matting_cached: boolean
+  cn_clip_cached?: boolean
   melo_tts_cached: boolean
   windows_tts_ready: boolean
   translate_zh_en_cached: boolean
   translate_en_zh_cached: boolean
   translate_nllb_cached: boolean
+  strict_offline?: boolean
+  models?: OfflineModelItem[]
+}
+
+export interface VramStatus {
+  active_slot: string | null
+  registered_slots: string[]
+  allocated_mb: number
+  reserved_mb: number
+  total_mb: number
+}
+
+export interface LocalFontInfo {
+  family: string
+  label: string
+  path: string
+}
+
+export interface ProjectBackupInfo {
+  filename: string
+  updated_at: string
+  size_kb: number
+  is_latest?: boolean
 }
 
 export interface SystemInfo {
@@ -606,53 +674,50 @@ export interface SystemInfo {
   jianying_draft_dir: string
   luts_dir: string
   projects_dir: string
+  models_dir?: string
+  strict_offline?: boolean
+  vram?: VramStatus
 }
 
-export interface AiProviderPreset {
+export interface AgentActionSpec {
+  action: string
+  desc: string
+  params: Record<string, string>
+}
+
+export interface AgentBridgeInfo {
+  api_base: string
+  endpoints: Record<string, string>
+  python_exe: string
+  mcp_script: string
+  cli_script: string
+  mcp_config: Record<string, unknown>
+  prompt_template: string
+  actions: AgentActionSpec[]
+}
+
+export interface AgentActionLog {
   id: string
-  name: string
-  base_url: string
-  default_model: string
-  needs_key: boolean
-  hint: string
-}
-
-export interface AiConfig {
-  provider: string
-  base_url: string
-  model: string
-  temperature: number
-  max_tokens: number
-  has_api_key: boolean
-  api_key_masked: string
-  presets: AiProviderPreset[]
-}
-
-export interface AiRoughCutOperation {
-  op: 'keep_clip' | 'cut_subtitle' | 'add_title' | 'add_marker' | 'fix_subtitle'
-  asset_id?: string
-  asset_name?: string
-  source_start?: number
-  source_end?: number
-  speed?: number
-  subtitle_id?: string
-  new_text?: string
-  time?: number
-  duration?: number
-  text?: string
-  subtext?: string
-  style?: TextOverlay['style']
-  label?: string
-  color?: string
-  reason?: string
-}
-
-export interface AiRoughCutPlan {
+  timestamp: string
+  source: string
+  project_id: string
+  actions: string[]
   summary: string
-  estimated_duration: number
-  operations: AiRoughCutOperation[]
-  title_suggestions: string[]
-  editing_tips: string[]
-  model: string
-  latency_ms: number
+  ok: boolean
+}
+
+export interface AgentUiCommand {
+  type: 'switch_project' | 'select_clip' | 'seek_playhead' | 'open_crop_modal'
+  project_id?: string
+  clip_id?: string
+  time?: number
+}
+
+export interface AgentSyncEvent {
+  event: 'agent_sync'
+  project_id: string
+  mutated: boolean
+  summary: string
+  log_entry?: AgentActionLog
+  ui_commands?: AgentUiCommand[]
 }

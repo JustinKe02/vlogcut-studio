@@ -257,7 +257,7 @@ export const InspectorPanel: React.FC = () => {
     try {
       const task = await api.stabilizeClip(project.id, clip.id, stabStrength)
       pushTaskUpdate(task)
-      showToast(`已启动智能视频防抖（${stabStrength}），完成后自动替换片段`, 'info')
+      showToast(`已启动 FFmpeg 滤镜防抖 deshake（${stabStrength}），完成后自动替换片段`, 'info')
     } catch (e) {
       showToast(`防抖启动失败: ${String(e)}`, 'error')
     }
@@ -1777,12 +1777,12 @@ export const InspectorPanel: React.FC = () => {
                 >
                   <option value="">选择参考镜头...</option>
                   {project.clips
-                    .filter((c) => c.track === 'V1' && !c.disabled && c.id !== clip.id)
+                    .filter((c) => !c.disabled && c.id !== clip.id)
                     .map((c, idx) => {
                       const a = project.assets.find((x) => x.id === c.asset_id)
                       return (
                         <option key={c.id} value={c.id}>
-                          #{idx + 1} {a?.name || c.id}
+                          [{c.track}] #{idx + 1} {a?.name || c.id}
                         </option>
                       )
                     })}
@@ -2127,7 +2127,7 @@ export const InspectorPanel: React.FC = () => {
 
               {(clip.speed < 0.99 || clipHasSpeedCurve(clip)) && (
                 <label className="flex items-center justify-between text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded px-2 py-1.5 cursor-pointer">
-                  <span>SVIP 光流法丝滑补帧慢动作</span>
+                  <span>FFmpeg 光流补帧慢动作（minterpolate，非 RIFE）</span>
                   <input
                     type="checkbox"
                     checked={Boolean(clip.optical_flow)}
@@ -2204,7 +2204,7 @@ export const InspectorPanel: React.FC = () => {
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold text-zinc-100 flex items-center gap-1">
                   <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                  本地视频防抖 & 片段倒放
+                  本地滤镜防抖 (deshake) & 片段倒放
                 </span>
                 <button
                   onClick={() => {

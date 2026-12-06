@@ -75,7 +75,8 @@ def get_active_project_id(explicit_id: Optional[str] = None) -> str:
     projs = list_projects()
     if not projs:
         raise ValueError("当前没有任何工程草稿，请先在 VlogCut Studio 中新建工程")
-    pid = projs[0].id
+    first = projs[0]
+    pid = first["id"] if isinstance(first, dict) else first.id
     set_active_project_id(pid)
     return pid
 
@@ -581,7 +582,7 @@ def execute_agent_request(req: AgentExecuteRequest) -> Dict[str, Any]:
 
     # Handle project-level non-project commands cleanly
     if len(action_items) == 1 and action_items[0].action == "list_projects":
-        projs = [p.model_dump() for p in list_projects()]
+        projs = [p if isinstance(p, dict) else p.model_dump() for p in list_projects()]
         return {"ok": True, "results": [{"action": "list_projects", "ok": True, "projects": projs}]}
 
     if len(action_items) == 1 and action_items[0].action == "launch_jianying":
@@ -610,7 +611,7 @@ def execute_agent_request(req: AgentExecuteRequest) -> Dict[str, Any]:
         p = item.params or {}
 
         if act == "list_projects":
-            results.append({"action": act, "ok": True, "projects": [x.model_dump() for x in list_projects()]})
+            results.append({"action": act, "ok": True, "projects": [x if isinstance(x, dict) else x.model_dump() for x in list_projects()]})
             continue
 
         if act == "switch_project":
@@ -1213,7 +1214,6 @@ def execute_agent_request(req: AgentExecuteRequest) -> Dict[str, Any]:
                     if not a or not a.has_audio:
                         continue
                     segs = transcribe_asset(
-                        proj_cur.id,
                         a,
                         model_size=model_size,
                         language=lang,
@@ -1240,12 +1240,18 @@ def execute_agent_request(req: AgentExecuteRequest) -> Dict[str, Any]:
                     a = next((x for x in proj_cur.assets if x.id == aid), None)
                     if not a or not a.has_audio:
                         continue
-                    separate_asset_audio(
+                    voc_p, bg_p, model_name = separate_asset_audio(
                         proj_cur.id,
                         a,
                         quality=qual,
                         progress_cb=lambda pct, msg, ii=idx_a: cb((ii + pct / 100.0) / total * 100.0, msg),
                     )
+                    a.vocals_wav_path = str(voc_p)
+                    a.background_wav_path = str(bg_p)
+                    a.vocals_url = f"/api/projects/{proj_cur.id}/files/audio/{voc_p.name}"
+                    a.background_url = f"/api/projects/{proj_cur.id}/files/audio/{bg_p.name}"
+                    a.separation_status = "done"
+                    a.separation_model = model_name
                     save_project(proj_cur)
                 return {"asset_count": len(aids)}
 

@@ -263,7 +263,8 @@ def export_to_jianying_draft(
     expanded_clips = expand_compound_clips(project.clips)
     recompute_v1_timeline(expanded_clips, magnet_enabled)
     active_v1 = [c for c in expanded_clips if c.track == "V1" and not c.disabled]
-    if not active_v1:
+    has_any_v_overlay = any(c.track != "V1" and not c.disabled for c in expanded_clips)
+    if not active_v1 and not has_any_v_overlay:
         raise ValueError("时间轴上没有有效视频或图片片段可导出到剪映")
 
     warnings = []
@@ -519,7 +520,9 @@ def export_to_jianying_draft(
 
         cursor_sec += target_dur
 
-    # V2..V8 Overlay Video & Photo Tracks
+    # V2..V8 Overlay Video & Photo Tracks (full parity: LUT baking, separated stems, alpha-packed, crop & transforms!)
+    ov_stem_refs: Dict[str, Tuple[object, object]] = {}
+    max_overlay_end = 0.0
     for bclip in active_v_overlays:
         target_v_ref = overlay_v_refs.get(bclip.track)
         if target_v_ref is None:
@@ -543,23 +546,55 @@ def export_to_jianying_draft(
             bdur = clip_effective_duration(bclip)
             bspd = max(0.25, min(8.0, b_src_dur / max(0.05, bdur)))
 
+        b_start_sec = max(0.0, bclip.timeline_start)
+        max_overlay_end = max(max_overlay_end, b_start_sec + bdur)
+        b_target_range = draft.trange_seconds(b_start_sec, duration=bdur)
+
         b_src_path = b_asset.source_path
+        b_src_range = draft.trange_seconds(0.0 if b_is_img else bs, duration=b_src_dur)
         if not b_is_img and getattr(b_asset, "alpha_packed", False):
             mov_out = baked_dir / f"{draft_name}_v_alpha_{bclip.id}.mov"
             convert_alpha_packed_to_prores4444(Path(b_asset.source_path), mov_out)
             b_src_path = str(mov_out)
+        elif (
+            not b_is_img
+            and req.log_mode == "lut_baked"
+            and bclip.color.lut_enabled
+            and bool(bclip.color.lut_id)
+        ):
+            seg_file = baked_dir / f"{draft_name}_ov_{bclip.id}.mp4"
+            render_lut_baked_segment(
+                Path(b_asset.source_path),
+                seg_file,
+                source_start=bs,
+                source_end=bs + b_src_dur,
+                color=bclip.color,
+                use_hw_accel=True,
+            )
+            b_src_path = str(seg_file)
+            b_src_range = draft.trange_seconds(0.0, duration=b_src_dur)
 
+        b_mute_speed = bool(getattr(bclip.audio, "mute_on_speedup", True) and bspd >= 1.5)
         want_ov_audio = (
             not b_is_img
             and b_asset.has_audio
+            and not b_mute_speed
             and bool(getattr(bclip, "overlay_audio_enabled", True))
         )
-        ov_vol = max(0.0, min(2.0, bclip.audio.vocals_volume)) if want_ov_audio else 0.0
+        b_has_stems = bool(
+            want_ov_audio
+            and bclip.audio.mode != "original"
+            and b_asset.vocals_wav_path
+            and b_asset.background_wav_path
+            and Path(b_asset.vocals_wav_path).exists()
+            and Path(b_asset.background_wav_path).exists()
+        )
+        ov_vol = 0.0 if (not want_ov_audio or b_has_stems) else max(0.0, min(2.0, bclip.audio.vocals_volume))
 
         b_seg = draft.VideoSegment(
             get_v_mat(b_src_path, b_crop),
-            draft.trange_seconds(max(0.0, bclip.timeline_start), duration=bdur),
-            source_timerange=draft.trange_seconds(bs, duration=b_src_dur),
+            b_target_range,
+            source_timerange=b_src_range,
             speed=bspd,
             volume=ov_vol,
             clip_settings=draft.ClipSettings(
@@ -574,6 +609,38 @@ def export_to_jianying_draft(
         )
         script.add_segment(b_seg, track=target_v_ref)
 
+        if b_has_stems:
+            if bclip.track not in ov_stem_refs:
+                ov_v_ref = script.append_track(draft.TrackSpec(draft.TrackType.audio, f"{bclip.track}_人声"))
+                ov_b_ref = script.append_track(draft.TrackSpec(draft.TrackType.audio, f"{bclip.track}_背景音"))
+                ov_stem_refs[bclip.track] = (ov_v_ref, ov_b_ref)
+            ov_v_ref, ov_b_ref = ov_stem_refs[bclip.track]
+            vv = 0.0 if bclip.audio.mode == "background_only" else bclip.audio.vocals_volume
+            bv = 0.0 if bclip.audio.mode == "vocals_only" else bclip.audio.background_volume
+            ba_src_range = draft.trange_seconds(bs, duration=b_src_dur)
+            script.add_segment(
+                draft.AudioSegment(
+                    get_a_mat(b_asset.vocals_wav_path),  # type: ignore[arg-type]
+                    b_target_range,
+                    source_timerange=ba_src_range,
+                    speed=bspd,
+                    volume=max(0.0, min(2.0, vv)),
+                ),
+                track=ov_v_ref,
+            )
+            script.add_segment(
+                draft.AudioSegment(
+                    get_a_mat(b_asset.background_wav_path),  # type: ignore[arg-type]
+                    b_target_range,
+                    source_timerange=ba_src_range,
+                    speed=bspd,
+                    volume=max(0.0, min(2.0, bv)),
+                ),
+                track=ov_b_ref,
+            )
+
+    total_timeline_dur = max(cursor_sec, max_overlay_end)
+
     # Independent Multi-Track Audio Clips (BGM / SFX / Extracted / Voiceover on A1..A8)
     for bgm in project.bgm_clips:
         if getattr(bgm, "disabled", False) or not Path(bgm.file_path).exists():
@@ -586,7 +653,7 @@ def export_to_jianying_draft(
         me = bgm.source_end if bgm.source_end > ms else bgm.duration
         m_spd = max(0.5, min(3.0, float(getattr(bgm, "speed", 1.0) or 1.0)))
         src_span = max(0.1, me - ms)
-        mdur = min(src_span / m_spd, max(0.5, cursor_sec - bgm.timeline_start))
+        mdur = min(src_span / m_spd, max(0.5, total_timeline_dur - bgm.timeline_start))
         if mdur < 0.1:
             continue
         m_seg = draft.AudioSegment(

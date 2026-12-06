@@ -6,12 +6,14 @@ import { CropModal } from './components/CropModal'
 import { ExportModal } from './components/ExportModal'
 import { InspectorPanel } from './components/InspectorPanel'
 import { LeftPanel } from './components/LeftPanel'
+import { MediaInspectionWorkspace } from './components/MediaInspection/MediaInspectionWorkspace'
 import { PreviewPlayer } from './components/PreviewPlayer'
 import { ProjectModal } from './components/ProjectModal'
 import { ShortcutsModal } from './components/ShortcutsModal'
 import { Timeline } from './components/Timeline'
 import { TopBar } from './components/TopBar'
 import { useEditorStore } from './store/editorStore'
+import { useInspectionStore } from './store/inspectionStore'
 import type { AgentSyncEvent, TaskInfo } from './types'
 import { getTasksWsUrl } from './utils/nativeBridge'
 import { getTimelineDuration } from './utils/timeline'
@@ -21,10 +23,20 @@ export function App() {
   const pushTaskUpdate = useEditorStore((s) => s.pushTaskUpdate)
   const handleAgentSyncEvent = useEditorStore((s) => s.handleAgentSyncEvent)
   const toast = useEditorStore((s) => s.toast)
+  const projectId = useEditorStore((s) => s.project?.id ?? null)
+  const workspaceMode = useInspectionStore((s) => s.workspaceMode)
 
   useEffect(() => {
     bootstrap()
   }, [bootstrap])
+
+  // Clear stale inspection cache when switching to a different project
+  useEffect(() => {
+    const st = useInspectionStore.getState()
+    if (st.loadedProjectId && st.loadedProjectId !== projectId) {
+      st.resetForProject(null)
+    }
+  }, [projectId])
 
   // Real-time WebSocket subscription for background AI tasks & External Local AI live edits
   useEffect(() => {
@@ -39,9 +51,28 @@ export function App() {
         try {
           const data = JSON.parse(ev.data) as Record<string, unknown>
           if (data && data.event === 'agent_sync') {
-            handleAgentSyncEvent(data as unknown as AgentSyncEvent)
+            const syncEvt = data as unknown as AgentSyncEvent
+            handleAgentSyncEvent(syncEvt)
+            if (syncEvt.mutated && useInspectionStore.getState().workspaceMode === 'inspect') {
+              const pid = syncEvt.project_id || useEditorStore.getState().project?.id
+              if (pid) {
+                void useInspectionStore.getState().loadInspectionData(pid, { silent: true })
+              }
+            }
           } else {
-            pushTaskUpdate(data as unknown as TaskInfo)
+            const task = data as unknown as TaskInfo
+            pushTaskUpdate(task)
+            if (task && task.kind === 'inspection') {
+              if (task.status === 'done') {
+                useInspectionStore.setState({ isRunning: false })
+                const pid = task.project_id || useEditorStore.getState().project?.id
+                if (pid) {
+                  void useInspectionStore.getState().loadInspectionData(pid)
+                }
+              } else if (task.status === 'error' || task.status === 'cancelled') {
+                useInspectionStore.setState({ isRunning: false })
+              }
+            }
           }
         } catch {
           // ignore malformed
@@ -132,6 +163,18 @@ export function App() {
       }
 
       if (anyModalOpen) return
+
+      // Guard timeline single-key shortcuts while in AI Media Inspection mode
+      if (useInspectionStore.getState().workspaceMode === 'inspect') {
+        if (mod && key === 's' && !e.shiftKey) {
+          e.preventDefault()
+          st.flushPendingSave().then(() => st.showToast('已立即保存工程 (Ctrl+S)', 'success'))
+        } else if (mod && key === 'e') {
+          e.preventDefault()
+          st.openExportModal('package')
+        }
+        return
+      }
 
       // Space: Play / Pause
       if (e.code === 'Space') {
@@ -375,15 +418,21 @@ export function App() {
     <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#0D0E10] text-zinc-100">
       <TopBar />
 
-      {/* Upper 3-Column Jianying Pro Workspace */}
-      <main className="flex-1 min-h-0 flex overflow-hidden">
-        <LeftPanel />
-        <PreviewPlayer />
-        <InspectorPanel />
-      </main>
+      {workspaceMode === 'inspect' ? (
+        <MediaInspectionWorkspace />
+      ) : (
+        <>
+          {/* Upper 3-Column Jianying Pro Workspace */}
+          <main className="flex-1 min-h-0 flex overflow-hidden">
+            <LeftPanel />
+            <PreviewPlayer />
+            <InspectorPanel />
+          </main>
 
-      {/* Bottom Full-Width Multi-Track Timeline */}
-      <Timeline />
+          {/* Bottom Full-Width Multi-Track Timeline */}
+          <Timeline />
+        </>
+      )}
 
       {/* Modals & Floating Drawers */}
       <AudioMixerDrawer />

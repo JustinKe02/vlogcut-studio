@@ -36,6 +36,18 @@ def _separate_with_demucs(
     if progress_cb:
         progress_cb(12, f"加载 Demucs (htdemucs) 模型 ({device.upper()})...")
 
+    if os.environ.get("HF_HUB_OFFLINE", "0") == "1":
+        demucs_dirs = [
+            MODELS_DIR / "torch" / "hub" / "checkpoints",
+            MODELS_DIR / "huggingface" / "hub" / "models--adefossez--HTDemucs",
+        ]
+        has_local = any(
+            d.exists() and any(f.is_file() and f.stat().st_size > 10_000_000 for f in d.rglob("*"))
+            for d in demucs_dirs
+        )
+        if not has_local:
+            raise RuntimeError("严格离线模式已开启，本地尚未缓存 Demucs (htdemucs) 模型，请先在模型中心下载。")
+
     model = get_model("htdemucs")
     model.to(device)
     model.eval()

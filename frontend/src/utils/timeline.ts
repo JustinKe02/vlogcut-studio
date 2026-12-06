@@ -558,17 +558,26 @@ export function getAudioTrackCount(project: ProjectState): number {
 }
 
 export function findActiveVideoOverlaysAtTime(clips: TimelineClip[], t: number): ActiveClipHit[] {
-  const overlays = clips
+  const overlays = expandCompoundClips(clips)
     .filter((c) => c.track !== 'V1' && !c.disabled)
     .sort((a, b) => videoTrackRank(a.track) - videoTrackRank(b.track) || a.timeline_start - b.timeline_start)
-  const hits: ActiveClipHit[] = []
-  for (const c of overlays) {
+  const clamped = Math.max(0, t)
+  // Group per track so touching clips on the same track never double-render at the exact seam
+  const byTrack = new Map<string, ActiveClipHit>()
+  for (let i = 0; i < overlays.length; i++) {
+    const c = overlays[i]
     const dur = clipDuration(c)
-    if (t >= c.timeline_start && t <= c.timeline_start + dur) {
-      const local = t - c.timeline_start
+    const end = c.timeline_start + dur
+    const nextSameTrack = overlays.slice(i + 1).find((x) => x.track === c.track)
+    const isLastOnTrack = !nextSameTrack
+    if (
+      clamped >= c.timeline_start - 0.0005 &&
+      (clamped < end || (isLastOnTrack && clamped <= end + 0.04))
+    ) {
+      const local = Math.max(0, Math.min(dur, clamped - c.timeline_start))
       const info = timelineOffsetToSourceInfo(c, local)
       const src = Math.min(c.source_end, c.source_start + info.sourceOffset)
-      hits.push({
+      byTrack.set(c.track, {
         clip: c,
         clipLocalTime: local,
         sourceTime: src,
@@ -577,7 +586,9 @@ export function findActiveVideoOverlaysAtTime(clips: TimelineClip[], t: number):
       })
     }
   }
-  return hits
+  return Array.from(byTrack.values()).sort(
+    (a, b) => videoTrackRank(a.clip.track) - videoTrackRank(b.clip.track),
+  )
 }
 
 export function findActiveAdjustmentAtTime(project: ProjectState, t: number): AdjustmentClip | null {

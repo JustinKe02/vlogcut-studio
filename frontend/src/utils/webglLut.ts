@@ -878,6 +878,13 @@ export class WebGLLutRenderer {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
   }
 
+  clear() {
+    const gl = this.gl
+    if (!gl) return
+    gl.clearColor(0, 0, 0, 0)
+    gl.clear(gl.COLOR_BUFFER_BIT)
+  }
+
   dispose() {
     if (!this.gl) return
     if (this.videoTex) this.gl.deleteTexture(this.videoTex)

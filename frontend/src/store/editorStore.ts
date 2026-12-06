@@ -156,7 +156,7 @@ interface EditorStore {
   trackSolo: Record<string, boolean>
   saveStatus: 'saved' | 'saving' | 'dirty' | 'error'
   exportModalOpen: boolean
-  exportModalTab: 'mp4' | 'jianying'
+  exportModalTab: 'mp4' | 'jianying' | 'package'
   cropModalClipId: string | null
   projectModalOpen: boolean
   shortcutsModalOpen: boolean
@@ -287,7 +287,7 @@ interface EditorStore {
   toggleTrackHidden: (trackKey: string) => void
   toggleTrackSolo: (trackKey: string) => void
   setExportModalOpen: (open: boolean) => void
-  openExportModal: (tab?: 'mp4' | 'jianying') => void
+  openExportModal: (tab?: 'mp4' | 'jianying' | 'package') => void
   openCropModal: (clipId: string) => void
   closeCropModal: () => void
   setProjectFromServer: (project: ProjectState) => void

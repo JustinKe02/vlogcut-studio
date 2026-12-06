@@ -2543,6 +2543,10 @@ export const Timeline: React.FC = () => {
           }}
           onWheel={handleWheel}
           onMouseMove={handleTrackMouseMove}
+          onMouseLeave={() => {
+            setSkimmerTime(null)
+            setRazorHoverX(null)
+          }}
           onMouseDown={(e) => {
             if (e.button !== 0) return
             const elTarget = e.target as HTMLElement
@@ -3122,19 +3126,58 @@ export const Timeline: React.FC = () => {
                             }}
                           />
                         )}
-                        <div className="relative z-10 px-2 flex items-center gap-1 min-w-0 w-full">
-                          {asset?.alpha_packed && (
-                            <span className="px-1 rounded bg-violet-400 text-black font-bold text-[8px] shrink-0">抠像</span>
-                          )}
-                          {asset?.media_type === 'image' && (
-                            <span className="px-1 rounded bg-emerald-400 text-black font-bold text-[8px] shrink-0">图</span>
-                          )}
-                          {c.is_compound && (
-                            <span className="px-1 rounded bg-indigo-400 text-black font-bold text-[8px] shrink-0">复合</span>
-                          )}
-                          <span className="truncate text-[10px] font-medium drop-shadow">
-                            {c.is_compound && c.compound_label ? c.compound_label : asset?.name || '画中画'}
-                          </span>
+                        {asset?.has_audio && asset.media_type !== 'image' && (c.overlay_audio_enabled ?? true) && (
+                          <div className="absolute left-0 right-0 bottom-0 h-3 pointer-events-none opacity-75">
+                            <ClipWaveformCanvas
+                              waveform={waveforms[c.asset_id]}
+                              channel={
+                                c.audio.mode === 'vocals_only'
+                                  ? 'vocals'
+                                  : c.audio.mode === 'background_only'
+                                    ? 'background'
+                                    : 'original'
+                              }
+                              sourceStart={c.source_start}
+                              sourceEnd={c.source_end}
+                              width={w}
+                              height={12}
+                              color="#A78BFA"
+                              dimmed={isHidden}
+                            />
+                          </div>
+                        )}
+                        <div className="relative z-10 px-2 flex items-center justify-between gap-1 min-w-0 w-full">
+                          <div className="flex items-center gap-1 min-w-0">
+                            {asset?.alpha_packed && (
+                              <span className="px-1 rounded bg-violet-400 text-black font-bold text-[8px] shrink-0">抠像</span>
+                            )}
+                            {asset?.media_type === 'image' && (
+                              <span className="px-1 rounded bg-emerald-400 text-black font-bold text-[8px] shrink-0">图</span>
+                            )}
+                            {c.is_compound && (
+                              <span className="px-1 rounded bg-indigo-400 text-black font-bold text-[8px] shrink-0">复合</span>
+                            )}
+                            <span className="truncate text-[10px] font-medium drop-shadow">
+                              {c.is_compound && c.compound_label ? c.compound_label : asset?.name || '画中画'}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {c.color.lut_enabled && c.color.lut_id && (
+                              <span className="px-1 rounded bg-emerald-500/35 border border-emerald-400/50 text-emerald-200 text-[8px] font-mono">
+                                LUT
+                              </span>
+                            )}
+                            {asset?.has_audio && asset.media_type !== 'image' && (
+                              !(c.overlay_audio_enabled ?? true) ? (
+                                <span className="px-1 rounded bg-black/55 text-zinc-400 text-[8px]">静音</span>
+                              ) : c.audio.mode === 'background_only' ? (
+                                <span className="px-1 rounded bg-amber-500/35 text-amber-200 text-[8px]">背景</span>
+                              ) : c.audio.mode === 'vocals_only' ? (
+                                <span className="px-1 rounded bg-cyan-500/35 text-cyan-200 text-[8px]">人声</span>
+                              ) : null
+                            )}
+                            <span className="text-[9px] font-mono text-violet-200/80 drop-shadow">{dur.toFixed(1)}s</span>
+                          </div>
                         </div>
                         {/* Visual Draggable Keyframe Diamonds (◆) on V2..V8 Clips */}
                         {(c.keyframes || []).map((kf) => (

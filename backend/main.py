@@ -421,7 +421,10 @@ def api_delete_asset(project_id: str, asset_id: str):
             if c.asset_id == asset_id and not c.is_compound:
                 continue
             if c.is_compound and c.compound_children:
-                kept_children = [ch for ch in c.compound_children if ch.asset_id != asset_id]
+                kept_children = [
+                    ch for ch in c.compound_children
+                    if (ch.get("asset_id") if isinstance(ch, dict) else getattr(ch, "asset_id", None)) != asset_id
+                ]
                 if not kept_children:
                     continue
                 c.compound_children = kept_children
@@ -476,8 +479,10 @@ def api_rebuild_proxies(project_id: str, req: RebuildProxiesRequest):
             if id_filter is not None and a.id not in id_filter:
                 continue
             proxy_missing = True
-            if a.proxy_path and Path(a.proxy_path).exists():
-                proxy_missing = False
+            if a.proxy_url:
+                proxy_file = project_dir(project_id) / "proxies" / Path(a.proxy_url).name
+                if proxy_file.exists():
+                    proxy_missing = False
             if a.media_type == "image" and a.thumbnail_url:
                 thumb_p = project_dir(project_id) / "thumbs" / Path(a.thumbnail_url).name
                 if thumb_p.exists():
@@ -1193,10 +1198,18 @@ async def api_color_match_clip(project_id: str, req: ColorMatchRequest):
     if not tgt_asset or not ref_asset:
         raise HTTPException(status_code=404, detail="未找到关联素材")
     try:
-        patch = await asyncio.to_thread(compute_shot_color_match, ref_asset, ref_clip, tgt_asset, tgt_clip)
+        patch = await asyncio.to_thread(
+            compute_shot_color_match,
+            ref_asset,
+            ref_clip,
+            tgt_asset,
+            tgt_clip,
+            req.strength,
+            req.protect_skin_highlights,
+        )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"镜头色彩匹配失败: {exc}")
-    return {"color_patch": patch}
+    return {"color_patch": patch, "algorithm": "rgb_luma_stats_skin_protected_v2"}
 
 
 @app.post("/api/projects/{project_id}/media/relink")
@@ -1642,7 +1655,6 @@ def api_clean_cache(req: CleanCacheRequest):
                     def _clear_urls(p: ProjectState):
                         for a in p.assets:
                             if "proxies" in cleaned_targets:
-                                a.proxy_path = None
                                 a.proxy_url = None
                                 a.proxy_status = "pending"
                             if "thumbs" in cleaned_targets:
@@ -1895,7 +1907,14 @@ def api_transcribe(project_id: str, req: TranscribeRequest):
                         if x.id == aid:
                             x.transcription_status = "done"
 
-                mutate_project(project_id, _mark_done)
+                proj_after, _ = mutate_project(project_id, _mark_done)
+                if (project_dir(project_id) / "inspection.db").exists():
+                    try:
+                        from media.segment_store import SegmentStore
+
+                        SegmentStore(project_id).sync_subtitles_to_transcripts(proj_after)
+                    except Exception:
+                        pass
                 total_subs += len(subs)
             except TaskCancelledError:
                 def _mark_idle(p: ProjectState, aid=asset.id):
@@ -2261,6 +2280,16 @@ async def ws_tasks(websocket: WebSocket):
         pass
     finally:
         task_manager.unsubscribe(q)
+
+
+# ---------------- Modular AI Inspection, Selection & Command Routers ---------------- #
+from routers.commands import router as commands_router  # noqa: E402
+from routers.inspection import router as inspection_router  # noqa: E402
+from routers.selection import router as selection_router  # noqa: E402
+
+app.include_router(inspection_router)
+app.include_router(selection_router)
+app.include_router(commands_router)
 
 
 # ---------------- Serve Built Frontend Bundle ---------------- #

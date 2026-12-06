@@ -11,7 +11,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from config import FFMPEG_BIN, FFPROBE_BIN
+from config import FFMPEG_BIN, FFPROBE_BIN, MODELS_DIR
 from models import (
     AudioClipSettings,
     ColorSettings,
@@ -40,6 +40,65 @@ from services.storage import (
 
 _nvenc_support_cache: Optional[Dict[str, bool]] = None
 _ass_filter_cache: Optional[bool] = None
+_arnndn_filter_cache: Optional[bool] = None
+
+
+def check_arnndn_filter() -> bool:
+    """Detect whether the local FFmpeg build includes the RNNoise (arnndn) filter."""
+    global _arnndn_filter_cache
+    if _arnndn_filter_cache is not None:
+        return _arnndn_filter_cache
+    try:
+        proc = subprocess.run([FFMPEG_BIN, "-hide_banner", "-filters"], capture_output=True, text=True, check=False)
+        _arnndn_filter_cache = " arnndn " in proc.stdout or "\tarnndn" in proc.stdout
+    except Exception:
+        _arnndn_filter_cache = False
+    return _arnndn_filter_cache
+
+
+def find_local_rnnoise_model() -> Optional[Path]:
+    """Locate an offline RNNoise (.rnnn) model inside MODELS_DIR/rnnoise."""
+    rn_dir = MODELS_DIR / "rnnoise"
+    if not rn_dir.exists():
+        return None
+    for cand in sorted(rn_dir.glob("*.rnnn")):
+        if cand.is_file() and cand.stat().st_size > 10_000:
+            return cand
+    return None
+
+
+def resolve_audio_denoise_filter(denoise_strength: float, algorithm: str = "auto") -> Tuple[str, str]:
+    """
+    Build audio denoise filter and honestly report the active algorithm:
+    - Uses FFmpeg RNNoise (`arnndn`) if a local `.rnnn` model is present and requested/auto.
+    - Otherwise uses FFmpeg spectral subtraction (`afftdn`) and reports `spectral_afftdn`.
+    """
+    strength = max(0.0, min(1.0, float(denoise_strength)))
+    if algorithm in ("auto", "rnnoise") and check_arnndn_filter():
+        model_path = find_local_rnnoise_model()
+        if model_path is not None:
+            mix = max(0.15, min(1.0, strength))
+            return f"highpass=f=80,arnndn=m='{ff_filter_path(model_path)}':mix={mix:.2f}", "rnnoise_arnndn"
+    nr_db = 10.0 + strength * 18.0
+    return f"highpass=f=85,afftdn=nr={nr_db:.1f}:nf=-25", "spectral_afftdn"
+
+
+def build_voice_enhance_filter(strength: float = 0.7) -> str:
+    """Configurable local voice enhancement chain: highpass, de-mud, warmth/presence EQ, compressor & safety limiter."""
+    s = max(0.1, min(1.0, float(strength)))
+    warm_g = round(2.2 * s, 2)
+    demud_g = round(-1.8 * s, 2)
+    pres_g = round(3.2 * s, 2)
+    ratio = round(2.0 + 2.0 * s, 2)
+    makeup = round(1.5 + 1.5 * s, 2)
+    return (
+        f"highpass=f=85,"
+        f"equalizer=f=180:t=q:w=1.2:g={warm_g},"
+        f"equalizer=f=380:t=q:w=1.4:g={demud_g},"
+        f"equalizer=f=3200:t=q:w=1.4:g={pres_g},"
+        f"acompressor=threshold=-18dB:ratio={ratio}:attack=12:release=160:makeup={makeup},"
+        f"alimiter=limit=0.95:attack=5:release=50"
+    )
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
@@ -1439,9 +1498,10 @@ def render_export_mp4(
     expanded_clips = expand_compound_clips(project.clips)
     recompute_v1_timeline(expanded_clips, magnet_enabled)
     active_v1 = [c for c in expanded_clips if c.track == "V1" and not c.disabled]
+    active_overlays_preview = [c for c in expanded_clips if c.track != "V1" and not c.disabled]
     if not magnet_enabled:
         active_v1.sort(key=lambda c: c.timeline_start)
-    if not active_v1:
+    if not active_v1 and not active_overlays_preview:
         raise ValueError("时间轴上没有可导出的有效视频片段")
 
     assets_by_id = {a.id: a for a in project.assets}
@@ -1780,13 +1840,13 @@ def render_export_mp4(
 
         fade_ops: List[str] = []
         if clip.audio.denoise_enabled:
-            nr_db = 10.0 + clip.audio.denoise_strength * 18.0
-            fade_ops.append(f"highpass=f=85,afftdn=nr={nr_db:.1f}:nf=-25")
-        if clip.audio.voice_enhance:
-            fade_ops.append(
-                "equalizer=f=180:t=q:w=1.2:g=2.5,equalizer=f=3200:t=q:w=1.4:g=3.0,"
-                "acompressor=threshold=-18dB:ratio=3:attack=15:release=180:makeup=2"
+            dn_filter, _dn_algo = resolve_audio_denoise_filter(
+                clip.audio.denoise_strength,
+                getattr(clip.audio, "denoise_algorithm", "auto"),
             )
+            fade_ops.append(dn_filter)
+        if clip.audio.voice_enhance:
+            fade_ops.append(build_voice_enhance_filter(getattr(clip.audio, "voice_enhance_strength", 0.7)))
         if clip.audio.fade_in > 0.01:
             fade_ops.append(f"afade=t=in:st=0:d={min(clip.audio.fade_in, clip_out_dur * 0.45):.3f}")
         if clip.audio.fade_out > 0.01:
@@ -1853,8 +1913,47 @@ def render_export_mp4(
         tr_dur = clip.transition_in.duration if (clip.transition_in and not had_gap_before) else 0.0
         v1_segs.append((v_col, a_out, voc_sc_out, clip_out_dur, tr_type, tr_dur, had_gap_before))
 
+    # Compute max timeline end across V2..V8 overlays so V2..V8 extending past V1 (or empty V1) never get truncated!
+    def _v_track_rank(tr: str) -> int:
+        m = re.match(r"^V(\d+)$", tr or "")
+        return int(m.group(1)) if m else 2
+
+    active_overlays_v = sorted(
+        [c for c in expanded_clips if c.track != "V1" and not c.disabled],
+        key=lambda c: (_v_track_rank(c.track), c.timeline_start),
+    )
+    max_overlay_end = 0.0
+    for bclip in active_overlays_v:
+        b_asset = assets_by_id.get(bclip.asset_id)
+        if not b_asset:
+            continue
+        bs_est = max(0.0, bclip.source_start)
+        be_est = min(b_asset.duration, bclip.source_end) if b_asset.duration > 0 else bclip.source_end
+        if be_est - bs_est < 0.05:
+            continue
+        if clip_has_speed_curve(bclip):
+            b_src_d = be_est - bs_est
+            b_sn = min(10, max(4, int(round(b_src_d * 2.0))))
+            b_tl_d = sum(
+                (b_src_d / b_sn) / max(0.2, min(6.0, evaluate_speed_curve_at(bclip.speed_curve, (k + 0.5) / b_sn)))
+                for k in range(b_sn)
+            )
+        else:
+            b_tl_d = (be_est - bs_est) / max(0.25, min(8.0, bclip.speed))
+        max_overlay_end = max(max_overlay_end, max(0.0, bclip.timeline_start) + b_tl_d)
+
     if not v1_segs:
-        raise ValueError("没有足够长度的有效片段可导出")
+        if max_overlay_end < 0.05:
+            raise ValueError("没有足够长度的有效片段可导出")
+        # Empty V1 with active V2..V8 tracks: synthesize black canvas + silence base track
+        if not is_audio_only:
+            filters.append(
+                f"color=c=black:s={w}x{h}:r={target_fps:.3f}:d={max_overlay_end:.4f},format={clip_pix_fmt}[vbase_empty]"
+            )
+        filters.append(f"anullsrc=r=44100:cl=stereo,atrim=0:{max_overlay_end:.4f},asetpts=PTS-STARTPTS[abase_empty]")
+        filters.append(f"anullsrc=r=44100:cl=stereo,atrim=0:{max_overlay_end:.4f},asetpts=PTS-STARTPTS[scbase_empty]")
+        v1_segs.append(("vbase_empty", "abase_empty", "scbase_empty", max_overlay_end, "none", 0.0, False))
+        total_v1_dur = max_overlay_end
 
     # Assemble V1 spine (synchronizing xfade overlap strictly with storage.compute_transition_overlap!)
     has_transitions = any(seg[4] != "none" for seg in v1_segs[1:])
@@ -1918,15 +2017,24 @@ def render_export_mp4(
         a_cur = "[a_main]"
         sc_cur = "[a_voc_sc]"
 
-    # Multi-track Video Overlays V2..V8 (composited bottom-to-top with FULL keyframes, speed curve, mask angle, animations & stems!)
-    def _v_track_rank(tr: str) -> int:
-        m = re.match(r"^V(\d+)$", tr or "")
-        return int(m.group(1)) if m else 2
+    # Extend base canvas & audio track with black/silence if V2..V8 clips extend past V1!
+    if max_overlay_end > total_v1_dur + 0.04:
+        pad_d = max_overlay_end - total_v1_dur
+        if not is_audio_only:
+            filters.append(
+                f"color=c=black:s={w}x{h}:r={target_fps:.3f}:d={pad_d:.4f},format={clip_pix_fmt}[vpad_tail]"
+            )
+            filters.append(f"{v_cur}[vpad_tail]concat=n=2:v=1:a=0[v_main_ext]")
+            v_cur = "[v_main_ext]"
+        filters.append(f"anullsrc=r=44100:cl=stereo,atrim=0:{pad_d:.4f},asetpts=PTS-STARTPTS[apad_tail]")
+        filters.append(f"anullsrc=r=44100:cl=stereo,atrim=0:{pad_d:.4f},asetpts=PTS-STARTPTS[scpad_tail]")
+        filters.append(f"{a_cur}[apad_tail]concat=n=2:v=0:a=1[a_main_ext]")
+        filters.append(f"{sc_cur}[scpad_tail]concat=n=2:v=0:a=1[sc_main_ext]")
+        a_cur = "[a_main_ext]"
+        sc_cur = "[sc_main_ext]"
+        total_v1_dur = max_overlay_end
 
-    active_overlays_v = sorted(
-        [c for c in expanded_clips if c.track != "V1" and not c.disabled],
-        key=lambda c: (_v_track_rank(c.track), c.timeline_start),
-    )
+    # Multi-track Video Overlays V2..V8 (composited bottom-to-top with FULL keyframes, speed curve, mask angle, animations & stems!)
     ov_audio_labels: List[str] = []
     for b_idx, bclip in enumerate(active_overlays_v):
         b_asset = assets_by_id.get(bclip.asset_id)
@@ -2179,12 +2287,14 @@ def render_export_mp4(
                 )
             v_cur = f"[{b_out}]"
 
-        # V2..V8 Embedded Audio Mixing (supports separated stems, fades, denoise & track mixer!)
+        # V2..V8 Embedded Audio Mixing (supports separated stems, fades, denoise, mute_on_speedup & track mixer!)
         ov_tr_gain = _track_gain(bclip.track)
+        ov_mute_speed = bool(getattr(bclip.audio, "mute_on_speedup", True) and bspd >= 1.5)
         if (
             getattr(bclip, "overlay_audio_enabled", True)
             and b_asset.has_audio
             and not b_is_img
+            and not ov_mute_speed
             and ov_tr_gain > 0.001
         ):
             b_has_stems = bool(

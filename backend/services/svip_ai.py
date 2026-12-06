@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import tarfile
+import threading
 import urllib.request
 import wave
 from datetime import datetime
@@ -43,6 +44,7 @@ MELO_DIR = TTS_MODELS_DIR / "vits-melo-tts-zh_en"
 
 _sherpa_tts_cache = None
 _translator_cache: Dict[str, Tuple[object, object, str]] = {}
+_offline_env_lock = threading.RLock()
 
 
 def _unload_translator() -> None:
@@ -520,69 +522,74 @@ def download_offline_model(
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, object]:
     """Pre-download a specific offline AI model into MODELS_DIR with progress reporting."""
-    prev_offline = os.environ.get("HF_HUB_OFFLINE", "0")
-    os.environ["HF_HUB_OFFLINE"] = "0"
-    os.environ["TRANSFORMERS_OFFLINE"] = "0"
-    try:
-        if model_key in ("whisper_small", "whisper_medium", "whisper_large"):
-            sz_map = {"whisper_small": "small", "whisper_medium": "medium", "whisper_large": "large-v3-turbo"}
-            sz = sz_map[model_key]
-            if progress_cb:
-                progress_cb(15, f"正在下载 Faster-Whisper ({sz}) 到本地模型目录...")
-            from faster_whisper import WhisperModel
+    with _offline_env_lock:
+        if get_strict_offline_mode():
+            raise RuntimeError("严格离线锁已开启：为防止联网访问，已禁止模型下载。如需预先缓存模型请先关闭严格离线模式。")
+        prev_offline = os.environ.get("HF_HUB_OFFLINE", "0")
+        os.environ["HF_HUB_OFFLINE"] = "0"
+        os.environ["TRANSFORMERS_OFFLINE"] = "0"
+        try:
+            if model_key in ("whisper_small", "whisper_medium", "whisper_large"):
+                sz_map = {"whisper_small": "small", "whisper_medium": "medium", "whisper_large": "large-v3-turbo"}
+                sz = sz_map[model_key]
+                if progress_cb:
+                    progress_cb(15, f"正在下载 Faster-Whisper ({sz}) 到本地模型目录...")
+                from faster_whisper import WhisperModel
 
-            dl_root = MODELS_DIR / "faster_whisper"
-            dl_root.mkdir(parents=True, exist_ok=True)
-            m = WhisperModel(sz, device="cpu", compute_type="int8", download_root=str(dl_root))
-            del m
-        elif model_key == "melo_tts":
-            _ensure_melo_tts_model(progress_cb=progress_cb, cancel_check=cancel_check)
-        elif model_key == "rvm_matting":
-            from services.matting import RVM_TS_PATH, RVM_TS_URL, _download_file
+                dl_root = MODELS_DIR / "faster_whisper"
+                dl_root.mkdir(parents=True, exist_ok=True)
+                m = WhisperModel(sz, device="cpu", compute_type="int8", download_root=str(dl_root))
+                del m
+            elif model_key == "melo_tts":
+                _ensure_melo_tts_model(progress_cb=progress_cb, cancel_check=cancel_check)
+            elif model_key == "rvm_matting":
+                from services.matting import RVM_ONNX_PATH, RVM_ONNX_URL, RVM_TS_PATH, RVM_TS_URL, _download_file
 
-            _download_file(RVM_TS_URL, RVM_TS_PATH, 10_000_000, "RVM CUDA 人像抠像模型", progress_cb)
-        elif model_key == "demucs":
-            if progress_cb:
-                progress_cb(20, "正在下载 Demucs HTDemucs 模型...")
-            from demucs.pretrained import get_model
+                _download_file(RVM_TS_URL, RVM_TS_PATH, 10_000_000, "RVM CUDA 人像抠像模型", progress_cb)
+                if not (RVM_ONNX_PATH.exists() and RVM_ONNX_PATH.stat().st_size > 10_000_000):
+                    _download_file(RVM_ONNX_URL, RVM_ONNX_PATH, 10_000_000, "RVM CPU ONNX 备用模型", progress_cb)
+            elif model_key == "demucs":
+                if progress_cb:
+                    progress_cb(20, "正在下载 Demucs HTDemucs 模型...")
+                from demucs.pretrained import get_model
 
-            m = get_model("htdemucs")
-            del m
-        elif model_key == "bs_roformer":
-            if progress_cb:
-                progress_cb(15, "正在下载 BS-RoFormer 高保真分离模型 (~640MB)...")
-            from audio_separator.separator import Separator
+                m = get_model("htdemucs")
+                del m
+            elif model_key == "bs_roformer":
+                if progress_cb:
+                    progress_cb(15, "正在下载 BS-RoFormer 高保真分离模型 (~640MB)...")
+                from audio_separator.separator import Separator
 
-            sep_dir = MODELS_DIR / "audio_separator"
-            sep_dir.mkdir(parents=True, exist_ok=True)
-            sep = Separator(model_file_dir=str(sep_dir), output_dir=str(sep_dir))
-            sep.load_model(model_filename="model_bs_roformer_ep_317_sdr_12.9755.ckpt")
-        elif model_key == "cn_clip":
-            if progress_cb:
-                progress_cb(15, "正在下载 Chinese-CLIP 视觉检索模型...")
-            from transformers import ChineseCLIPModel, ChineseCLIPProcessor
-            from services.vision_ai import CN_CLIP_MODEL_ID
+                sep_dir = MODELS_DIR / "audio_separator"
+                sep_dir.mkdir(parents=True, exist_ok=True)
+                sep = Separator(model_file_dir=str(sep_dir), output_dir=str(sep_dir))
+                sep.load_model(model_filename="model_bs_roformer_ep_317_sdr_12.9755.ckpt")
+            elif model_key == "cn_clip":
+                if progress_cb:
+                    progress_cb(15, "正在下载 Chinese-CLIP 视觉检索模型...")
+                from transformers import ChineseCLIPModel, ChineseCLIPProcessor
+                from services.vision_ai import CN_CLIP_MODEL_ID
 
-            ChineseCLIPProcessor.from_pretrained(CN_CLIP_MODEL_ID)
-            ChineseCLIPModel.from_pretrained(CN_CLIP_MODEL_ID)
-        elif model_key in ("translate_zh_en", "translate_en_zh", "translate_nllb"):
-            id_map = {
-                "translate_zh_en": "Helsinki-NLP/opus-mt-zh-en",
-                "translate_en_zh": "Helsinki-NLP/opus-mt-en-zh",
-                "translate_nllb": "facebook/nllb-200-distilled-600M",
-            }
-            mid = id_map[model_key]
-            if progress_cb:
-                progress_cb(15, f"正在下载本地翻译模型 {mid.split('/')[-1]}...")
-            from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+                ChineseCLIPProcessor.from_pretrained(CN_CLIP_MODEL_ID)
+                ChineseCLIPModel.from_pretrained(CN_CLIP_MODEL_ID)
+            elif model_key in ("translate_zh_en", "translate_en_zh", "translate_nllb"):
+                id_map = {
+                    "translate_zh_en": "Helsinki-NLP/opus-mt-zh-en",
+                    "translate_en_zh": "Helsinki-NLP/opus-mt-en-zh",
+                    "translate_nllb": "facebook/nllb-200-distilled-600M",
+                }
+                mid = id_map[model_key]
+                if progress_cb:
+                    progress_cb(15, f"正在下载本地翻译模型 {mid.split('/')[-1]}...")
+                from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
-            AutoTokenizer.from_pretrained(mid)
-            AutoModelForSeq2SeqLM.from_pretrained(mid)
-        else:
-            raise ValueError(f"未知模型标识: {model_key}")
-    finally:
-        os.environ["HF_HUB_OFFLINE"] = prev_offline
-        os.environ["TRANSFORMERS_OFFLINE"] = prev_offline
+                AutoTokenizer.from_pretrained(mid)
+                AutoModelForSeq2SeqLM.from_pretrained(mid)
+            else:
+                raise ValueError(f"未知模型标识: {model_key}")
+        finally:
+            os.environ["HF_HUB_OFFLINE"] = prev_offline
+            os.environ["TRANSFORMERS_OFFLINE"] = prev_offline
 
     if progress_cb:
         progress_cb(100, f"模型 {model_key} 已准备就绪（可断网离线运行）")
@@ -651,7 +658,7 @@ def stabilize_clip_video(
     dur = max(0.2, clip.source_end - clip.source_start)
 
     if progress_cb:
-        progress_cb(18, f"正在对 {src_asset.name} 执行本地视频防抖 ({strength})...")
+        progress_cb(18, f"正在对 {src_asset.name} 执行 FFmpeg deshake 传统滤镜防抖 ({strength})...")
 
     nvenc = check_nvenc_support()
     if src_asset.bit_depth >= 10 and nvenc.get("hevc_nvenc"):
@@ -796,6 +803,10 @@ def _sample_clip_rgb_stats(asset: MediaAsset, clip: TimelineClip, apply_grade: b
     maxc = np.max(arr, axis=1)
     minc = np.min(arr, axis=1)
     sat = np.where(maxc > 1e-4, (maxc - minc) / (maxc + 1e-4), 0.0)
+    # YCbCr skin-tone cluster estimation for skin protection during color match
+    cb = 128.0 + (-0.168736 * r - 0.331264 * g + 0.5 * b) * 255.0
+    cr = 128.0 + (0.5 * r - 0.418688 * g - 0.081312 * b) * 255.0
+    skin_mask = (cb >= 77.0) & (cb <= 127.0) & (cr >= 133.0) & (cr <= 173.0) & (luma > 0.15) & (luma < 0.90)
     return {
         "luma_mean": float(np.mean(luma)),
         "luma_std": float(np.std(luma)),
@@ -804,6 +815,8 @@ def _sample_clip_rgb_stats(asset: MediaAsset, clip: TimelineClip, apply_grade: b
         "tint": float(np.mean((r + b) * 0.5 - g)),
         "shadow_mean": float(np.percentile(luma, 15)),
         "highlight_mean": float(np.percentile(luma, 85)),
+        "highlight_p95": float(np.percentile(luma, 95)),
+        "skin_ratio": float(np.mean(skin_mask)),
     }
 
 
@@ -812,9 +825,14 @@ def compute_shot_color_match(
     ref_clip: TimelineClip,
     tgt_asset: MediaAsset,
     tgt_clip: TimelineClip,
+    strength: float = 0.85,
+    protect_skin_highlights: bool = True,
 ) -> Dict[str, float]:
-    """Compute editable ColorSettings deltas to align target clip (after its LUT) to reference clip's graded look."""
-    # Sample reference AFTER its full LUT+grade; sample target AFTER its LUT only (so we compute exact grading sliders!)
+    """
+    Compute editable ColorSettings deltas to align target clip (after its LUT) to reference clip's graded look.
+    Supports configurable strength and skin-tone / highlight clipping protection.
+    """
+    strength = max(0.0, min(1.0, float(strength)))
     ref = _sample_clip_rgb_stats(ref_asset, ref_clip, apply_grade=True)
     tgt_lut_only = tgt_clip.model_copy(
         update={
@@ -825,15 +843,32 @@ def compute_shot_color_match(
     )
     tgt = _sample_clip_rgb_stats(tgt_asset, tgt_lut_only, apply_grade=bool(tgt_clip.color.lut_enabled and tgt_clip.color.lut_id))
 
-    brightness = max(-0.35, min(0.35, round((ref["luma_mean"] - tgt["luma_mean"]) * 0.85, 3)))
-    contrast_ratio = (ref["luma_std"] + 0.04) / (tgt["luma_std"] + 0.04)
-    contrast = max(0.65, min(1.55, round(contrast_ratio, 2)))
-    sat_ratio = (ref["sat_mean"] + 0.06) / (tgt["sat_mean"] + 0.06)
-    saturation = max(0.4, min(1.75, round(sat_ratio, 2)))
-    temperature = max(-0.8, min(0.8, round((ref["warmth"] - tgt["warmth"]) * 2.4, 2)))
-    tint = max(-0.6, min(0.6, round((ref["tint"] - tgt["tint"]) * 2.2, 2)))
-    shadows = max(-0.5, min(0.5, round((ref["shadow_mean"] - tgt["shadow_mean"]) * 1.15, 2)))
-    highlights = max(-0.5, min(0.5, round((ref["highlight_mean"] - tgt["highlight_mean"]) * 1.15, 2)))
+    # Skin & highlight protection factors
+    skin_damp = 1.0
+    hi_cap = 0.5
+    if protect_skin_highlights:
+        skin_ratio = float(tgt.get("skin_ratio", 0.0))
+        if skin_ratio > 0.06:
+            # Dampen strong hue/temp/sat shifts when human faces/skin occupy meaningful area
+            skin_damp = max(0.45, 1.0 - min(0.55, skin_ratio * 1.4))
+        if float(tgt.get("highlight_p95", 0.0)) > 0.86:
+            hi_cap = 0.12
+
+    raw_brightness = max(-0.35, min(0.35, (ref["luma_mean"] - tgt["luma_mean"]) * 0.85))
+    if protect_skin_highlights and raw_brightness > 0.0 and float(tgt.get("highlight_p95", 0.0)) > 0.88:
+        raw_brightness *= 0.45
+    brightness = round(raw_brightness * strength, 3)
+
+    contrast_ratio = max(0.65, min(1.55, (ref["luma_std"] + 0.04) / (tgt["luma_std"] + 0.04)))
+    contrast = round(1.0 + (contrast_ratio - 1.0) * strength, 2)
+
+    sat_ratio = max(0.4, min(1.75, (ref["sat_mean"] + 0.06) / (tgt["sat_mean"] + 0.06)))
+    saturation = round(1.0 + (sat_ratio - 1.0) * strength * skin_damp, 2)
+
+    temperature = round(max(-0.8, min(0.8, (ref["warmth"] - tgt["warmth"]) * 2.4)) * strength * skin_damp, 2)
+    tint = round(max(-0.6, min(0.6, (ref["tint"] - tgt["tint"]) * 2.2)) * strength * skin_damp, 2)
+    shadows = round(max(-0.5, min(0.5, (ref["shadow_mean"] - tgt["shadow_mean"]) * 1.15)) * strength, 2)
+    highlights = round(max(-0.5, min(hi_cap, (ref["highlight_mean"] - tgt["highlight_mean"]) * 1.15)) * strength, 2)
 
     return {
         "brightness": brightness,

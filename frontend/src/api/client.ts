@@ -1,23 +1,47 @@
 import type {
+  AdjustSegmentBoundaryRequest,
   AgentActionLog,
   AgentBridgeInfo,
+  AgentIntentResponse,
+  AgentNaturalIntentRequest,
   AspectRatio,
+  BatchReviewRequest,
   CacheStats,
   ChaptersResult,
   ColorSettings,
   DeviceType,
+  DuplicateGroup,
+  EditPlan,
+  ExportSelectionPackageRequest,
+  GenerateEditPlanRequest,
   HighlightShot,
+  InspectionSummary,
   LocalFontInfo,
   LutPreset,
   MediaAsset,
   NgCandidate,
   OfflineModelsStatus,
   ProjectBackupInfo,
+  ProjectCommandLogEntry,
+  ProjectCommandRequest,
+  ProjectCommandResult,
   ProjectState,
   ProjectSummary,
+  RescoreRequest,
+  ReviewFeedbackRecord,
+  ReviewStatus,
+  RunInspectionRequest,
+  SceneSegment,
+  SegmentDetail,
+  SegmentReviewRequest,
+  SegmentSearchHit,
+  SegmentSearchRequest,
+  SelectionManifest,
+  SelectionSummary,
   SfxItem,
   StickerClip,
   SystemInfo,
+  TalkCutCandidate,
   TaskInfo,
   TtsVoice,
   UserPresets,
@@ -586,4 +610,342 @@ export const api = {
 
   listTasks: (projectId?: string) =>
     req<TaskInfo[]>(projectId ? `/api/tasks?project_id=${projectId}` : '/api/tasks'),
+
+  // =========================================================================
+  // AI Media Inspection, Highlight Scoring, Duplicate Detection, Selection
+  // Package Export, Auto Rough-Cut EditPlan & Unified ProjectCommand API
+  // =========================================================================
+
+  runInspection: (
+    projectId: string,
+    payload: RunInspectionRequest = {},
+    sync = false,
+  ) =>
+    req<TaskInfo & { summary?: InspectionSummary; segments?: SceneSegment[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/inspection/run${sync ? '?sync=true' : ''}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  getInspectionSummary: (projectId: string) =>
+    req<InspectionSummary>(`/api/projects/${encodeURIComponent(projectId)}/inspection/summary`),
+
+  listInspectionSegments: async (
+    projectId: string,
+    params?: {
+      preset?: string
+      review_status?: ReviewStatus | string
+      scene_type?: string
+      subject?: string
+      has_speech?: boolean
+      has_issues?: boolean
+      only_issues?: boolean
+      duplicates_only?: boolean
+      only_duplicates?: boolean
+      only_unreviewed?: boolean
+      only_favorites?: boolean
+      min_score?: number
+      asset_id?: string
+      sort_by?: 'capture_time' | 'score' | 'overall_score' | 'quality' | 'duration' | 'selection_order'
+      order?: 'asc' | 'desc'
+      sort_desc?: boolean
+    },
+  ): Promise<{ segments: SceneSegment[]; total: number }> => {
+    const qs = new URLSearchParams()
+    if (params) {
+      const normalized: Record<string, unknown> = { ...params }
+      if (params.has_issues !== undefined && params.only_issues === undefined) {
+        normalized.only_issues = params.has_issues
+        delete normalized.has_issues
+      }
+      if (params.duplicates_only !== undefined && params.only_duplicates === undefined) {
+        normalized.only_duplicates = params.duplicates_only
+        delete normalized.duplicates_only
+      }
+      if (params.order !== undefined && params.sort_desc === undefined) {
+        normalized.sort_desc = params.order === 'desc'
+        delete normalized.order
+      }
+      Object.entries(normalized).forEach(([k, v]) => {
+        if (v !== undefined && v !== null && v !== '') {
+          qs.set(k, String(v))
+        }
+      })
+    }
+    const q = qs.toString()
+    const raw = await req<SceneSegment[] | { segments?: SceneSegment[]; items?: SceneSegment[]; total?: number }>(
+      `/api/projects/${encodeURIComponent(projectId)}/inspection/segments${q ? `?${q}` : ''}`,
+    )
+    if (Array.isArray(raw)) {
+      return { segments: raw, total: raw.length }
+    }
+    const segments = raw.segments ?? raw.items ?? []
+    return { segments, total: raw.total ?? segments.length }
+  },
+
+  getSegmentDetail: async (projectId: string, segmentId: string): Promise<SegmentDetail> => {
+    const raw = await req<
+      | (SegmentDetail & { feedback?: ReviewFeedbackRecord[] })
+      | (SceneSegment & {
+          frames?: SegmentDetail['frames']
+          transcripts?: SegmentDetail['transcripts']
+          feedback_history?: SegmentDetail['feedback_history']
+          feedback?: SegmentDetail['feedback_history']
+          duplicate_group?: SegmentDetail['duplicate_group']
+        })
+    >(`/api/projects/${encodeURIComponent(projectId)}/inspection/segments/${encodeURIComponent(segmentId)}`)
+    if ('segment' in raw && raw.segment) {
+      return {
+        segment: raw.segment,
+        frames: raw.frames ?? [],
+        transcripts: raw.transcripts ?? [],
+        feedback_history: raw.feedback_history ?? raw.feedback ?? [],
+        duplicate_group: raw.duplicate_group ?? null,
+      }
+    }
+    const seg = raw as SceneSegment & {
+      frames?: SegmentDetail['frames']
+      transcripts?: SegmentDetail['transcripts']
+      feedback_history?: SegmentDetail['feedback_history']
+      feedback?: SegmentDetail['feedback_history']
+      duplicate_group?: SegmentDetail['duplicate_group']
+    }
+    return {
+      segment: seg,
+      frames: seg.frames ?? [],
+      transcripts: seg.transcripts ?? [],
+      feedback_history: seg.feedback_history ?? seg.feedback ?? [],
+      duplicate_group: seg.duplicate_group ?? null,
+    }
+  },
+
+  reviewSegment: (projectId: string, segmentId: string, payload: SegmentReviewRequest) =>
+    req<{
+      ok?: boolean
+      segment?: SceneSegment
+      feedback?: ReviewFeedbackRecord
+      revision?: number
+    }>(
+      `/api/projects/${encodeURIComponent(projectId)}/inspection/segments/${encodeURIComponent(segmentId)}/review`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  batchReviewSegments: (projectId: string, payload: BatchReviewRequest) =>
+    req<
+      Partial<ProjectCommandResult> & {
+        ok?: boolean
+        updated?: number
+        segments?: SceneSegment[]
+        command?: ProjectCommandResult
+      }
+    >(`/api/projects/${encodeURIComponent(projectId)}/inspection/segments/batch-review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  adjustSegmentBoundary: (
+    projectId: string,
+    segmentId: string,
+    payload: AdjustSegmentBoundaryRequest,
+  ) =>
+    req<{ ok?: boolean; segments?: SceneSegment[]; segment?: SceneSegment; message?: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/inspection/segments/${encodeURIComponent(segmentId)}/boundary`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  searchInspectionSegments: async (
+    projectId: string,
+    payload: SegmentSearchRequest,
+  ): Promise<{ query: string; hits: SegmentSearchHit[]; total: number }> => {
+    const raw = await req<
+      SegmentSearchHit[] | { query?: string; hits?: SegmentSearchHit[]; total?: number; total_hits?: number }
+    >(
+      `/api/projects/${encodeURIComponent(projectId)}/inspection/search`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    )
+    if (Array.isArray(raw)) {
+      return { query: payload.query, hits: raw, total: raw.length }
+    }
+    const hits = (raw.hits ?? []).map((h) => ({
+      ...h,
+      similarity: h.similarity ?? h.calibrated_confidence ?? h.score ?? 0,
+      match_source: h.match_source ?? h.source_type,
+    }))
+    return { query: raw.query ?? payload.query, hits, total: raw.total ?? raw.total_hits ?? hits.length }
+  },
+
+  rescoreInspectionSegments: (projectId: string, payload: RescoreRequest) =>
+    req<{
+      ok?: boolean
+      vlog_mode?: RescoreRequest['vlog_mode']
+      weights?: RescoreRequest['weights']
+      segments?: SceneSegment[]
+      count?: number
+      updated_count?: number
+      summary?: InspectionSummary
+    }>(`/api/projects/${encodeURIComponent(projectId)}/inspection/rescore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  listDuplicateGroups: async (projectId: string): Promise<{ groups: DuplicateGroup[] }> => {
+    const raw = await req<
+      DuplicateGroup[] | { groups?: DuplicateGroup[]; duplicate_groups?: DuplicateGroup[] }
+    >(`/api/projects/${encodeURIComponent(projectId)}/inspection/duplicates`)
+    if (Array.isArray(raw)) return { groups: raw }
+    return { groups: raw.groups ?? raw.duplicate_groups ?? [] }
+  },
+
+  listTalkCutCandidates: async (
+    projectId: string,
+    padSec?: number,
+  ): Promise<{ candidates: TalkCutCandidate[]; total_saved_sec: number }> => {
+    const q = padSec !== undefined ? `?pad_sec=${encodeURIComponent(String(padSec))}` : ''
+    const raw = await req<
+      TalkCutCandidate[] | { candidates?: TalkCutCandidate[]; total_saved_sec?: number }
+    >(`/api/projects/${encodeURIComponent(projectId)}/inspection/talk-cuts${q}`)
+    const candidates = Array.isArray(raw) ? raw : raw.candidates ?? []
+    const computedSaved = candidates.reduce(
+      (acc, c) =>
+        acc + Math.max(0, (c.padded_end ?? c.source_end) - (c.padded_start ?? c.source_start)),
+      0,
+    )
+    const totalSaved = Array.isArray(raw) ? computedSaved : raw.total_saved_sec ?? computedSaved
+    return { candidates, total_saved_sec: Number(totalSaved.toFixed(2)) }
+  },
+
+  getSelectionSummary: (
+    projectId: string,
+    includeMaybe = true,
+    orderMode: 'custom' | 'capture_time' | 'score' = 'custom',
+  ) => {
+    const qs = new URLSearchParams({
+      include_maybe: String(includeMaybe),
+      order_mode: orderMode,
+    })
+    return req<SelectionSummary>(
+      `/api/projects/${encodeURIComponent(projectId)}/selection?${qs.toString()}`,
+    )
+  },
+
+  reorderSelection: (projectId: string, segmentIds: string[]) =>
+    req<
+      | SelectionSummary
+      | { ok?: boolean; updated?: number; summary?: SelectionSummary; selection?: SelectionSummary; segment_ids?: string[] }
+    >(
+      `/api/projects/${encodeURIComponent(projectId)}/selection/reorder`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ segment_ids: segmentIds }),
+      },
+    ),
+
+  exportSelectionPackage: (
+    projectId: string,
+    payload: ExportSelectionPackageRequest,
+    sync = false,
+  ) =>
+    req<
+      TaskInfo & {
+        manifest?: SelectionManifest
+        package_dir?: string
+        manifest_path?: string
+        report_html?: string
+        exported_count?: number
+        files?: { manifest?: string; html?: string; csv?: string; readme?: string }
+        jianying_handoff?: Record<string, unknown> | null
+      }
+    >(
+      `/api/projects/${encodeURIComponent(projectId)}/selection/export-package${sync ? '?sync=true' : ''}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  generateEditPlan: async (
+    projectId: string,
+    payload: GenerateEditPlanRequest,
+  ): Promise<EditPlan> => {
+    const raw = await req<EditPlan | { edit_plan?: EditPlan; plan?: EditPlan }>(
+      `/api/projects/${encodeURIComponent(projectId)}/planning/edit-plan`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    )
+    if ('edit_plan' in raw && raw.edit_plan) return raw.edit_plan
+    if ('plan' in raw && raw.plan) return raw.plan
+    return raw as EditPlan
+  },
+
+  executeProjectCommand: (projectId: string, payload: ProjectCommandRequest) =>
+    req<ProjectCommandResult>(`/api/projects/${encodeURIComponent(projectId)}/commands`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  listCommandLogs: async (
+    projectId: string,
+    limit = 30,
+  ): Promise<{ logs: ProjectCommandLogEntry[] }> => {
+    const raw = await req<ProjectCommandLogEntry[] | { logs?: ProjectCommandLogEntry[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/commands/logs?limit=${encodeURIComponent(String(limit))}`,
+    )
+    const items = Array.isArray(raw) ? raw : raw.logs ?? []
+    const normalized = items.map((lg) => ({
+      ...lg,
+      type: lg.type || lg.command_type || 'COMMAND',
+      impactSummary: lg.impactSummary || lg.impact_summary || lg.after_summary || '',
+    }))
+    return { logs: normalized }
+  },
+
+  parseAgentIntent: async (
+    projectId: string,
+    payload: AgentNaturalIntentRequest,
+  ): Promise<AgentIntentResponse> => {
+    const raw = await req<AgentIntentResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/agent/parse-intent`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    )
+    const cmdResults = raw.command_results ?? raw.execution_results ?? (raw.command_result ? [raw.command_result] : [])
+    const matched = (raw.matched_segments ?? []).map((m) => ({
+      ...m,
+      reason: m.reason || m.match_reason,
+    }))
+    return {
+      ...raw,
+      intent_type: raw.intent_type ?? raw.intent,
+      summary: raw.summary || raw.impact_summary || raw.explanation || '',
+      matched_count: raw.matched_count ?? matched.length,
+      matched_segments: matched,
+      command_results: cmdResults,
+    }
+  },
 }

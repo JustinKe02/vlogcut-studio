@@ -23,7 +23,9 @@ class AudioClipSettings(BaseModel):
     mute_on_speedup: bool = True
     denoise_enabled: bool = False
     denoise_strength: float = Field(default=0.6, ge=0.0, le=1.0)
+    denoise_algorithm: Literal["auto", "rnnoise", "afftdn"] = "auto"
     voice_enhance: bool = False
+    voice_enhance_strength: float = Field(default=0.7, ge=0.0, le=1.0)
 
 
 class HslChannel(BaseModel):
@@ -600,6 +602,8 @@ class ReverseClipRequest(BaseModel):
 class ColorMatchRequest(BaseModel):
     target_clip_id: str
     reference_clip_id: str
+    strength: float = Field(default=0.85, ge=0.0, le=1.0)
+    protect_skin_highlights: bool = True
 
 
 class SaveCoverRequest(BaseModel):

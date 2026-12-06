@@ -27,7 +27,7 @@ if errorlevel 1 (
 
 echo [3/3] 关闭旧进程并更新可执行文件...
 taskkill /F /T /IM "VlogCut Studio.exe" >nul 2>&1
-timeout /t 1 /nobreak >nul
+ping -n 2 127.0.0.1 >nul
 
 copy /Y "%ROOT%src-tauri\target\release\vlogcut-studio.exe" "%ROOT%VlogCut Studio.exe" >nul
 if errorlevel 1 (

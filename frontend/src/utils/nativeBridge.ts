@@ -57,6 +57,16 @@ export async function pickNativeFiles(opts: {
   }
 }
 
+export async function pickNativeDirectory(title = '选择目录'): Promise<string | null> {
+  const picked = await pickNativeFiles({
+    title,
+    directory: true,
+    multiple: false,
+  })
+  if (!picked || picked.length === 0) return null
+  return picked[0]
+}
+
 export async function revealInExplorer(path: string): Promise<boolean> {
   if (!isTauriDesktop()) return false
   try {

@@ -234,7 +234,163 @@ TOOLS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "list_inspection_segments",
+        "description": "列出 AI 素材初检生成的镜头片段（SceneSegment），支持按审阅状态、场景类型、主体、口播、最低分、质量问题、重复组或收藏筛选与排序。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string", "description": "可选，不传则使用当前活跃工程"},
+                "asset_id": {"type": "string"},
+                "review_status": {"type": "string", "description": "UNREVIEWED/KEEP/MAYBE/REJECT，可用逗号分隔多个"},
+                "scene_type": {"type": "string"},
+                "subject": {"type": "string"},
+                "has_speech": {"type": "boolean"},
+                "min_score": {"type": "number"},
+                "only_issues": {"type": "boolean", "default": False},
+                "only_duplicates": {"type": "boolean", "default": False},
+                "only_unreviewed": {"type": "boolean", "default": False},
+                "only_favorites": {"type": "boolean", "default": False},
+                "sort_by": {"type": "string", "default": "capture_time"},
+                "sort_desc": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "search_inspection_segments",
+        "description": "使用本地离线台词 + 视觉标签 + Chinese-CLIP 向量混合语义检索镜头片段。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "中文或英文语义查询，例如 '海边日落'、'吃饭美食'"},
+                "top_k": {"type": "integer", "default": 16},
+                "review_status": {"type": "array", "items": {"type": "string"}},
+                "min_score": {"type": "number"},
+                "project_id": {"type": "string"},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "get_duplicate_groups",
+        "description": "获取工程中检测到的跨素材重复/相似镜头分组及每组 AI 推荐保留的代表镜头。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "execute_project_command",
+        "description": "通过统一 ProjectCommand API 执行镜头标态/裁剪/精选排序/应用粗剪方案/移动片段/撤销。默认 dry_run=true 以保证安全预演，确认后再传 dry_run=false 执行。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "type": {
+                    "type": "string",
+                    "enum": [
+                        "SET_SEGMENT_STATUS",
+                        "TRIM_SEGMENT",
+                        "CREATE_SELECTION",
+                        "APPLY_EDIT_PLAN",
+                        "MOVE_CLIP",
+                        "UNDO",
+                    ],
+                },
+                "payload": {"type": "object", "default": {}},
+                "expectedRevision": {"type": "integer", "description": "乐观锁版本号，不匹配将返回 HTTP 409"},
+                "dry_run": {"type": "boolean", "default": True, "description": "默认 true（安全预演不落盘）"},
+                "commandId": {"type": "string"},
+                "project_id": {"type": "string"},
+            },
+            "required": ["type"],
+        },
+    },
+    {
+        "name": "plan_rough_cut",
+        "description": "根据 Vlog 模式与目标时长生成可解释、经过校验的声明式粗剪方案 EditPlan（纯规划不修改时间线、不发射 FFmpeg 命令）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "vlog_mode": {
+                    "type": "string",
+                    "enum": ["daily", "travel", "walk", "talking_head", "food", "mixed"],
+                    "default": "mixed",
+                },
+                "target_duration_sec": {"type": "number", "default": 60.0},
+                "include_maybe": {"type": "boolean", "default": False},
+                "only_reviewed_keep": {"type": "boolean", "default": False},
+                "sequence_name": {"type": "string"},
+                "transition_style": {
+                    "type": "string",
+                    "enum": ["cut_only", "gentle_dissolve", "rhythmic"],
+                    "default": "gentle_dissolve",
+                },
+                "project_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "export_selection_package",
+        "description": "导出通用精选素材包（含精选片段、manifest.json、报告，可选同步生成剪映草稿）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "output_dir": {"type": "string"},
+                "package_name": {"type": "string"},
+                "include_maybe": {"type": "boolean", "default": True},
+                "include_photos": {"type": "boolean", "default": True},
+                "export_retained_audio": {"type": "boolean", "default": True},
+                "copy_mode": {
+                    "type": "string",
+                    "enum": ["reference_only", "stream_copy", "standard_mp4"],
+                    "default": "stream_copy",
+                },
+                "order_mode": {
+                    "type": "string",
+                    "enum": ["custom", "capture_time", "score"],
+                    "default": "custom",
+                },
+                "also_export_jianying_draft": {"type": "boolean", "default": False},
+                "jianying_draft_name": {"type": "string"},
+                "jianying_draft_root_dir": {"type": "string"},
+                "register_in_jianying": {"type": "boolean", "default": False},
+                "sync": {"type": "boolean", "default": False},
+                "project_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "agent_parse_intent",
+        "description": "100% 本地离线解析中英文自然语言看片/选片/去重/粗剪/撤销指令，返回候选镜头与待确认的 ProjectCommand 方案（默认 auto_confirm=false）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "instruction": {"type": "string", "description": "自然语言指令，例如 '把海边和吃饭镜头挑出来，模糊的先放到待定'"},
+                "vlog_mode": {
+                    "type": "string",
+                    "enum": ["daily", "travel", "walk", "talking_head", "food", "mixed"],
+                    "default": "mixed",
+                },
+                "auto_confirm": {"type": "boolean", "default": False},
+                "expected_revision": {"type": "integer"},
+                "project_id": {"type": "string"},
+            },
+            "required": ["instruction"],
+        },
+    },
 ]
+
+
+def _resolve_project_id(explicit_pid: Optional[str]) -> str:
+    if explicit_pid and str(explicit_pid).strip():
+        return str(explicit_pid).strip()
+    ctx = _http_json("GET", "/api/agent/context")
+    pid = (ctx.get("project") or {}).get("id") or ctx.get("project_id")
+    if not pid:
+        raise ValueError("无法确定当前活跃工程，请传入 project_id 或先在 VlogCut Studio 中打开工程")
+    return str(pid)
 
 
 def _handle_tool_call(name: str, args: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -332,6 +488,120 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> List[Dict[str, Any]]:
     if name == "export_mp4":
         params = {k: v for k, v in args.items() if k != "project_id" and v is not None}
         res = _http_json("POST", "/api/agent/execute", {"project_id": pid, "action": "export_mp4", "params": params, "source": "mcp"})
+        return [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]
+
+    if name == "list_inspection_segments":
+        resolved_pid = _resolve_project_id(pid)
+        q_params: Dict[str, Any] = {}
+        for k in (
+            "asset_id",
+            "review_status",
+            "scene_type",
+            "subject",
+            "has_speech",
+            "min_score",
+            "only_issues",
+            "only_duplicates",
+            "only_unreviewed",
+            "only_favorites",
+            "sort_by",
+            "sort_desc",
+        ):
+            if k in args and args[k] is not None:
+                v = args[k]
+                q_params[k] = str(v).lower() if isinstance(v, bool) else v
+        qs = f"?{urllib.parse.urlencode(q_params)}" if q_params else ""
+        res = _http_json("GET", f"/api/projects/{urllib.parse.quote(resolved_pid)}/inspection/segments{qs}")
+        return [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]
+
+    if name == "search_inspection_segments":
+        resolved_pid = _resolve_project_id(pid)
+        body = {
+            k: args[k]
+            for k in ("query", "top_k", "review_status", "min_score")
+            if k in args and args[k] is not None
+        }
+        res = _http_json("POST", f"/api/projects/{urllib.parse.quote(resolved_pid)}/inspection/search", body)
+        return [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]
+
+    if name == "get_duplicate_groups":
+        resolved_pid = _resolve_project_id(pid)
+        res = _http_json("GET", f"/api/projects/{urllib.parse.quote(resolved_pid)}/inspection/duplicates")
+        return [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]
+
+    if name == "execute_project_command":
+        resolved_pid = _resolve_project_id(pid)
+        # Default dry_run=True for safety unless caller explicitly passes dry_run=False
+        body: Dict[str, Any] = {
+            "projectId": resolved_pid,
+            "type": args["type"],
+            "payload": args.get("payload") or {},
+            "source": "mcp",
+            "dry_run": bool(args.get("dry_run", True)),
+        }
+        if args.get("expectedRevision") is not None:
+            body["expectedRevision"] = int(args["expectedRevision"])
+        if args.get("commandId"):
+            body["commandId"] = str(args["commandId"])
+        res = _http_json("POST", f"/api/projects/{urllib.parse.quote(resolved_pid)}/commands", body)
+        return [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]
+
+    if name == "plan_rough_cut":
+        resolved_pid = _resolve_project_id(pid)
+        body = {
+            k: args[k]
+            for k in (
+                "vlog_mode",
+                "target_duration_sec",
+                "include_maybe",
+                "only_reviewed_keep",
+                "sequence_name",
+                "transition_style",
+            )
+            if k in args and args[k] is not None
+        }
+        res = _http_json("POST", f"/api/projects/{urllib.parse.quote(resolved_pid)}/planning/edit-plan", body)
+        return [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]
+
+    if name == "export_selection_package":
+        resolved_pid = _resolve_project_id(pid)
+        sync_flag = bool(args.get("sync", False))
+        body = {
+            k: args[k]
+            for k in (
+                "output_dir",
+                "package_name",
+                "include_maybe",
+                "include_photos",
+                "export_retained_audio",
+                "copy_mode",
+                "order_mode",
+                "also_export_jianying_draft",
+                "jianying_draft_name",
+                "jianying_draft_root_dir",
+                "register_in_jianying",
+            )
+            if k in args and args[k] is not None
+        }
+        qs = "?sync=true" if sync_flag else ""
+        res = _http_json(
+            "POST",
+            f"/api/projects/{urllib.parse.quote(resolved_pid)}/selection/export-package{qs}",
+            body,
+            timeout=180 if sync_flag else 45,
+        )
+        return [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]
+
+    if name == "agent_parse_intent":
+        resolved_pid = _resolve_project_id(pid)
+        body: Dict[str, Any] = {
+            "instruction": args["instruction"],
+            "vlog_mode": args.get("vlog_mode", "mixed"),
+            "auto_confirm": bool(args.get("auto_confirm", False)),
+        }
+        if args.get("expected_revision") is not None:
+            body["expected_revision"] = int(args["expected_revision"])
+        res = _http_json("POST", f"/api/projects/{urllib.parse.quote(resolved_pid)}/agent/parse-intent", body)
         return [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]
 
     raise ValueError(f"Unknown MCP tool: {name}")

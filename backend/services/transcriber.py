@@ -179,9 +179,11 @@ def transcribe_asset(
         used_vocals = True
     elif asset.audio_wav_path and Path(asset.audio_wav_path).exists():
         wav_path = Path(asset.audio_wav_path)
+    elif asset.source_path and Path(asset.source_path).exists():
+        wav_path = Path(asset.source_path)
 
     if not wav_path:
-        raise FileNotFoundError(f"素材 {asset.name} 尚未提取音频 WAV")
+        raise FileNotFoundError(f"素材 {asset.name} 尚未提取音频 WAV 且源文件不可用")
 
     src_label = "纯人声轨" if used_vocals else "原声轨"
     if progress_cb:

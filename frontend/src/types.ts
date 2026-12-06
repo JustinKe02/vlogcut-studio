@@ -721,3 +721,572 @@ export interface AgentSyncEvent {
   log_entry?: AgentActionLog
   ui_commands?: AgentUiCommand[]
 }
+
+// ============================================================================
+// AI Media Inspection, Highlight Scoring, Duplicate Detection, Selection
+// Package Export, Auto Rough-Cut EditPlan & Unified ProjectCommand Contracts
+// (Matches backend/inspection_schemas.py)
+// ============================================================================
+
+export type ReviewStatus = 'UNREVIEWED' | 'KEEP' | 'MAYBE' | 'REJECT'
+export type FeedbackAction =
+  | 'KEEP'
+  | 'MAYBE'
+  | 'REJECT'
+  | 'FAVORITE'
+  | 'TRIMMED'
+  | 'REPLACED'
+  | 'UNREVIEWED'
+export type VlogMode = 'daily' | 'travel' | 'walk' | 'talking_head' | 'food' | 'mixed'
+export type AnalysisStatus = 'pending' | 'running' | 'done' | 'error'
+export type CameraMotionType =
+  | 'static'
+  | 'handheld'
+  | 'pan'
+  | 'zoom_in'
+  | 'zoom_out'
+  | 'tilt'
+  | 'unknown'
+export type ShotScaleType = 'wide' | 'medium' | 'close_up' | 'extreme_close_up' | 'unknown'
+export type OrientationType = 'landscape' | 'portrait' | 'square'
+export type ExportCopyMode = 'reference_only' | 'stream_copy' | 'standard_mp4'
+export type CommandType =
+  | 'SET_SEGMENT_STATUS'
+  | 'TRIM_SEGMENT'
+  | 'CREATE_SELECTION'
+  | 'APPLY_EDIT_PLAN'
+  | 'MOVE_CLIP'
+  | 'UNDO'
+
+export interface QualityMetrics {
+  blur_score: number
+  exposure_score: number
+  overexposed_ratio: number
+  underexposed_ratio: number
+  noise_score: number
+  stability_score: number
+  shake_intensity: number
+  pan_speed: number
+  audio_snr_db: number
+  audio_rms_db: number
+  audio_clipping_ratio: number
+  speech_ratio: number
+  ambient_score: number
+  issues: string[]
+  algorithm: string
+}
+
+export interface FrameAnalysis {
+  frame_id: string
+  segment_id: string
+  asset_id: string
+  timestamp_us: number
+  timestamp: number
+  image_path: string
+  image_url: string
+  caption: string
+  objects: string[]
+  persons: {
+    count_estimate?: number
+    area_ratio?: number
+    center_x?: number
+    center_y?: number
+    [key: string]: unknown
+  }
+  actions: string[]
+  shot_scale: ShotScaleType
+  composition: string
+  blur_score: number
+  exposure_score: number
+  motion_score: number
+  phash: string
+  confidence: number
+}
+
+export interface TranscriptWordItem {
+  word: string
+  start_us: number
+  end_us: number
+  start: number
+  end: number
+  confidence: number
+}
+
+export interface TranscriptSegmentItem {
+  transcript_id: string
+  asset_id: string
+  segment_id?: string | null
+  start_us: number
+  end_us: number
+  start_time: number
+  end_time: number
+  text: string
+  words: TranscriptWordItem[]
+  speaker_id: string
+  is_silence: boolean
+  confidence: number
+}
+
+export interface ScoreWeights {
+  quality: number
+  content: number
+  visual: number
+  audio: number
+  editing_fit: number
+}
+
+export interface HighlightScoreBreakdown {
+  overall: number
+  quality: number
+  content: number
+  visual: number
+  audio: number
+  editing_fit: number
+  vlog_mode: VlogMode
+  scorer_version: string
+  weights: ScoreWeights
+  reasons: string[]
+  suggested_role: 'opener' | 'body' | 'broll' | 'transition' | 'ending'
+  suggested_in_us?: number | null
+  suggested_out_us?: number | null
+}
+
+export interface SceneSegment {
+  segment_id: string
+  project_id: string
+  asset_id: string
+  asset_name: string
+  media_type: 'video' | 'image'
+  capture_time: string
+  source_start_us: number
+  source_end_us: number
+  source_start: number
+  source_end: number
+  start_pts: number
+  end_pts: number
+  time_base: string
+  trim_start_us?: number | null
+  trim_end_us?: number | null
+  trim_start?: number | null
+  trim_end?: number | null
+  keyframe_paths: string[]
+  keyframe_urls: string[]
+  scene_type: string
+  subjects: string[]
+  actions: string[]
+  shot_scale: ShotScaleType
+  camera_motion: CameraMotionType
+  orientation: OrientationType
+  motion_intensity: number
+  summary: string
+  tags: string[]
+  tag_confidences: Record<string, number>
+  has_speech: boolean
+  transcript_snippet: string
+  ambient_protected: boolean
+  quality: QualityMetrics
+  score: HighlightScoreBreakdown
+  duplicate_group_id?: string | null
+  is_duplicate_recommended: boolean
+  review_status: ReviewStatus
+  is_favorite: boolean
+  selection_order?: number | null
+  analysis_status: AnalysisStatus
+  confidence: number
+  model_version: string
+  updated_at: string
+}
+
+export interface DuplicateGroup {
+  duplicate_group_id: string
+  project_id: string
+  segment_ids: string[]
+  similarity: number
+  phash_similarity: number
+  embedding_similarity: number
+  recommended_keep_segment: string
+  reason: string
+}
+
+export interface ReviewFeedbackRecord {
+  feedback_id: string
+  project_id: string
+  segment_id: string
+  action: FeedbackAction
+  previous_status: string
+  new_status: string
+  original_score: number
+  scorer_version: string
+  trim_start_us?: number | null
+  trim_end_us?: number | null
+  note: string
+  created_at: string
+}
+
+export interface TalkCutCandidate {
+  candidate_id: string
+  asset_id: string
+  segment_id?: string | null
+  subtitle_id?: string | null
+  kind: 'silence' | 'filler' | 'retake' | 'false_start'
+  source_start: number
+  source_end: number
+  padded_start: number
+  padded_end: number
+  text: string
+  reason: string
+  confidence: number
+  ambient_protected: boolean
+}
+
+export interface SelectionItem {
+  segment_id: string
+  asset_id: string
+  asset_name: string
+  source_path: string
+  file_hash: string
+  media_type: 'video' | 'image'
+  review_status: ReviewStatus
+  is_favorite: boolean
+  order_index: number
+  capture_time: string
+  source_start_us: number
+  source_end_us: number
+  effective_start_us: number
+  effective_end_us: number
+  effective_duration: number
+  original_duration: number
+  preserve_audio: boolean
+  score: number
+  score_breakdown: Record<string, number>
+  reasons: string[]
+  summary: string
+  tags: string[]
+  quality_issues: string[]
+  keyframe_url: string
+}
+
+export interface SelectionSummary {
+  project_id: string
+  total_segments: number
+  keep_count: number
+  maybe_count: number
+  reject_count: number
+  unreviewed_count: number
+  favorite_count: number
+  original_total_duration: number
+  selected_keep_duration: number
+  selected_maybe_duration: number
+  reduction_ratio: number
+  items: SelectionItem[]
+}
+
+export interface ExportSelectionPackageRequest {
+  output_dir?: string | null
+  package_name?: string | null
+  include_maybe?: boolean
+  include_photos?: boolean
+  export_retained_audio?: boolean
+  copy_mode?: ExportCopyMode
+  order_mode?: 'custom' | 'capture_time' | 'score'
+  also_export_jianying_draft?: boolean
+  jianying_draft_name?: string | null
+  jianying_draft_root_dir?: string | null
+  register_in_jianying?: boolean
+}
+
+export interface SelectionManifestEntry {
+  index: number
+  segment_id: string
+  asset_id: string
+  asset_name: string
+  media_type: 'video' | 'image'
+  original_path: string
+  file_hash: string
+  source_start_us: number
+  source_end_us: number
+  source_start: number
+  source_end: number
+  review_status: ReviewStatus
+  is_favorite: boolean
+  ai_score: number
+  score_breakdown: Record<string, number>
+  reasons: string[]
+  tags: string[]
+  summary: string
+  quality_issues: string[]
+  user_feedback_history: Array<Record<string, unknown>>
+  exported_rel_path: string
+  audio_rel_path?: string | null
+  thumbnail_rel_path?: string | null
+  copy_mode: string
+}
+
+export interface SelectionManifest {
+  schema_version: string
+  project_id: string
+  project_name: string
+  exported_at: string
+  package_dir: string
+  order_mode: string
+  copy_mode: string
+  summary: Record<string, unknown>
+  entries: SelectionManifestEntry[]
+  jianying_handoff?: Record<string, unknown> | null
+}
+
+export interface PlannedClipEntry {
+  order: number
+  segment_id: string
+  asset_id: string
+  asset_name: string
+  track: string
+  source_start_us: number
+  source_end_us: number
+  source_start: number
+  source_end: number
+  timeline_start: number
+  timeline_end: number
+  role: 'opener' | 'body' | 'broll' | 'transition' | 'ending'
+  score: number
+  audio_policy: 'keep_original' | 'vocals_focus' | 'ambient_bed' | 'mute_broll'
+  transition_in: 'none' | 'fade' | 'dissolve' | 'fadeblack'
+  transition_duration: number
+  subtitle_ids: string[]
+  reason: string
+}
+
+export interface EditPlan {
+  plan_id: string
+  project_id: string
+  vlog_mode: VlogMode
+  target_duration_sec: number
+  estimated_duration_sec: number
+  sequence_name: string
+  project_settings: Record<string, unknown>
+  selected_segments: string[]
+  clips: PlannedClipEntry[]
+  audio_policy: Record<string, unknown>
+  transition_policy: Record<string, unknown>
+  subtitle_references: string[]
+  warnings: string[]
+  explanation: string
+  created_at: string
+}
+
+export interface ProjectCommandRequest {
+  commandId?: string
+  projectId?: string | null
+  expectedRevision?: number | null
+  type: CommandType
+  payload: Record<string, unknown>
+  source?: string
+  dry_run?: boolean
+}
+
+export interface ProjectCommandResult {
+  ok: boolean
+  commandId: string
+  projectId: string
+  type: CommandType
+  dry_run: boolean
+  previousRevision: number
+  newRevision: number
+  impactSummary: string
+  affectedIds: string[]
+  details: Record<string, unknown>
+  canUndo: boolean
+  warnings: string[]
+}
+
+export interface ProjectCommandLogEntry {
+  commandId?: string
+  command_id?: string
+  projectId?: string
+  project_id?: string
+  type: CommandType | string
+  command_type?: CommandType | string
+  source?: string
+  previousRevision?: number
+  previous_revision?: number
+  newRevision?: number
+  new_revision?: number
+  impactSummary?: string
+  impact_summary?: string
+  after_summary?: string
+  affectedIds?: string[]
+  affected_ids?: string[]
+  created_at?: string
+  timestamp?: string
+  undone?: boolean
+  payload?: Record<string, unknown>
+}
+
+export interface InspectionSummary {
+  project_id: string
+  asset_count?: number
+  analyzed_asset_count?: number
+  total_assets?: number
+  analyzed_assets?: number
+  total_segments: number
+  analyzed_segments?: number
+  status_counts?: Partial<Record<ReviewStatus, number>>
+  keep_count?: number
+  maybe_count?: number
+  reject_count?: number
+  unreviewed_count?: number
+  favorite_count?: number
+  issue_count?: number
+  issues_count?: number
+  duplicate_group_count?: number
+  duplicate_groups_count?: number
+  duplicate_segment_count?: number
+  speech_segment_count?: number
+  high_score_count?: number
+  avg_score?: number
+  original_total_duration?: number
+  selected_keep_duration?: number
+  selected_maybe_duration?: number
+  reduction_ratio?: number
+  vlog_mode?: VlogMode
+  weights?: ScoreWeights
+  last_run_at?: string | null
+  last_inspected_at?: string | null
+  has_inspection?: boolean
+}
+
+export interface SegmentSearchHit {
+  segment_id: string
+  asset_id: string
+  asset_name?: string
+  source_start: number
+  source_end: number
+  similarity?: number
+  score?: number
+  calibrated_confidence?: number
+  raw_similarity?: number | null
+  highlight_score?: number
+  source_type?: string
+  match_source?: string
+  reason?: string
+  matched_reasons?: string[]
+  review_status?: ReviewStatus
+  summary?: string
+  tags?: string[]
+  keyframe_url?: string | null
+  segment?: SceneSegment
+}
+
+export interface SegmentDetail {
+  segment: SceneSegment
+  frames: FrameAnalysis[]
+  transcripts: TranscriptSegmentItem[]
+  feedback_history: ReviewFeedbackRecord[]
+  duplicate_group?: DuplicateGroup | null
+}
+
+export interface AgentIntentMatchedSegment {
+  segment_id: string
+  asset_id?: string
+  asset_name?: string
+  source_start?: number
+  source_end?: number
+  score?: number
+  review_status?: ReviewStatus
+  proposed_status?: ReviewStatus | null
+  summary?: string
+  reason?: string
+  match_reason?: string
+  reasons?: string[]
+  tags?: string[]
+  quality_issues?: string[]
+  keyframe_url?: string
+  similarity?: number
+}
+
+export interface AgentIntentResponse {
+  ok?: boolean
+  project_id?: string
+  instruction: string
+  intent?: string
+  intent_type?: string
+  summary: string
+  impact_summary?: string
+  explanation?: string
+  matched_count?: number
+  matched_segments?: AgentIntentMatchedSegment[]
+  proposed_commands?: ProjectCommandRequest[]
+  proposed_command?: ProjectCommandRequest | null
+  executed?: boolean
+  auto_confirm?: boolean
+  requires_confirmation?: boolean
+  project_revision?: number
+  command_results?: ProjectCommandResult[]
+  execution_results?: ProjectCommandResult[]
+  command_result?: ProjectCommandResult | null
+  edit_plan?: EditPlan | null
+  warnings?: string[]
+}
+
+export interface RunInspectionRequest {
+  asset_ids?: string[] | null
+  vlog_mode?: VlogMode
+  weights?: ScoreWeights | null
+  run_scene_detect?: boolean
+  run_vision_tagging?: boolean
+  run_quality_analysis?: boolean
+  run_duplicate_detect?: boolean
+  run_highlight_scoring?: boolean
+  force_reanalyze?: boolean
+}
+
+export interface SegmentReviewRequest {
+  review_status?: ReviewStatus | null
+  is_favorite?: boolean | null
+  trim_start?: number | null
+  trim_end?: number | null
+  note?: string
+}
+
+export interface BatchReviewRequest {
+  segment_ids: string[]
+  review_status: ReviewStatus
+  note?: string
+  expected_revision?: number | null
+  dry_run?: boolean
+}
+
+export interface AdjustSegmentBoundaryRequest {
+  action: 'split' | 'merge_next' | 'update_range'
+  split_time?: number | null
+  source_start?: number | null
+  source_end?: number | null
+}
+
+export interface SegmentSearchRequest {
+  query: string
+  top_k?: number
+  review_status?: ReviewStatus[] | null
+  min_score?: number | null
+}
+
+export interface RescoreRequest {
+  vlog_mode: VlogMode
+  weights?: ScoreWeights | null
+}
+
+export interface GenerateEditPlanRequest {
+  vlog_mode?: VlogMode
+  target_duration_sec?: number
+  include_maybe?: boolean
+  only_reviewed_keep?: boolean
+  sequence_name?: string | null
+  transition_style?: 'cut_only' | 'gentle_dissolve' | 'rhythmic'
+}
+
+export interface AgentNaturalIntentRequest {
+  instruction: string
+  vlog_mode?: VlogMode
+  auto_confirm?: boolean
+  expected_revision?: number | null
+}

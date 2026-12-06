@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -203,6 +203,52 @@ fn is_port_listening(port: u16) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(180)).is_ok()
 }
 
+fn is_vlogcut_backend_healthy(port: u16) -> bool {
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(220)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    if stream
+        .write_all(b"GET /api/system/health HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut buf = [0u8; 512];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    if n == 0 {
+        return false;
+    }
+    let resp = String::from_utf8_lossy(&buf[..n]);
+    resp.contains("200") && (resp.contains("\"ok\"") || resp.contains("status"))
+}
+
+fn validate_local_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err("路径无效或超出长度限制".to_string());
+    }
+    if trimmed.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
+        return Err("路径包含非法控制字符".to_string());
+    }
+    let p = PathBuf::from(trimmed);
+    if !p.exists() {
+        return Err(format!("路径不存在: {}", trimmed));
+    }
+    let canon = fs::canonicalize(&p).unwrap_or(p);
+    #[cfg(target_os = "windows")]
+    {
+        // Strip extended-length verbatim prefix (\\?\) so explorer.exe accepts it cleanly
+        let s = canon.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return Ok(PathBuf::from(stripped));
+        }
+    }
+    Ok(canon)
+}
+
 fn open_backend_log(root: &Path) -> Option<(Stdio, Stdio)> {
     let logs_dir = root.join("logs");
     let _ = fs::create_dir_all(&logs_dir);
@@ -232,7 +278,7 @@ fn open_backend_log(root: &Path) -> Option<(Stdio, Stdio)> {
 }
 
 fn spawn_silent_backend(root: &Path) -> Option<Child> {
-    if is_port_listening(8765) {
+    if is_vlogcut_backend_healthy(8765) || is_port_listening(8765) {
         return None;
     }
 
@@ -303,15 +349,22 @@ fn kill_backend_child(state: &BackendState) {
 
 #[tauri::command]
 fn reveal_in_explorer(path: String) -> Result<(), String> {
-    let p = PathBuf::from(&path);
-    if !p.exists() {
-        return Err(format!("路径不存在: {}", path));
-    }
+    let p = validate_local_path(&path)?;
     #[cfg(target_os = "windows")]
     {
         if p.is_file() {
+            let p_str = p.to_string_lossy();
+            if p_str.contains(',') {
+                if let Some(parent) = p.parent() {
+                    Command::new("explorer.exe")
+                        .arg(parent)
+                        .spawn()
+                        .map_err(|e| e.to_string())?;
+                    return Ok(());
+                }
+            }
             Command::new("explorer.exe")
-                .arg(format!("/select,{}", p.display()))
+                .arg(format!("/select,{}", p_str))
                 .spawn()
                 .map_err(|e| e.to_string())?;
         } else {
@@ -429,8 +482,9 @@ pub fn run() {
         Some(h) => Some(h),
         None => {
             win32::focus_existing_window(&[
-                "VlogCut Studio",
+                "VlogCut Studio — 个人长 Vlog 智能粗剪桌面版",
                 "VlogCut Studio — 个人长 Vlog 智能粗剪工作台",
+                "VlogCut Studio",
             ]);
             return;
         }

@@ -430,9 +430,87 @@ def duplicate_project(project_id: str, new_name: Optional[str] = None) -> Projec
     with _project_lock:
         src = load_project(project_id)
         src_dir = project_dir(project_id)
+        # Checkpoint SQLite WAL if an inspection database exists before copying
+        src_db = src_dir / "inspection.db"
+        if src_db.exists():
+            try:
+                import sqlite3
+
+                _conn = sqlite3.connect(str(src_db))
+                try:
+                    _conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                finally:
+                    _conn.close()
+            except Exception:
+                pass
         new_pid = f"proj_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         dst_dir = project_dir(new_pid)
-        shutil.copytree(src_dir, dst_dir, ignore=shutil.ignore_patterns("exports", "backups", "*.tmp"))
+        shutil.copytree(
+            src_dir,
+            dst_dir,
+            ignore=shutil.ignore_patterns("exports", "backups", "*.tmp", "*-wal", "*-shm"),
+        )
+        dst_db = dst_dir / "inspection.db"
+        if dst_db.exists():
+            try:
+                import sqlite3
+
+                old_url_prefix = f"/api/projects/{project_id}/"
+                new_url_prefix = f"/api/projects/{new_pid}/"
+                old_dir_bs = str(src_dir)
+                new_dir_bs = str(dst_dir)
+                old_dir_bs_esc = old_dir_bs.replace("\\", "\\\\")
+                new_dir_bs_esc = new_dir_bs.replace("\\", "\\\\")
+                old_dir_fs = old_dir_bs.replace("\\", "/")
+                new_dir_fs = new_dir_bs.replace("\\", "/")
+
+                _conn = sqlite3.connect(str(dst_db))
+                try:
+                    for tbl in ("media_assets_ext", "scene_segments", "duplicate_groups", "review_feedback"):
+                        try:
+                            _conn.execute(f"UPDATE {tbl} SET project_id = ?", (new_pid,))
+                        except Exception:
+                            pass
+                    for tbl in (
+                        "media_assets_ext",
+                        "scene_segments",
+                        "frame_analyses",
+                        "duplicate_groups",
+                        "review_feedback",
+                        "command_logs",
+                    ):
+                        for col in ("payload_json", "data_json"):
+                            try:
+                                _conn.execute(
+                                    f"UPDATE {tbl} SET {col} = REPLACE("
+                                    f"REPLACE("
+                                    f"REPLACE("
+                                    f"REPLACE("
+                                    f"REPLACE({col}, ?, ?), ?, ?), ?, ?), ?, ?), ?, ?)",
+                                    (
+                                        old_url_prefix,
+                                        new_url_prefix,
+                                        old_dir_bs_esc,
+                                        new_dir_bs_esc,
+                                        old_dir_bs,
+                                        new_dir_bs,
+                                        old_dir_fs,
+                                        new_dir_fs,
+                                        f'"project_id":"{project_id}"',
+                                        f'"project_id":"{new_pid}"',
+                                    ),
+                                )
+                                _conn.execute(
+                                    f"UPDATE {tbl} SET {col} = REPLACE({col}, ?, ?)",
+                                    (f'"project_id": "{project_id}"', f'"project_id": "{new_pid}"'),
+                                )
+                            except Exception:
+                                pass
+                    _conn.commit()
+                finally:
+                    _conn.close()
+            except Exception:
+                pass
         (dst_dir / "exports").mkdir(parents=True, exist_ok=True)
         (dst_dir / "backups").mkdir(parents=True, exist_ok=True)
 

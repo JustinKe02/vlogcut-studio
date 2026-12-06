@@ -25,7 +25,6 @@ import type {
   AudioEqPreset,
   BgmClip,
   ColorSettings,
-  CropSettings,
   MediaAsset,
   SubtitleStyle,
   TextFontPreset,
@@ -44,20 +43,20 @@ import {
   getActiveSpeechWindows,
   getTimelineDuration,
   mapSubtitlesToTimeline,
+  videoTrackRank,
   type ActiveClipHit,
 } from '../utils/timeline'
 import { parseCubeLut, registerPreviewCanvas, WebGLLutRenderer, type ParsedCubeLut } from '../utils/webglLut'
 
 const lutCache = new Map<string, ParsedCubeLut>()
 
-function cropToClipPath(crop?: CropSettings): string | undefined {
-  if (!crop) return undefined
-  const t = Math.max(0, Math.min(45, (crop.top || 0) * 100))
-  const r = Math.max(0, Math.min(45, (crop.right || 0) * 100))
-  const b = Math.max(0, Math.min(45, (crop.bottom || 0) * 100))
-  const l = Math.max(0, Math.min(45, (crop.left || 0) * 100))
-  if (t < 0.05 && r < 0.05 && b < 0.05 && l < 0.05) return undefined
-  return `inset(${t.toFixed(2)}% ${r.toFixed(2)}% ${b.toFixed(2)}% ${l.toFixed(2)}%)`
+async function fetchCachedLut(lutId: string): Promise<ParsedCubeLut> {
+  const cached = lutCache.get(lutId)
+  if (cached) return cached
+  const text = await api.getLutText(lutId)
+  const parsed = parseCubeLut(text)
+  lutCache.set(lutId, parsed)
+  return parsed
 }
 
 function getTextPresetStyle(
@@ -186,101 +185,503 @@ function applyEqNodeParams(eq: AudioEqPreset | undefined, hp: BiquadFilterNode, 
   }
 }
 
-/** Synced extra video/image overlay layer for simultaneous V3..V8 multi-track compositing (with crop, blend mode, animation & embedded audio!) */
-const ExtraVideoOverlayLayer: React.FC<{
+/**
+ * First-Class Multi-Track Overlay Layer (V2..V8):
+ * Full Jianying Pro parity with V1 — dedicated WebGL 3D LUT + color grading + adjustment merge +
+ * crop + mask + chroma key + alpha-packed matte + fit_mode + animations + keyframes +
+ * independent video seek/play + separated vocals/background stems & fades!
+ */
+const OverlayVideoTrackLayer: React.FC<{
+  track: string
   projectId?: string
-  hit: ActiveClipHit
-  asset: MediaAsset
+  hit: ActiveClipHit | null
+  asset: MediaAsset | null
+  adjustmentColor?: ColorSettings | null
   isPlaying: boolean
   shuttleSpeed: number
+  globalLutBypass: boolean
+  splitCompare: boolean
+  splitPos: number
   selected: boolean
   zIndex: number
+  mutedByTrack: boolean
+  trackVolume: number
+  masterVolume: number
   onMouseDown: (e: React.MouseEvent) => void
-}> = ({ projectId, hit, asset, isPlaying, shuttleSpeed, selected, zIndex, onMouseDown }) => {
-  const vRef = useRef<HTMLVideoElement>(null)
-  const isImg = asset.media_type === 'image'
-  const imgFallback = projectId ? `/api/projects/${projectId}/assets/${asset.id}/image` : null
-  const src = resolveApiUrl(isImg ? asset.image_url || imgFallback || asset.thumbnail_url : asset.proxy_url)
-  const tr = evaluateClipTransform(hit.clip, hit.clipLocalTime)
-  const anim = evaluateClipAnimation(hit.clip.animation, hit.clipLocalTime, clipDuration(hit.clip))
+  onCanvasMount: (track: string, canvas: HTMLCanvasElement | null) => void
+  onReadyChange: (track: string, ready: boolean) => void
+}> = ({
+  track,
+  projectId,
+  hit,
+  asset,
+  adjustmentColor,
+  isPlaying,
+  shuttleSpeed,
+  globalLutBypass,
+  splitCompare,
+  splitPos,
+  selected,
+  zIndex,
+  mutedByTrack,
+  trackVolume,
+  masterVolume,
+  onMouseDown,
+  onCanvasMount,
+  onReadyChange,
+}) => {
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const rendererRef = useRef<WebGLLutRenderer | null>(null)
+  const videoRef = useRef<HTMLVideoElement>(null)
+  const imageRef = useRef<HTMLImageElement>(null)
+  const vocalsRef = useRef<HTMLAudioElement>(null)
+  const bgRef = useRef<HTMLAudioElement>(null)
 
-  useEffect(() => {
-    if (isImg) return
-    const v = vRef.current
-    if (!v || !src) return
-    if (v.getAttribute('data-src') !== src) {
-      v.setAttribute('data-src', src)
-      v.src = src
-      v.load()
+  const [vidReady, setVidReady] = useState(false)
+  const [imgReady, setImgReady] = useState(false)
+
+  const isImg = asset?.media_type === 'image'
+  const imgFallback = projectId && asset ? `/api/projects/${projectId}/assets/${asset.id}/image` : null
+  const imgSrc = hit && isImg && asset ? resolveApiUrl(asset.image_url || imgFallback || asset.thumbnail_url) : ''
+  const vidSrc = hit && !isImg && asset ? resolveApiUrl(asset.proxy_url) : ''
+  const vocalsSrc = hit && !isImg && asset ? resolveApiUrl(asset.vocals_url) : ''
+  const bgSrc = hit && !isImg && asset ? resolveApiUrl(asset.background_url) : ''
+  const mediaSrcReady = Boolean(hit && (isImg ? imgSrc : vidSrc))
+  const frameReady = Boolean(hit && (isImg ? imgReady : vidReady))
+
+  const mergedColor = useMemo(
+    () => (hit ? mergeAdjustmentColor(hit.clip.color, adjustmentColor) : DEFAULT_COLOR),
+    [hit, adjustmentColor],
+  )
+  const lutId = hit ? (mergedColor.lut_id ?? null) : null
+  const useStems = Boolean(
+    hit &&
+      !isImg &&
+      vocalsSrc &&
+      bgSrc &&
+      hit.clip.audio.mode !== 'original',
+  )
+
+  const latestRef = useRef({
+    hit,
+    asset,
+    isImg,
+    mergedColor,
+    globalLutBypass,
+    splitCompare,
+    splitPos,
+    isPlaying,
+    shuttleSpeed,
+  })
+  latestRef.current = {
+    hit,
+    asset,
+    isImg,
+    mergedColor,
+    globalLutBypass,
+    splitCompare,
+    splitPos,
+    isPlaying,
+    shuttleSpeed,
+  }
+
+  const drawFrame = useCallback(() => {
+    const ren = rendererRef.current
+    if (!ren) return
+    const cur = latestRef.current
+    if (!cur.hit || !cur.asset) {
+      ren.clear()
+      return
     }
-  }, [src, isImg])
+    const img = imageRef.current
+    const vid = videoRef.current
+    const mediaEl: HTMLVideoElement | HTMLImageElement | null = cur.isImg ? img : vid
+    const ok = cur.isImg
+      ? Boolean(img && img.complete && img.naturalWidth > 0)
+      : Boolean(vid && vid.readyState >= 2 && vid.videoWidth > 0)
+    if (!mediaEl || !ok) return
+    ren.renderFrame(
+      mediaEl,
+      cur.mergedColor,
+      cur.globalLutBypass,
+      cur.splitCompare,
+      cur.splitPos,
+      cur.hit.clip.mask,
+      cur.hit.clip.chroma_key,
+      Boolean(cur.asset.alpha_packed),
+      cur.hit.clip.transform.crop,
+    )
+  }, [])
+
+  // Permanently mount WebGL renderer for this overlay track
+  useEffect(() => {
+    const c = canvasRef.current
+    if (c) {
+      rendererRef.current = new WebGLLutRenderer(c)
+      onCanvasMount(track, c)
+    }
+    return () => {
+      onCanvasMount(track, null)
+      onReadyChange(track, false)
+      rendererRef.current?.dispose()
+      rendererRef.current = null
+    }
+  }, [track, onCanvasMount, onReadyChange])
 
   useEffect(() => {
-    if (isImg) return
-    const v = vRef.current
-    if (!v || v.readyState < 1) return
-    if (!isPlaying || Math.abs(v.currentTime - hit.sourceTime) > 0.3) {
+    onReadyChange(track, frameReady)
+  }, [track, frameReady, onReadyChange])
+
+  // Load LUT for this overlay clip (including Adjustment Layer LUT!)
+  useEffect(() => {
+    let cancelled = false
+    if (!lutId) {
+      rendererRef.current?.setLut(null, null)
+      drawFrame()
+      return
+    }
+    fetchCachedLut(lutId)
+      .then((parsed) => {
+        if (cancelled) return
+        rendererRef.current?.setLut(lutId, parsed)
+        drawFrame()
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [lutId, drawFrame])
+
+  // Load Image source
+  useEffect(() => {
+    const img = imageRef.current
+    if (!img) return
+    if (!imgSrc) {
+      img.removeAttribute('src')
+      img.removeAttribute('data-src')
+      setImgReady(false)
+      return
+    }
+    if (img.getAttribute('data-src') !== imgSrc) {
+      setImgReady(false)
+      img.setAttribute('data-src', imgSrc)
+      img.src = imgSrc
+      if (img.complete && img.naturalWidth > 0) {
+        setImgReady(true)
+        drawFrame()
+      }
+    } else if (img.complete && img.naturalWidth > 0) {
+      setImgReady(true)
+      drawFrame()
+    }
+  }, [imgSrc, drawFrame])
+
+  // Load Video source
+  useEffect(() => {
+    const vid = videoRef.current
+    if (!vid) return
+    if (!vidSrc) {
+      vid.pause()
+      vid.removeAttribute('src')
+      vid.removeAttribute('data-src')
+      setVidReady(false)
+      return
+    }
+    if (vid.getAttribute('data-src') !== vidSrc) {
+      setVidReady(false)
+      vid.setAttribute('data-src', vidSrc)
+      vid.src = vidSrc
+      vid.load()
+    }
+  }, [vidSrc])
+
+  // Load separated audio stems for overlay video clip
+  useEffect(() => {
+    const va = vocalsRef.current
+    const ba = bgRef.current
+    if (va) {
+      if (!vocalsSrc) {
+        va.pause()
+        va.removeAttribute('src')
+        va.removeAttribute('data-src')
+      } else if (va.getAttribute('data-src') !== vocalsSrc) {
+        va.setAttribute('data-src', vocalsSrc)
+        va.src = vocalsSrc
+        va.load()
+      }
+    }
+    if (ba) {
+      if (!bgSrc) {
+        ba.pause()
+        ba.removeAttribute('src')
+        ba.removeAttribute('data-src')
+      } else if (ba.getAttribute('data-src') !== bgSrc) {
+        ba.setAttribute('data-src', bgSrc)
+        ba.src = bgSrc
+        ba.load()
+      }
+    }
+  }, [vocalsSrc, bgSrc])
+
+  // Audio volume, stems, fade_in/out, mute_on_speedup & playbackRate
+  useEffect(() => {
+    const vid = videoRef.current
+    const va = vocalsRef.current
+    const ba = bgRef.current
+    if (!vid) return
+
+    if (!hit || isImg || !asset) {
+      vid.muted = true
+      if (va) va.volume = 0
+      if (ba) ba.volume = 0
+      return
+    }
+
+    const absShuttle = Math.max(0.25, Math.min(8, Math.abs(shuttleSpeed || 1)))
+    const effRate = Math.min(8, Math.max(0.25, (hit.instantSpeed || hit.clip.speed || 1) * absShuttle))
+    try {
+      vid.playbackRate = effRate
+      if (va) va.playbackRate = effRate
+      if (ba) ba.playbackRate = effRate
+    } catch {
+      // ignore
+    }
+
+    let env = 1.0
+    const cDur = Math.max(0.05, clipDuration(hit.clip))
+    if (hit.clip.audio.fade_in > 0.01 && hit.clipLocalTime < hit.clip.audio.fade_in) {
+      env = Math.min(env, hit.clipLocalTime / hit.clip.audio.fade_in)
+    }
+    if (hit.clip.audio.fade_out > 0.01 && cDur - hit.clipLocalTime < hit.clip.audio.fade_out) {
+      env = Math.min(env, Math.max(0, (cDur - hit.clipLocalTime) / hit.clip.audio.fade_out))
+    }
+
+    const muteSpeed = Boolean(hit.clip.audio.mute_on_speedup && (hit.instantSpeed || hit.clip.speed || 1) >= 1.5)
+    const allowAudio =
+      Boolean(asset.has_audio) &&
+      (hit.clip.overlay_audio_enabled ?? true) &&
+      !mutedByTrack &&
+      !muteSpeed &&
+      shuttleSpeed > 0
+
+    if (!allowAudio) {
+      vid.muted = true
+      if (va) va.volume = 0
+      if (ba) ba.volume = 0
+    } else if (useStems && va && ba) {
+      vid.muted = true
+      let vVol = hit.clip.audio.vocals_volume
+      let bVol = hit.clip.audio.background_volume
+      if (hit.clip.audio.mode === 'vocals_only') bVol = 0
+      if (hit.clip.audio.mode === 'background_only') vVol = 0
+      va.volume = Math.max(0, Math.min(1, vVol * env * trackVolume * masterVolume))
+      ba.volume = Math.max(0, Math.min(1, bVol * env * trackVolume * masterVolume))
+    } else {
+      vid.muted = false
+      vid.volume = Math.max(0, Math.min(1, hit.clip.audio.vocals_volume * env * trackVolume * masterVolume))
+      if (va) va.volume = 0
+      if (ba) ba.volume = 0
+    }
+  }, [hit, isImg, asset, shuttleSpeed, mutedByTrack, trackVolume, masterVolume, useStems])
+
+  // Independent seek + play/pause sync (works identically whether V1 has a clip or is empty!)
+  useEffect(() => {
+    const vid = videoRef.current
+    const va = vocalsRef.current
+    const ba = bgRef.current
+    if (!vid) return
+
+    if (!hit || isImg || !vidSrc) {
+      vid.pause()
+      va?.pause()
+      ba?.pause()
+      if (!hit) rendererRef.current?.clear()
+      else drawFrame()
+      return
+    }
+
+    const forceSeek = !isPlaying || shuttleSpeed < 0
+    if (vid.readyState >= 1 && (forceSeek || Math.abs(vid.currentTime - hit.sourceTime) > 0.28)) {
       try {
-        v.currentTime = hit.sourceTime
+        vid.currentTime = hit.sourceTime
       } catch {
         // ignore
       }
     }
-    const wantAudio =
-      isPlaying &&
-      shuttleSpeed > 0 &&
-      asset.has_audio &&
-      (hit.clip.overlay_audio_enabled ?? true) &&
-      hit.clip.audio.vocals_volume > 0.01
-    v.muted = !wantAudio
-    if (wantAudio) v.volume = Math.max(0, Math.min(1, hit.clip.audio.vocals_volume))
-    v.playbackRate = Math.max(0.25, Math.min(8, hit.instantSpeed * Math.max(0.25, Math.abs(shuttleSpeed))))
-    if (isPlaying && shuttleSpeed > 0) v.play().catch(() => {})
-    else v.pause()
-  }, [isImg, hit.sourceTime, hit.instantSpeed, hit.clip.overlay_audio_enabled, hit.clip.audio.vocals_volume, asset.has_audio, isPlaying, shuttleSpeed])
+    if (useStems && va && ba && shuttleSpeed > 0) {
+      if (va.readyState >= 1 && (!isPlaying || Math.abs(va.currentTime - hit.sourceTime) > 0.25)) {
+        try {
+          va.currentTime = hit.sourceTime
+        } catch {
+          // ignore
+        }
+      }
+      if (ba.readyState >= 1 && (!isPlaying || Math.abs(ba.currentTime - hit.sourceTime) > 0.25)) {
+        try {
+          ba.currentTime = hit.sourceTime
+        } catch {
+          // ignore
+        }
+      }
+    }
 
-  if (!src) return null
-  const tx = (tr.pos_x || 0) * 50 + anim.txPct
-  const ty = (tr.pos_y || 0) * 50 + anim.tyPct
-  const sx = (tr.scale || 1) * anim.scale * (tr.flip_horizontal ? -1 : 1)
-  const sy = (tr.scale || 1) * anim.scale
-  const blend = hit.clip.transform.blend_mode || 'normal'
+    if (isPlaying && shuttleSpeed > 0) {
+      vid.play().catch(() => {})
+      if (useStems) {
+        va?.play().catch(() => {})
+        ba?.play().catch(() => {})
+      } else {
+        va?.pause()
+        ba?.pause()
+      }
+    } else {
+      vid.pause()
+      va?.pause()
+      ba?.pause()
+    }
+    drawFrame()
+  }, [
+    hit?.clip.id,
+    hit?.sourceTime,
+    isImg,
+    vidSrc,
+    vidReady,
+    imgReady,
+    isPlaying,
+    shuttleSpeed,
+    useStems,
+    drawFrame,
+  ])
+
+  // On-demand redraw when paused, and 60fps WebGL redraw loop when playing
+  useEffect(() => {
+    if (!hit) {
+      rendererRef.current?.clear()
+      return
+    }
+    if (!isPlaying) {
+      drawFrame()
+      return
+    }
+    let rafId = 0
+    const loop = () => {
+      drawFrame()
+      rafId = requestAnimationFrame(loop)
+    }
+    rafId = requestAnimationFrame(loop)
+    return () => cancelAnimationFrame(rafId)
+  }, [isPlaying, hit, mergedColor, globalLutBypass, splitCompare, splitPos, vidReady, imgReady, drawFrame])
+
+  const tr = hit ? evaluateClipTransform(hit.clip, hit.clipLocalTime) : null
+  const anim = hit
+    ? evaluateClipAnimation(hit.clip.animation, hit.clipLocalTime, clipDuration(hit.clip))
+    : { opacity: 1, scale: 1, txPct: 0, tyPct: 0, blurPx: 0 }
+  const scaleTotal = (tr?.scale ?? 1) * anim.scale
+  const sx = (tr?.flip_horizontal ? -1 : 1) * scaleTotal
+  const sy = scaleTotal
+  const tx = (tr?.pos_x ?? 0) * 50 + anim.txPct
+  const ty = (tr?.pos_y ?? 0) * 50 + anim.tyPct
+  const rot = tr?.rotation ?? 0
+  const op = (tr?.opacity ?? 1) * anim.opacity
+  const blend = (hit?.clip.transform.blend_mode || 'normal') as React.CSSProperties['mixBlendMode']
+  const fitMode = hit?.clip.transform.fit_mode || 'contain'
+  const showBlurBg = Boolean(hit && mediaSrcReady && fitMode === 'blur_bg' && asset)
+
   return (
-    <div
-      onMouseDown={onMouseDown}
-      style={{
-        zIndex,
-        opacity: (tr.opacity ?? 1) * anim.opacity,
-        mixBlendMode: blend as React.CSSProperties['mixBlendMode'],
-        filter: anim.blurPx > 0.2 ? `blur(${anim.blurPx.toFixed(1)}px)` : undefined,
-        transform: `translate(${tx}%, ${ty}%) scaleX(${sx}) scaleY(${sy}) rotate(${tr.rotation || 0}deg)`,
-      }}
-      className="absolute inset-0 flex items-center justify-center pointer-events-auto cursor-move"
-    >
-      {isImg ? (
-        <img
-          src={src}
-          alt={asset.name}
-          draggable={false}
-          crossOrigin="anonymous"
-          style={{ clipPath: cropToClipPath(hit.clip.transform.crop) }}
-          className={`max-w-full max-h-full object-contain rounded shadow-2xl ${
-            selected ? 'ring-2 ring-[#00D4DA]' : 'ring-1 ring-white/25'
-          }`}
-        />
-      ) : (
-        <video
-          ref={vRef}
-          playsInline
-          preload="auto"
-          crossOrigin="anonymous"
-          style={{ clipPath: cropToClipPath(hit.clip.transform.crop) }}
-          className={`max-w-full max-h-full object-contain rounded shadow-2xl ${
-            selected ? 'ring-2 ring-[#00D4DA]' : 'ring-1 ring-white/25'
-          }`}
+    <>
+      <video
+        ref={videoRef}
+        playsInline
+        preload="auto"
+        crossOrigin="anonymous"
+        onLoadedMetadata={() => {
+          const v = videoRef.current
+          const cur = latestRef.current
+          if (v && cur.hit) {
+            try {
+              v.currentTime = cur.hit.sourceTime
+            } catch {
+              // ignore
+            }
+          }
+        }}
+        onLoadedData={() => {
+          setVidReady(true)
+          drawFrame()
+          const cur = latestRef.current
+          if (cur.isPlaying && cur.shuttleSpeed > 0 && cur.hit && !cur.isImg) {
+            videoRef.current?.play().catch(() => {})
+          }
+        }}
+        onCanPlay={() => {
+          setVidReady(true)
+          drawFrame()
+          const cur = latestRef.current
+          if (cur.isPlaying && cur.shuttleSpeed > 0 && cur.hit && !cur.isImg) {
+            videoRef.current?.play().catch(() => {})
+          }
+        }}
+        onSeeked={() => drawFrame()}
+        className="fixed -left-[9999px] top-0 w-px h-px opacity-0 pointer-events-none"
+      />
+      <img
+        ref={imageRef}
+        alt=""
+        crossOrigin="anonymous"
+        onLoad={() => {
+          setImgReady(true)
+          drawFrame()
+        }}
+        onError={() => setImgReady(false)}
+        className="fixed -left-[9999px] top-0 w-px h-px opacity-0 pointer-events-none"
+      />
+      <audio ref={vocalsRef} preload="auto" crossOrigin="anonymous" className="hidden" />
+      <audio ref={bgRef} preload="auto" crossOrigin="anonymous" className="hidden" />
+
+      {showBlurBg && asset && (
+        <div
+          style={{
+            zIndex,
+            backgroundImage:
+              isImg && imgSrc
+                ? `url(${imgSrc})`
+                : asset.thumbnail_url
+                  ? `url(${resolveApiUrl(asset.thumbnail_url)})`
+                  : undefined,
+            backgroundSize: 'cover',
+            backgroundPosition: 'center',
+            filter: 'blur(26px) brightness(0.68)',
+            transform: 'scale(1.12)',
+          }}
+          className="absolute inset-0 pointer-events-none overflow-hidden"
         />
       )}
-    </div>
+
+      <div
+        onMouseDown={hit ? onMouseDown : undefined}
+        className={`absolute inset-0 flex items-center justify-center ${
+          hit && mediaSrcReady ? 'pointer-events-auto cursor-move' : 'pointer-events-none invisible'
+        }`}
+        style={{
+          zIndex,
+          opacity: hit && mediaSrcReady ? op : 0,
+          mixBlendMode: blend,
+          filter: anim.blurPx > 0.2 ? `blur(${anim.blurPx.toFixed(1)}px)` : undefined,
+          transform: `translate(${tx}%, ${ty}%) scaleX(${sx}) scaleY(${sy}) rotate(${rot}deg)`,
+        }}
+      >
+        <canvas
+          ref={canvasRef}
+          className={`w-full h-full ${fitMode === 'cover' ? 'object-cover' : 'object-contain'} rounded ${
+            selected
+              ? 'ring-2 ring-[#00D4DA] shadow-2xl'
+              : scaleTotal < 0.98
+                ? 'ring-1 ring-white/20 shadow-2xl'
+                : ''
+          }`}
+        />
+      </div>
+    </>
   )
 }
 
@@ -565,15 +966,6 @@ const MultiVoiceoverTrackItem: React.FC<{
   return <audio ref={aRef} preload="auto" crossOrigin="anonymous" className="hidden" />
 }
 
-async function fetchCachedLut(lutId: string): Promise<ParsedCubeLut> {
-  const cached = lutCache.get(lutId)
-  if (cached) return cached
-  const text = await api.getLutText(lutId)
-  const parsed = parseCubeLut(text)
-  lutCache.set(lutId, parsed)
-  return parsed
-}
-
 export const PreviewPlayer: React.FC = () => {
   const {
     project,
@@ -636,11 +1028,16 @@ export const PreviewPlayer: React.FC = () => {
   const videoRef = useRef<HTMLVideoElement>(null)
   const imageRef = useRef<HTMLImageElement>(null)
 
-  // V2 B-roll PiP refs
-  const v2CanvasRef = useRef<HTMLCanvasElement>(null)
-  const v2RendererRef = useRef<WebGLLutRenderer | null>(null)
-  const v2VideoRef = useRef<HTMLVideoElement>(null)
-  const v2ImageRef = useRef<HTMLImageElement>(null)
+  // Multi-track V2..V8 overlay canvas registry & ready flags (for cover export, scopes & transform handles!)
+  const overlayCanvasMapRef = useRef<Map<string, HTMLCanvasElement>>(new Map())
+  const [overlayReadyMap, setOverlayReadyMap] = useState<Record<string, boolean>>({})
+  const handleOverlayCanvasMount = useCallback((track: string, canvas: HTMLCanvasElement | null) => {
+    if (canvas) overlayCanvasMapRef.current.set(track, canvas)
+    else overlayCanvasMapRef.current.delete(track)
+  }, [])
+  const handleOverlayReadyChange = useCallback((track: string, ready: boolean) => {
+    setOverlayReadyMap((prev) => (prev[track] === ready ? prev : { ...prev, [track]: ready }))
+  }, [])
 
   // Audio refs + Web Audio API Real-Time Denoise / Voice Enhance / Gain (>100%) / Pan / Stereo VU Analyser
   const vocalsAudioRef = useRef<HTMLAudioElement>(null)
@@ -668,8 +1065,6 @@ export const PreviewPlayer: React.FC = () => {
   const [draggingSplit, setDraggingSplit] = useState(false)
   const [videoReady, setVideoReady] = useState(false)
   const [imageReady, setImageReady] = useState(false)
-  const [v2Ready, setV2Ready] = useState(false)
-  const [v2ImageReady, setV2ImageReady] = useState(false)
   const [barDrag, setBarDrag] = useState<null | 'in' | 'out' | 'scrub'>(null)
   const [vuLevel, setVuLevel] = useState<{ l: number; r: number }>({ l: 0, r: 0 })
 
@@ -728,9 +1123,10 @@ export const PreviewPlayer: React.FC = () => {
     [project],
   )
 
+  const v1Hidden = Boolean(trackHidden['V1'])
   const activeHit = useMemo(
-    () => (project ? findActiveV1AtTime(project.clips, effectiveTime) : null),
-    [project, effectiveTime],
+    () => (project && !v1Hidden ? findActiveV1AtTime(project.clips, effectiveTime) : null),
+    [project, effectiveTime, v1Hidden],
   )
   const activeClip = previewMode === 'timeline' ? activeHit?.clip ?? null : null
 
@@ -741,16 +1137,21 @@ export const PreviewPlayer: React.FC = () => {
     )
   }, [project, previewMode, effectiveTime, trackHidden, trackMuted.V2])
 
-  const activeV2Hit = activeOverlayHits[0] ?? null
-  const extraOverlayHits = useMemo(() => activeOverlayHits.slice(1), [activeOverlayHits])
-  const activeV2Clip = activeV2Hit?.clip ?? null
-  const activeV2Asset = useMemo(
-    () =>
-      project && activeV2Clip
-        ? project.assets.find((a) => a.id === activeV2Clip.asset_id) ?? null
-        : null,
-    [project, activeV2Clip],
-  )
+  const activeOverlayByTrack = useMemo(() => {
+    const m = new Map<string, ActiveClipHit>()
+    for (const h of activeOverlayHits) m.set(h.clip.track, h)
+    return m
+  }, [activeOverlayHits])
+
+  // Keep one persistent WebGL layer mounted per used V2..V8 track so cuts never recreate WebGL contexts
+  const usedOverlayTracks = useMemo(() => {
+    if (!project || previewMode !== 'timeline') return [] as string[]
+    const set = new Set<string>()
+    for (const c of project.clips) {
+      if (c.track !== 'V1' && !c.disabled) set.add(c.track)
+    }
+    return Array.from(set).sort((a, b) => videoTrackRank(a) - videoTrackRank(b))
+  }, [project, previewMode])
 
   const activeAdjustment = useMemo(
     () =>
@@ -898,8 +1299,10 @@ export const PreviewPlayer: React.FC = () => {
         )
       }
     } else {
-      const hit = findActiveV1AtTime(proj.clips, curT)
-      if (hit) {
+      const hit = !st.trackHidden['V1'] ? findActiveV1AtTime(proj.clips, curT) : null
+      if (!hit) {
+        renderer.clear()
+      } else {
         const v1Asset = proj.assets.find((a) => a.id === hit.clip.asset_id)
         const isImg = v1Asset?.media_type === 'image'
         const mediaEl: HTMLVideoElement | HTMLImageElement | null = isImg ? img : vid
@@ -923,56 +1326,18 @@ export const PreviewPlayer: React.FC = () => {
         }
       }
     }
-
-    // Also render primary overlay canvas (V2..V8 bottom overlay) with full WebGL LUT + Crop + Mask + Chroma Key + AI Alpha!
-    const v2Vid = v2VideoRef.current
-    const v2Img = v2ImageRef.current
-    const v2Ren = v2RendererRef.current
-    if (st.previewMode === 'timeline' && v2Ren) {
-      const ovHits = findActiveVideoOverlaysAtTime(proj.clips, curT).filter(
-        (h) => !st.trackHidden[h.clip.track] && !(h.clip.track === 'V2' && st.trackMuted.V2),
-      )
-      const v2Hit = ovHits[0]
-      if (v2Hit) {
-        const v2Asset = proj.assets.find((a) => a.id === v2Hit.clip.asset_id)
-        const isV2Img = v2Asset?.media_type === 'image'
-        const v2MediaEl: HTMLVideoElement | HTMLImageElement | null = isV2Img ? v2Img : v2Vid
-        const v2Ok = isV2Img
-          ? Boolean(v2Img && v2Img.complete && v2Img.naturalWidth > 0)
-          : Boolean(v2Vid && v2Vid.readyState >= 2 && v2Vid.videoWidth > 0)
-        if (v2MediaEl && v2Ok) {
-          const adj = !st.trackHidden['ADJ'] ? findActiveAdjustmentAtTime(proj, curT) : null
-          v2Ren.renderFrame(
-            v2MediaEl,
-            mergeAdjustmentColor(v2Hit.clip.color, adj?.color),
-            st.globalLutBypass,
-            false,
-            0.5,
-            v2Hit.clip.mask,
-            v2Hit.clip.chroma_key,
-            Boolean(v2Asset?.alpha_packed),
-            v2Hit.clip.transform.crop,
-          )
-        }
-      }
-    }
   }, [])
 
-  // Permanently mounted WebGL LUT renderers for V1 and V2
+  // Permanently mounted WebGL LUT renderer for V1
   useEffect(() => {
     if (canvasRef.current) {
       rendererRef.current = new WebGLLutRenderer(canvasRef.current)
       registerPreviewCanvas(canvasRef.current)
     }
-    if (v2CanvasRef.current) {
-      v2RendererRef.current = new WebGLLutRenderer(v2CanvasRef.current)
-    }
     return () => {
       registerPreviewCanvas(null)
       rendererRef.current?.dispose()
       rendererRef.current = null
-      v2RendererRef.current?.dispose()
-      v2RendererRef.current = null
     }
   }, [])
 
@@ -997,28 +1362,7 @@ export const PreviewPlayer: React.FC = () => {
     }
   }, [activeLutId, drawCurrentFrame])
 
-  // Load V2 LUT
-  const activeV2LutId = activeV2Clip?.color.lut_id ?? null
-  useEffect(() => {
-    let cancelled = false
-    if (!activeV2LutId) {
-      v2RendererRef.current?.setLut(null, null)
-      return
-    }
-    fetchCachedLut(activeV2LutId)
-      .then((parsed) => {
-        if (cancelled) return
-        v2RendererRef.current?.setLut(activeV2LutId, parsed)
-        drawCurrentFrame()
-      })
-      .catch(() => {})
-    return () => {
-      cancelled = true
-    }
-  }, [activeV2LutId, drawCurrentFrame])
-
   const isActiveImage = activeAsset?.media_type === 'image'
-  const isV2Image = activeV2Asset?.media_type === 'image'
   const imageSrc = isActiveImage
     ? resolveApiUrl(
         activeAsset?.image_url ||
@@ -1026,18 +1370,9 @@ export const PreviewPlayer: React.FC = () => {
           activeAsset?.thumbnail_url,
       )
     : ''
-  const v2ImageSrc = isV2Image
-    ? resolveApiUrl(
-        activeV2Asset?.image_url ||
-          (project && activeV2Asset ? `/api/projects/${project.id}/assets/${activeV2Asset.id}/image` : null) ||
-          activeV2Asset?.thumbnail_url,
-      )
-    : ''
   const proxySrc = isActiveImage ? '' : resolveApiUrl(activeAsset?.proxy_url)
-  const v2ProxySrc = isV2Image ? '' : resolveApiUrl(activeV2Asset?.proxy_url)
   const mediaSrcReady = isActiveImage ? Boolean(imageSrc) : Boolean(proxySrc)
   const frameReady = isActiveImage ? imageReady : videoReady
-  const v2MediaSrcReady = isV2Image ? Boolean(v2ImageSrc) : Boolean(v2ProxySrc)
   const vocalsSrc = resolveApiUrl(activeAsset?.vocals_url)
   const bgSrc = resolveApiUrl(activeAsset?.background_url)
 
@@ -1074,29 +1409,6 @@ export const PreviewPlayer: React.FC = () => {
   }, [imageSrc, drawCurrentFrame])
 
   useEffect(() => {
-    const v2Img = v2ImageRef.current
-    if (!v2Img) return
-    if (!v2ImageSrc) {
-      v2Img.removeAttribute('src')
-      v2Img.removeAttribute('data-src')
-      setV2ImageReady(false)
-      return
-    }
-    if (v2Img.getAttribute('data-src') !== v2ImageSrc) {
-      setV2ImageReady(false)
-      v2Img.setAttribute('data-src', v2ImageSrc)
-      v2Img.src = v2ImageSrc
-      if (v2Img.complete && v2Img.naturalWidth > 0) {
-        setV2ImageReady(true)
-        drawCurrentFrame()
-      }
-    } else if (v2Img.complete && v2Img.naturalWidth > 0) {
-      setV2ImageReady(true)
-      drawCurrentFrame()
-    }
-  }, [v2ImageSrc, drawCurrentFrame])
-
-  useEffect(() => {
     const vid = videoRef.current
     if (!vid) return
     if (!proxySrc) {
@@ -1113,24 +1425,6 @@ export const PreviewPlayer: React.FC = () => {
       vid.load()
     }
   }, [proxySrc])
-
-  useEffect(() => {
-    const v2 = v2VideoRef.current
-    if (!v2) return
-    if (!v2ProxySrc) {
-      v2.pause()
-      v2.removeAttribute('src')
-      v2.removeAttribute('data-src')
-      setV2Ready(false)
-      return
-    }
-    if (v2.getAttribute('data-src') !== v2ProxySrc) {
-      setV2Ready(false)
-      v2.setAttribute('data-src', v2ProxySrc)
-      v2.src = v2ProxySrc
-      v2.load()
-    }
-  }, [v2ProxySrc])
 
   useEffect(() => {
     const va = vocalsAudioRef.current
@@ -1176,10 +1470,6 @@ export const PreviewPlayer: React.FC = () => {
       vid.playbackRate = effRate
       if (va) va.playbackRate = effRate
       if (ba) ba.playbackRate = effRate
-      if (v2VideoRef.current && activeV2Clip) {
-        const v2Spd = activeV2Hit?.instantSpeed ?? activeV2Clip.speed ?? 1
-        v2VideoRef.current.playbackRate = Math.min(8, Math.max(0.25, v2Spd * absShuttle))
-      }
     } catch {
       // ignore
     }
@@ -1378,31 +1668,10 @@ export const PreviewPlayer: React.FC = () => {
       if (va) va.volume = 0
       if (ba) ba.volume = 0
     }
-
-    // V2 Overlay Embedded Audio Playback (overlay_audio_enabled)
-    const v2El = v2VideoRef.current
-    if (v2El) {
-      const wantV2Audio =
-        previewMode === 'timeline' &&
-        Boolean(activeV2Clip) &&
-        Boolean(activeV2Asset?.has_audio) &&
-        (activeV2Clip?.overlay_audio_enabled ?? true) &&
-        (activeV2Clip?.audio.vocals_volume ?? 1) > 0.01 &&
-        !trackHidden[activeV2Clip?.track || 'V2'] &&
-        !(anySolo && !trackSolo[activeV2Clip?.track || 'V2']) &&
-        shuttleSpeed > 0
-      v2El.muted = !wantV2Audio
-      if (wantV2Audio && activeV2Clip) {
-        v2El.volume = Math.max(0, Math.min(1, activeV2Clip.audio.vocals_volume * masterVol))
-      }
-    }
   }, [
     previewMode,
     activeClip,
     activeHit,
-    activeV2Clip,
-    activeV2Hit,
-    activeV2Asset,
     shuttleSpeed,
     useStems,
     trackMuted,
@@ -1419,13 +1688,15 @@ export const PreviewPlayer: React.FC = () => {
   const targetSourceTime =
     previewMode === 'source' ? sourcePlayhead : activeHit ? activeHit.sourceTime : 0
 
-  // Sync V1, V2, and dual stem audio seeking
+  // Sync V1 and dual stem audio seeking
   useEffect(() => {
     const vid = videoRef.current
-    const v2 = v2VideoRef.current
     const va = vocalsAudioRef.current
     const ba = bgAudioRef.current
-    if (!vid || !activeAsset) return
+    if (!vid || !activeAsset) {
+      drawCurrentFrame()
+      return
+    }
 
     const forceSeek = !isPlaying || shuttleSpeed < 0 || barDrag !== null
     if (!isActiveImage && vid.readyState >= 1 && (forceSeek || Math.abs(vid.currentTime - targetSourceTime) > 0.28)) {
@@ -1433,15 +1704,6 @@ export const PreviewPlayer: React.FC = () => {
         vid.currentTime = targetSourceTime
       } catch {
         // ignore
-      }
-    }
-    if (v2 && activeV2Hit && !isV2Image && v2.readyState >= 1) {
-      if (forceSeek || Math.abs(v2.currentTime - activeV2Hit.sourceTime) > 0.28) {
-        try {
-          v2.currentTime = activeV2Hit.sourceTime
-        } catch {
-          // ignore
-        }
       }
     }
     if (useStems && va && ba && shuttleSpeed > 0) {
@@ -1458,8 +1720,6 @@ export const PreviewPlayer: React.FC = () => {
   }, [
     activeAsset?.id,
     activeHit?.clip.id,
-    activeV2Hit?.clip.id,
-    activeV2Hit?.sourceTime,
     targetSourceTime,
     isPlaying,
     shuttleSpeed,
@@ -1468,25 +1728,19 @@ export const PreviewPlayer: React.FC = () => {
     playhead,
     videoReady,
     imageReady,
-    v2Ready,
-    v2ImageReady,
     isActiveImage,
-    isV2Image,
     drawCurrentFrame,
   ])
 
-  // Play / Pause HTML media elements
+  // Play / Pause V1 HTML media elements (V2..V8 tracks play independently in OverlayVideoTrackLayer!)
   useEffect(() => {
     const vid = videoRef.current
-    const v2 = v2VideoRef.current
     const va = vocalsAudioRef.current
     const ba = bgAudioRef.current
 
-    if (isPlaying && shuttleSpeed > 0 && activeAsset) {
+    if (isPlaying && shuttleSpeed > 0 && activeAsset && !v1Hidden) {
       if (!isActiveImage) vid?.play().catch(() => {})
       else vid?.pause()
-      if (activeV2Hit && v2ProxySrc && !isV2Image) v2?.play().catch(() => {})
-      else v2?.pause()
       if (useStems) {
         va?.play().catch(() => {})
         ba?.play().catch(() => {})
@@ -1496,7 +1750,6 @@ export const PreviewPlayer: React.FC = () => {
       }
     } else {
       vid?.pause()
-      v2?.pause()
       va?.pause()
       ba?.pause()
     }
@@ -1505,12 +1758,10 @@ export const PreviewPlayer: React.FC = () => {
     shuttleSpeed,
     activeAsset?.id,
     activeHit?.clip.id,
-    activeV2Hit?.clip.id,
-    v2ProxySrc,
+    v1Hidden,
     useStems,
     videoReady,
     isActiveImage,
-    isV2Image,
   ])
 
   // On-demand WebGL redraw when PAUSED (0% idle GPU usage!)
@@ -1532,8 +1783,6 @@ export const PreviewPlayer: React.FC = () => {
     trackMuted,
     videoReady,
     imageReady,
-    v2Ready,
-    v2ImageReady,
     drawCurrentFrame,
   ])
 
@@ -1716,15 +1965,71 @@ export const PreviewPlayer: React.FC = () => {
     }
   }, [itemDrag, updateStickerClip, updateTextOverlay])
 
-  // Preview Filmstrip Range Trimmer Bar drag logic
+  // Decide which visible clip is interactively controlled on canvas across ALL tracks (V1..V8)!
+  const interactiveHit = useMemo(() => {
+    if (previewMode !== 'timeline') return null
+    if (selectedClipId) {
+      const selOv = activeOverlayHits.find((h) => h.clip.id === selectedClipId)
+      if (selOv) return selOv
+      if (activeHit && activeHit.clip.id === selectedClipId) return activeHit
+    }
+    return activeOverlayHits.length > 0 ? activeOverlayHits[activeOverlayHits.length - 1] : activeHit
+  }, [previewMode, selectedClipId, activeOverlayHits, activeHit])
+  const interactiveClip = interactiveHit?.clip ?? null
+
+  const trimTargetClip = previewMode === 'timeline' ? interactiveClip : null
+  const trimTargetAsset = useMemo(() => {
+    if (!project) return null
+    if (previewMode === 'source') return activeAsset
+    return trimTargetClip ? project.assets.find((a) => a.id === trimTargetClip.asset_id) ?? null : null
+  }, [project, previewMode, activeAsset, trimTargetClip])
+
+  const focusedColor: ColorSettings = useMemo(() => {
+    if (previewMode === 'timeline' && interactiveClip) {
+      return mergeAdjustmentColor(interactiveClip.color, activeAdjustment?.color)
+    }
+    return activeColor
+  }, [previewMode, interactiveClip, activeAdjustment, activeColor])
+
+  const hasAnyVisibleClip =
+    previewMode === 'source'
+      ? Boolean(activeAsset)
+      : Boolean((activeAsset && !v1Hidden) || activeOverlayHits.length > 0)
+
+  const interactiveFrameReady = useMemo(() => {
+    if (previewMode === 'source') return frameReady
+    if (!interactiveClip) return false
+    if (interactiveClip.track === 'V1') return frameReady
+    return Boolean(overlayReadyMap[interactiveClip.track])
+  }, [previewMode, interactiveClip, frameReady, overlayReadyMap])
+
+  const anyVisibleFrameReady = useMemo(() => {
+    if (previewMode === 'source') return frameReady
+    if (activeAsset && !v1Hidden && frameReady) return true
+    return activeOverlayHits.some((h) => Boolean(overlayReadyMap[h.clip.track]))
+  }, [previewMode, activeAsset, v1Hidden, frameReady, activeOverlayHits, overlayReadyMap])
+
+  // Keep ColorScopesCanvas bound to the focused visible canvas (V1 OR V2..V8 when V1 is empty/unselected!)
+  useEffect(() => {
+    if (previewMode === 'timeline' && interactiveClip && interactiveClip.track !== 'V1') {
+      const ovC = overlayCanvasMapRef.current.get(interactiveClip.track)
+      if (ovC) {
+        registerPreviewCanvas(ovC)
+        return
+      }
+    }
+    if (canvasRef.current) registerPreviewCanvas(canvasRef.current)
+  }, [previewMode, interactiveClip?.id, interactiveClip?.track, overlayReadyMap])
+
+  // Preview Filmstrip Range Trimmer Bar drag logic (works across V1 AND V2..V8!)
   useEffect(() => {
     if (!barDrag) return
     const onMove = (e: MouseEvent) => {
       const el = trimBarRef.current
-      if (!el || !activeAsset || activeAsset.duration <= 0) return
+      if (!el || !trimTargetAsset || trimTargetAsset.duration <= 0) return
       const rect = el.getBoundingClientRect()
       const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)))
-      const srcSec = ratio * activeAsset.duration
+      const srcSec = ratio * trimTargetAsset.duration
       const st = useEditorStore.getState()
 
       if (st.previewMode === 'source') {
@@ -1737,15 +2042,15 @@ export const PreviewPlayer: React.FC = () => {
         } else {
           st.setSourcePlayhead(srcSec)
         }
-      } else if (activeClip) {
-        const curClip = st.project?.clips.find((c) => c.id === activeClip.id)
+      } else if (trimTargetClip) {
+        const curClip = st.project?.clips.find((c) => c.id === trimTargetClip.id)
         if (!curClip) return
         if (barDrag === 'in') {
           const nextStart = Math.max(0, Math.min(srcSec, curClip.source_end - 0.1))
           st.trimClip(curClip.id, nextStart, curClip.source_end, true)
           st.setPlayhead(curClip.timeline_start)
         } else if (barDrag === 'out') {
-          const nextEnd = Math.min(activeAsset.duration, Math.max(srcSec, curClip.source_start + 0.1))
+          const nextEnd = Math.min(trimTargetAsset.duration, Math.max(srcSec, curClip.source_start + 0.1))
           st.trimClip(curClip.id, curClip.source_start, nextEnd, true)
           const newDur = (nextEnd - curClip.source_start) / Math.max(curClip.speed, 0.05)
           st.setPlayhead(curClip.timeline_start + Math.max(0, newDur - 0.02))
@@ -1763,23 +2068,13 @@ export const PreviewPlayer: React.FC = () => {
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
     }
-  }, [barDrag, activeAsset, activeClip])
+  }, [barDrag, trimTargetAsset, trimTargetClip])
 
   const handleStagePointer = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!draggingSplit || !stageRef.current) return
     const rect = stageRef.current.getBoundingClientRect()
     setSplitPos((e.clientX - rect.left) / Math.max(1, rect.width))
   }
-
-  // Decide which visible clip is interactively controlled on canvas (prefer V2 if selected & visible!)
-  const interactiveClip =
-    previewMode === 'timeline'
-      ? activeV2Clip && selectedClipId === activeV2Clip.id
-        ? activeV2Clip
-        : activeClip && selectedClipId === activeClip.id
-          ? activeClip
-          : activeV2Clip ?? activeClip
-      : null
 
   const startCanvasMove = (e: React.MouseEvent, clip = interactiveClip) => {
     if (!clip || draggingSplit || splitCompare) return
@@ -1846,26 +2141,29 @@ export const PreviewPlayer: React.FC = () => {
         ? 'aspect-[4/3] max-h-full max-w-full'
         : 'aspect-video w-full max-w-full max-h-full'
 
+  const focusedClipForBadges = interactiveClip ?? activeClip
   const audioModeBadge =
-    activeClip?.audio.mode === 'vocals_only'
+    focusedClipForBadges?.audio.mode === 'vocals_only'
       ? { text: '仅保留人声', cls: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40' }
-      : activeClip?.audio.mode === 'background_only'
+      : focusedClipForBadges?.audio.mode === 'background_only'
         ? { text: '仅保留背景', cls: 'bg-amber-500/20 text-amber-300 border-amber-500/40' }
-        : activeClip?.audio.mode === 'custom'
+        : focusedClipForBadges?.audio.mode === 'custom'
           ? {
-              text: `人声${Math.round(activeClip.audio.vocals_volume * 100)}% · 背景${Math.round(activeClip.audio.background_volume * 100)}%`,
+              text: `人声${Math.round(focusedClipForBadges.audio.vocals_volume * 100)}% · 背景${Math.round(focusedClipForBadges.audio.background_volume * 100)}%`,
               cls: 'bg-violet-500/20 text-violet-300 border-violet-500/40',
             }
           : { text: '原声', cls: 'bg-zinc-800 text-zinc-300 border-zinc-700' }
 
-  const assetDur = Math.max(0.1, activeAsset?.duration || 1)
-  const rangeStart = previewMode === 'source' ? sourceIn : activeClip?.source_start ?? 0
-  const rangeEnd = previewMode === 'source' ? sourceOut : activeClip?.source_end ?? assetDur
+  const assetDur = Math.max(0.1, trimTargetAsset?.duration || 1)
+  const rangeStart = previewMode === 'source' ? sourceIn : trimTargetClip?.source_start ?? 0
+  const rangeEnd = previewMode === 'source' ? sourceOut : trimTargetClip?.source_end ?? assetDur
+  const trimCurSourceTime =
+    previewMode === 'source' ? sourcePlayhead : interactiveHit ? interactiveHit.sourceTime : targetSourceTime
   const startPct = Math.max(0, Math.min(100, (rangeStart / assetDur) * 100))
   const endPct = Math.max(startPct, Math.min(100, (rangeEnd / assetDur) * 100))
-  const curPct = Math.max(0, Math.min(100, (targetSourceTime / assetDur) * 100))
+  const curPct = Math.max(0, Math.min(100, (trimCurSourceTime / assetDur) * 100))
 
-  // Evaluate live keyframed transforms + In/Out Animations for V1 and V2
+  // Evaluate live keyframed transforms + In/Out Animations for V1
   const v1Eff = activeClip && activeHit ? evaluateClipTransform(activeClip, activeHit.clipLocalTime) : null
   const v1Anim = activeClip && activeHit ? evaluateClipAnimation(activeClip.animation, activeHit.clipLocalTime, clipDuration(activeClip)) : { opacity: 1, scale: 1, txPct: 0, tyPct: 0, blurPx: 0 }
   const shakeEf = activeEffects.find((e) => e.effect_type === 'shake')
@@ -1881,23 +2179,12 @@ export const PreviewPlayer: React.FC = () => {
   const v1Op = (v1Eff?.opacity ?? 1) * transitionVisual.opacity * v1Anim.opacity
   const v1ClipPath = transitionVisual.clipPath
 
-  const v2Eff = activeV2Clip && activeV2Hit ? evaluateClipTransform(activeV2Clip, activeV2Hit.clipLocalTime) : null
-  const v2Anim = activeV2Clip && activeV2Hit ? evaluateClipAnimation(activeV2Clip.animation, activeV2Hit.clipLocalTime, clipDuration(activeV2Clip)) : { opacity: 1, scale: 1, txPct: 0, tyPct: 0, blurPx: 0 }
-  const v2ScaleTotal = (v2Eff?.scale ?? 0.52) * v2Anim.scale
-  const v2FlipX = (v2Eff?.flip_horizontal ? -1 : 1) * v2ScaleTotal
-  const v2ScaleY = v2ScaleTotal
-  const v2Tx = (v2Eff?.pos_x ?? 0) * 50 + v2Anim.txPct
-  const v2Ty = (v2Eff?.pos_y ?? 0) * 50 + v2Anim.tyPct
-  const v2Rot = v2Eff?.rotation ?? 0
-  const v2Op = (v2Eff?.opacity ?? 1) * v2Anim.opacity
-  const v2Blend = (activeV2Clip?.transform.blend_mode || 'normal') as React.CSSProperties['mixBlendMode']
-
   const isTransformModified =
     interactiveClip &&
     (Math.abs(interactiveClip.transform.pos_x) > 0.01 ||
       Math.abs(interactiveClip.transform.pos_y) > 0.01 ||
       Math.abs(interactiveClip.transform.rotation || 0) > 0.5 ||
-      Math.abs(interactiveClip.transform.scale - (interactiveClip.track !== 'V1' ? 0.52 : 1)) > 0.02)
+      Math.abs(interactiveClip.transform.scale - 1) > 0.02)
 
   return (
     <section
@@ -1934,15 +2221,15 @@ export const PreviewPlayer: React.FC = () => {
             </button>
           </div>
 
-          {previewMode === 'timeline' && activeClip && (
+          {previewMode === 'timeline' && focusedClipForBadges && (
             <span className={`px-1.5 py-0.5 rounded border text-[10px] ${audioModeBadge.cls}`}>
               {audioModeBadge.text}
             </span>
           )}
 
-          {activeColor.lut_id && activeColor.lut_enabled && !globalLutBypass && (
+          {focusedColor.lut_id && focusedColor.lut_enabled && !globalLutBypass && (
             <span className="hidden md:inline-block px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[10px] truncate max-w-[140px]">
-              LUT: {activeColor.lut_id.replace('.cube', '').replace('Builtin_', '')}
+              LUT: {focusedColor.lut_id.replace('.cube', '').replace('Builtin_', '')}
             </span>
           )}
         </div>
@@ -1955,7 +2242,7 @@ export const PreviewPlayer: React.FC = () => {
                   pos_x: 0,
                   pos_y: 0,
                   rotation: 0,
-                  scale: interactiveClip.track !== 'V1' ? 0.52 : 1,
+                  scale: 1,
                 })
               }
               className="flex items-center gap-1 px-1.5 py-1 rounded bg-[#1A1C21] border border-[#2A2D35] text-zinc-400 hover:text-white text-[10px]"
@@ -1970,7 +2257,7 @@ export const PreviewPlayer: React.FC = () => {
             <button
               onClick={() => openCropModal(interactiveClip.id)}
               className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] border transition ${
-                isActiveImage ||
+                trimTargetAsset?.media_type === 'image' ||
                 (interactiveClip.transform.crop &&
                   (interactiveClip.transform.crop.top > 0.001 ||
                     interactiveClip.transform.crop.bottom > 0.001 ||
@@ -1990,12 +2277,12 @@ export const PreviewPlayer: React.FC = () => {
             onClick={() => {
               drawCurrentFrame()
               const c = canvasRef.current
-              if (!c || !activeAsset) {
-                showToast('请先在预览器加载视频画面再制作封面', 'info')
+              if (!hasAnyVisibleClip) {
+                showToast('请先在预览器加载视频或图片画面再制作封面', 'info')
                 return
               }
               try {
-                // Full-stage composite capture (aspect ratio + V1 transform + V2 + cinema bars)
+                // Full-stage multi-track composite capture (aspect ratio + V1 + ALL V2..V8 overlays + cinema bars)
                 const ar = project?.aspect_ratio || '16:9'
                 const outW = ar === '9:16' ? 1080 : ar === '4:3' ? 1440 : 1920
                 const outH = ar === '9:16' ? 1920 : 1080
@@ -2004,7 +2291,7 @@ export const PreviewPlayer: React.FC = () => {
                 comp.height = outH
                 const ctx = comp.getContext('2d')
                 if (!ctx) {
-                  openCoverMaker(c.toDataURL('image/png'))
+                  if (c) openCoverMaker(c.toDataURL('image/png'))
                   return
                 }
                 ctx.fillStyle = '#000000'
@@ -2037,17 +2324,32 @@ export const PreviewPlayer: React.FC = () => {
                   ctx.restore()
                 }
 
-                if (activeClip?.transform.fit_mode === 'blur_bg') {
-                  ctx.save()
-                  ctx.filter = 'blur(26px) brightness(0.75)'
-                  drawLayer(c, 'cover', 0, 0, 1.08, 1.08, 0, 1)
-                  ctx.restore()
+                if (c && activeAsset && !v1Hidden && c.width > 0 && c.height > 0) {
+                  if (activeClip?.transform.fit_mode === 'blur_bg') {
+                    ctx.save()
+                    ctx.filter = 'blur(26px) brightness(0.75)'
+                    drawLayer(c, 'cover', 0, 0, 1.08, 1.08, 0, 1)
+                    ctx.restore()
+                  }
+                  drawLayer(c, activeClip?.transform.fit_mode || 'contain', v1Tx, v1Ty, v1FlipX, v1ScaleY, v1Rot, v1Op)
                 }
-                drawLayer(c, activeClip?.transform.fit_mode || 'contain', v1Tx, v1Ty, v1FlipX, v1ScaleY, v1Rot, v1Op)
 
-                const v2c = v2CanvasRef.current
-                if (activeV2Clip && v2c && v2c.width > 0 && v2c.height > 0) {
-                  drawLayer(v2c, 'contain', v2Tx, v2Ty, v2FlipX, v2ScaleY, v2Rot, v2Op)
+                for (const ovHit of activeOverlayHits) {
+                  const ovC = overlayCanvasMapRef.current.get(ovHit.clip.track)
+                  if (!ovC || ovC.width <= 0 || ovC.height <= 0) continue
+                  const ovEff = evaluateClipTransform(ovHit.clip, ovHit.clipLocalTime)
+                  const ovAn = evaluateClipAnimation(ovHit.clip.animation, ovHit.clipLocalTime, clipDuration(ovHit.clip))
+                  const ovSc = (ovEff.scale ?? 1) * ovAn.scale
+                  drawLayer(
+                    ovC,
+                    ovHit.clip.transform.fit_mode || 'contain',
+                    (ovEff.pos_x ?? 0) * 50 + ovAn.txPct,
+                    (ovEff.pos_y ?? 0) * 50 + ovAn.tyPct,
+                    (ovEff.flip_horizontal ? -1 : 1) * ovSc,
+                    ovSc,
+                    ovEff.rotation ?? 0,
+                    (ovEff.opacity ?? 1) * ovAn.opacity,
+                  )
                 }
 
                 for (const ef of activeEffects) {
@@ -2116,13 +2418,14 @@ export const PreviewPlayer: React.FC = () => {
               updateClipTransform(interactiveClip.id, {
                 pos_x: 0,
                 pos_y: 0,
-                scale: interactiveClip.track === 'V2' ? 0.42 : 1,
+                rotation: 0,
+                scale: 1,
               })
             }
           }}
           className={`relative bg-black rounded-md overflow-hidden shadow-2xl ring-1 ring-[#262930] flex items-center justify-center ${aspectCls}`}
         >
-          {/* Off-screen Media Elements */}
+          {/* Off-screen V1 Media Elements */}
           <video
             ref={videoRef}
             playsInline
@@ -2141,24 +2444,20 @@ export const PreviewPlayer: React.FC = () => {
             onLoadedData={() => {
               setVideoReady(true)
               drawCurrentFrame()
+              const st = useEditorStore.getState()
+              if (st.isPlaying && st.shuttleSpeed > 0 && !st.trackHidden['V1']) {
+                videoRef.current?.play().catch(() => {})
+              }
             }}
             onSeeked={() => drawCurrentFrame()}
             onCanPlay={() => {
               setVideoReady(true)
               drawCurrentFrame()
+              const st = useEditorStore.getState()
+              if (st.isPlaying && st.shuttleSpeed > 0 && !st.trackHidden['V1']) {
+                videoRef.current?.play().catch(() => {})
+              }
             }}
-            className="fixed -left-[9999px] top-0 w-px h-px opacity-0 pointer-events-none"
-          />
-          <video
-            ref={v2VideoRef}
-            playsInline
-            preload="auto"
-            crossOrigin="anonymous"
-            onLoadedData={() => {
-              setV2Ready(true)
-              drawCurrentFrame()
-            }}
-            onSeeked={() => drawCurrentFrame()}
             className="fixed -left-[9999px] top-0 w-px h-px opacity-0 pointer-events-none"
           />
           <img
@@ -2170,17 +2469,6 @@ export const PreviewPlayer: React.FC = () => {
               drawCurrentFrame()
             }}
             onError={() => setImageReady(false)}
-            className="fixed -left-[9999px] top-0 w-px h-px opacity-0 pointer-events-none"
-          />
-          <img
-            ref={v2ImageRef}
-            alt=""
-            crossOrigin="anonymous"
-            onLoad={() => {
-              setV2ImageReady(true)
-              drawCurrentFrame()
-            }}
-            onError={() => setV2ImageReady(false)}
             className="fixed -left-[9999px] top-0 w-px h-px opacity-0 pointer-events-none"
           />
           <audio ref={vocalsAudioRef} preload="auto" crossOrigin="anonymous" className="hidden" />
@@ -2237,7 +2525,7 @@ export const PreviewPlayer: React.FC = () => {
             })}
 
           {/* Blur-BG Backdrop when fit_mode === 'blur_bg' */}
-          {previewMode === 'timeline' && activeClip?.transform.fit_mode === 'blur_bg' && activeAsset && (
+          {previewMode === 'timeline' && !v1Hidden && activeClip?.transform.fit_mode === 'blur_bg' && activeAsset && (
             <div
               className="absolute inset-0 pointer-events-none overflow-hidden"
               style={{
@@ -2258,10 +2546,10 @@ export const PreviewPlayer: React.FC = () => {
           {/* V1 Main WebGL Canvas (draggable in select mode, with WebGL crop + animation!) */}
           <canvas
             ref={canvasRef}
-            onMouseDown={(e) => activeClip && startCanvasMove(e, activeClip)}
+            onMouseDown={(e) => activeClip && !v1Hidden && startCanvasMove(e, activeClip)}
             className={`relative z-[1] w-full h-full ${
               activeClip?.transform.fit_mode === 'cover' ? 'object-cover' : 'object-contain'
-            } ${activeAsset && mediaSrcReady ? 'block' : 'invisible'} ${
+            } ${activeAsset && !v1Hidden && mediaSrcReady ? 'block' : 'invisible'} ${
               !splitCompare && previewMode === 'timeline' ? 'cursor-move' : ''
             }`}
             style={{
@@ -2286,45 +2574,45 @@ export const PreviewPlayer: React.FC = () => {
             />
           )}
 
-          {/* Primary Video Overlay (V2..V8 lowest active overlay, WebGL LUT + Crop + Mask + Chroma + Alpha + Blend Mode!) */}
-          <div
-            onMouseDown={(e) => activeV2Clip && startCanvasMove(e, activeV2Clip)}
-            className={`absolute inset-0 flex items-center justify-center z-10 ${
-              activeV2Clip && v2MediaSrcReady ? 'pointer-events-auto cursor-move' : 'pointer-events-none hidden'
-            }`}
-            style={{
-              opacity: v2Op,
-              mixBlendMode: v2Blend,
-              filter: v2Anim.blurPx > 0.2 ? `blur(${v2Anim.blurPx.toFixed(1)}px)` : undefined,
-              transform: `translate(${v2Tx}%, ${v2Ty}%) scaleX(${v2FlipX}) scaleY(${v2ScaleY}) rotate(${v2Rot}deg)`,
-            }}
-          >
-            <canvas
-              ref={v2CanvasRef}
-              className={`w-full h-full object-contain rounded shadow-2xl ${
-                selectedClipId === activeV2Clip?.id ? 'ring-2 ring-[#00D4DA]' : 'ring-1 ring-white/25'
-              }`}
-            />
-          </div>
-
-          {/* Additional Simultaneous Video Overlay Tracks (V3..V8 stacked above V2!) */}
-          {extraOverlayHits.map((hit, idx) => {
-            const ovAsset = project?.assets.find((a) => a.id === hit.clip.asset_id)
-            if (!ovAsset) return null
-            return (
-              <ExtraVideoOverlayLayer
-                key={hit.clip.id}
-                projectId={project?.id}
-                hit={hit}
-                asset={ovAsset}
-                isPlaying={isPlaying}
-                shuttleSpeed={shuttleSpeed}
-                selected={selectedClipId === hit.clip.id}
-                zIndex={11 + idx}
-                onMouseDown={(e) => startCanvasMove(e, hit.clip)}
-              />
-            )
-          })}
+          {/* Unified First-Class Multi-Track Video/Image Overlay Layers (V2..V8 — Full WebGL LUT + Crop + Mask + Chroma + Alpha + Stems!) */}
+          {previewMode === 'timeline' &&
+            usedOverlayTracks.map((tr, idx) => {
+              const hit = activeOverlayByTrack.get(tr) ?? null
+              const ovAsset =
+                hit && project ? project.assets.find((a) => a.id === hit.clip.asset_id) ?? null : null
+              const anySolo = Object.values(trackSolo).some(Boolean)
+              const mutedByTrack =
+                Boolean(trackHidden[tr]) ||
+                Boolean(trackMuted[tr]) ||
+                (anySolo && !trackSolo[tr])
+              const applySplitHere =
+                splitCompare &&
+                Boolean(hit) &&
+                interactiveClip?.id === hit?.clip.id
+              return (
+                <OverlayVideoTrackLayer
+                  key={tr}
+                  track={tr}
+                  projectId={project?.id}
+                  hit={hit}
+                  asset={ovAsset}
+                  adjustmentColor={activeAdjustment?.color}
+                  isPlaying={isPlaying}
+                  shuttleSpeed={shuttleSpeed}
+                  globalLutBypass={globalLutBypass}
+                  splitCompare={applySplitHere}
+                  splitPos={splitPos}
+                  selected={Boolean(hit && selectedClipId === hit.clip.id)}
+                  zIndex={10 + idx}
+                  mutedByTrack={mutedByTrack}
+                  trackVolume={project?.track_volumes?.[tr] ?? 1.0}
+                  masterVolume={project?.master_volume ?? 1.0}
+                  onMouseDown={(e) => hit && startCanvasMove(e, hit.clip)}
+                  onCanvasMount={handleOverlayCanvasMount}
+                  onReadyChange={handleOverlayReadyChange}
+                />
+              )
+            })}
 
           {/* Dedicated Effects Track Live FX Overlays (cinema_bars / blur / film_grain / rgb_split / flash / retro_vignette) */}
           {activeEffects.map((ef) => {
@@ -2399,7 +2687,7 @@ export const PreviewPlayer: React.FC = () => {
           })}
 
           {/* Interactive 4-Corner Scale Handles + Top Rotation Knob when selecting a clip on canvas */}
-          {previewMode === 'timeline' && interactiveClip && !splitCompare && frameReady && (
+          {previewMode === 'timeline' && interactiveClip && !splitCompare && interactiveFrameReady && (
             <div className="absolute inset-2 pointer-events-none z-20">
               {snapGuide.x && (
                 <div className="absolute top-0 bottom-0 left-1/2 w-px bg-[#00D4DA] shadow-[0_0_6px_#00D4DA]" />
@@ -2739,36 +3027,36 @@ export const PreviewPlayer: React.FC = () => {
           )}
 
           {/* Missing Media Offline Warning Pill */}
-          {activeAsset?.source_missing && (
+          {trimTargetAsset?.source_missing && (
             <div className="absolute top-2 left-2 z-30 px-2.5 py-1 rounded bg-red-950/90 border border-red-500/70 text-red-200 text-[11px] flex items-center gap-1.5 shadow-lg">
               <AlertTriangle className="w-3.5 h-3.5 text-red-400" />
               <span>原素材文件已脱机/移动，请在左侧素材库重新链接</span>
             </div>
           )}
 
-          {/* Empty / Loading Overlay */}
-          {!activeAsset ? (
+          {/* Empty / Loading Overlay (V1 + V2..V8 multi-track aware!) */}
+          {!hasAnyVisibleClip && (!project || project.clips.length === 0 || previewMode === 'source') ? (
             <div className="absolute inset-0 flex flex-col items-center justify-center text-center text-zinc-500 px-6 space-y-1.5">
               <div className="text-sm text-zinc-300 font-medium">拖入 Vlog 视频或图片即可开始智能粗剪</div>
               <div className="text-xs text-zinc-500">
                 支持 10-bit Log / HDR 视频与高清照片裁剪 · WebGL 实时 LUT · 双轨人声分离
               </div>
             </div>
-          ) : !mediaSrcReady || !frameReady ? (
-            <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/75 text-center text-zinc-300 px-4 space-y-1.5 pointer-events-none">
+          ) : hasAnyVisibleClip && !anyVisibleFrameReady ? (
+            <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/75 text-center text-zinc-300 px-4 space-y-1.5 pointer-events-none z-20">
               <div className="text-xs font-medium text-[#00D4DA]">
-                {isActiveImage
+                {trimTargetAsset?.media_type === 'image'
                   ? '正在加载高清图片预览...'
-                  : !proxySrc
+                  : !trimTargetAsset?.proxy_url
                     ? '正在生成流畅预览代理 (Proxy)...'
                     : '正在加载视频帧...'}
               </div>
-              <div className="text-[11px] text-zinc-400">{activeAsset.name}</div>
+              <div className="text-[11px] text-zinc-400">{trimTargetAsset?.name}</div>
             </div>
           ) : null}
 
           {/* Split-Screen Handle */}
-          {splitCompare && activeAsset && frameReady && (
+          {splitCompare && hasAnyVisibleClip && anyVisibleFrameReady && (
             <>
               <div className="absolute top-2 left-2 bg-black/70 px-2 py-0.5 rounded text-[10px] text-zinc-300 pointer-events-none z-20">
                 Log 原灰片
@@ -2916,12 +3204,16 @@ export const PreviewPlayer: React.FC = () => {
         </div>
       </div>
 
-      {/* Preview In/Out Clip Range Trimmer Bar */}
-      {activeAsset && (
+      {/* Preview In/Out Clip Range Trimmer Bar (supports V1 AND V2..V8 clips!) */}
+      {trimTargetAsset && (
         <div className="px-3 py-1.5 bg-[#121317] border-t border-[#1F2229] flex items-center gap-2.5 shrink-0">
           <div className="text-[10px] text-zinc-400 shrink-0 w-20 leading-tight">
             <div className={previewMode === 'source' ? 'text-amber-300 font-semibold' : 'text-[#00D4DA] font-semibold'}>
-              {previewMode === 'source' ? '素材选区裁剪' : '当前片段前后'}
+              {previewMode === 'source'
+                ? '素材选区裁剪'
+                : trimTargetClip && trimTargetClip.track !== 'V1'
+                  ? `${trimTargetClip.track} 片段前后`
+                  : '当前片段前后'}
             </div>
             <div className="font-mono text-[9px] text-zinc-500">
               {(rangeEnd - rangeStart).toFixed(1)}s / {assetDur.toFixed(1)}s
@@ -2938,18 +3230,18 @@ export const PreviewPlayer: React.FC = () => {
               const srcSec = ratio * assetDur
               if (previewMode === 'source') {
                 setSourcePlayhead(srcSec)
-              } else if (activeClip) {
-                const clamped = Math.max(activeClip.source_start, Math.min(activeClip.source_end, srcSec))
+              } else if (trimTargetClip) {
+                const clamped = Math.max(trimTargetClip.source_start, Math.min(trimTargetClip.source_end, srcSec))
                 setPlayhead(
-                  activeClip.timeline_start +
-                    (clamped - activeClip.source_start) / Math.max(activeClip.speed, 0.05),
+                  trimTargetClip.timeline_start +
+                    (clamped - trimTargetClip.source_start) / Math.max(trimTargetClip.speed, 0.05),
                 )
               }
             }}
             className="flex-1 h-7 rounded bg-[#1A1C22] relative overflow-hidden cursor-ew-resize border border-[#2A2E38]"
             style={{
-              backgroundImage: activeAsset.filmstrip_url
-                ? `url(${resolveApiUrl(activeAsset.filmstrip_url)})`
+              backgroundImage: trimTargetAsset.filmstrip_url
+                ? `url(${resolveApiUrl(trimTargetAsset.filmstrip_url)})`
                 : undefined,
               backgroundSize: '100% 100%',
             }}
@@ -2993,17 +3285,17 @@ export const PreviewPlayer: React.FC = () => {
             <div style={{ left: `${curPct}%` }} className="absolute top-0 bottom-0 w-0.5 bg-white shadow pointer-events-none z-10" />
           </div>
 
-          {previewMode === 'source' && (
+          {previewMode === 'source' && trimTargetAsset && (
             <div className="flex items-center gap-1 shrink-0">
               <button
-                onClick={() => addAssetToTimeline(activeAsset.id, 'V1', sourceIn, sourceOut)}
+                onClick={() => addAssetToTimeline(trimTargetAsset.id, 'V1', sourceIn, sourceOut)}
                 className="px-2 py-1 rounded bg-[#00D4DA] hover:bg-[#22E5EA] text-[#090B0E] font-semibold text-[11px] flex items-center gap-0.5 transition"
               >
                 <Plus className="w-3 h-3" />
                 <span>入主轨</span>
               </button>
               <button
-                onClick={() => addAssetToTimeline(activeAsset.id, 'V2', sourceIn, sourceOut)}
+                onClick={() => addAssetToTimeline(trimTargetAsset.id, 'V2', sourceIn, sourceOut)}
                 className="px-2 py-1 rounded bg-violet-500/20 hover:bg-violet-500/30 border border-violet-500/40 text-violet-200 text-[11px] transition"
               >
                 +空镜

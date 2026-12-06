@@ -9,6 +9,7 @@ import {
   FolderOpen,
   Layers,
   Loader2,
+  Package,
   X,
 } from 'lucide-react'
 import { api } from '../api/client'
@@ -20,6 +21,7 @@ import {
   resolveApiUrl,
   revealInExplorer,
 } from '../utils/nativeBridge'
+import { ExportPackagePanel } from './ExportPackage/ExportPackagePanel'
 
 function clampExportFps(raw?: number): 24 | 30 | 60 {
   if (!raw) return 60
@@ -41,7 +43,7 @@ export const ExportModal: React.FC = () => {
   const pushTaskUpdate = useEditorStore((s) => s.pushTaskUpdate)
   const showToast = useEditorStore((s) => s.showToast)
 
-  const [tab, setTab] = useState<'jianying' | 'mp4'>(exportModalTab || 'mp4')
+  const [tab, setTab] = useState<'jianying' | 'mp4' | 'package'>(exportModalTab || 'mp4')
 
   // Jianying Draft export options
   const [draftName, setDraftName] = useState('')
@@ -201,7 +203,7 @@ export const ExportModal: React.FC = () => {
 
   return (
     <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-      <div className="w-full max-w-xl max-h-[90vh] bg-[#181A1F] border border-[#2D313B] rounded-xl shadow-2xl overflow-hidden flex flex-col">
+      <div className={`w-full ${tab === 'package' ? 'max-w-2xl' : 'max-w-xl'} max-h-[90vh] bg-[#181A1F] border border-[#2D313B] rounded-xl shadow-2xl overflow-hidden flex flex-col`}>
         {/* Header */}
         <div className="px-4 py-3 border-b border-[#262930] flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2">
@@ -220,34 +222,47 @@ export const ExportModal: React.FC = () => {
         </div>
 
         {/* Tab Selector */}
-        <div className="p-3 pb-0 flex gap-2 shrink-0">
+        <div className="p-3 pb-0 grid grid-cols-3 gap-2 shrink-0">
+          <button
+            onClick={() => setTab('package')}
+            className={`py-2 px-2 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
+              tab === 'package'
+                ? 'bg-emerald-500/15 border-emerald-400 text-emerald-300'
+                : 'bg-[#121316] border-[#262930] text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            <Package className="w-4 h-4 shrink-0" />
+            <span className="truncate">精选素材包</span>
+          </button>
           <button
             onClick={() => setTab('mp4')}
-            className={`flex-1 py-2 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
+            className={`py-2 px-2 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
               tab === 'mp4'
                 ? 'bg-[#00D4DA]/15 border-[#00D4DA] text-[#00D4DA]'
                 : 'bg-[#121316] border-[#262930] text-zinc-400 hover:text-zinc-200'
             }`}
           >
-            <Film className="w-4 h-4" />
-            <span>直接渲染导出（成片 / 音频 / 动图）</span>
+            <Film className="w-4 h-4 shrink-0" />
+            <span className="truncate">直接渲染导出</span>
           </button>
           <button
             onClick={() => setTab('jianying')}
-            className={`flex-1 py-2 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
+            className={`py-2 px-2 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
               tab === 'jianying'
                 ? 'bg-[#00D4DA]/15 border-[#00D4DA] text-[#00D4DA]'
                 : 'bg-[#121316] border-[#262930] text-zinc-400 hover:text-zinc-200'
             }`}
           >
-            <Clapperboard className="w-4 h-4" />
-            <span>一键导入剪映精剪</span>
+            <Clapperboard className="w-4 h-4 shrink-0" />
+            <span className="truncate">一键导入剪映</span>
           </button>
         </div>
 
         {/* Body */}
         <div className="p-4 space-y-3.5 overflow-y-auto flex-1">
-          {tab === 'jianying' ? (
+          {tab === 'package' ? (
+            <ExportPackagePanel />
+          ) : tab === 'jianying' ? (
             <>
               <div>
                 <label className="block text-[11px] text-zinc-400 mb-1">剪映草稿名称</label>
@@ -566,8 +581,8 @@ export const ExportModal: React.FC = () => {
             </>
           )}
 
-          {/* Task Live Progress / Success Box */}
-          {activeTask && (
+          {/* Task Live Progress / Success Box (MP4 / Jianying tabs) */}
+          {tab !== 'package' && activeTask && (
             <div className="bg-[#121316] border border-[#2D313B] rounded-lg p-3 space-y-2">
               <div className="flex items-center justify-between text-xs">
                 <span className="flex items-center gap-1.5 font-medium text-zinc-100">
@@ -741,15 +756,17 @@ export const ExportModal: React.FC = () => {
             >
               关闭
             </button>
-            <button
-              onClick={tab === 'jianying' ? handleExportJianying : handleExportMp4}
-              disabled={isTaskBusy}
-              className="px-4 py-1.5 rounded-md bg-[#00D4DA] hover:bg-[#22E5EA] disabled:opacity-50 text-[#090B0E] font-semibold text-xs transition"
-            >
-              {tab === 'jianying'
-                ? '立即生成剪映草稿'
-                : `开始渲染导出 ${exportFormat === 'mp4' && codec === 'prores' ? 'MOV' : exportFormat.toUpperCase()}`}
-            </button>
+            {tab !== 'package' && (
+              <button
+                onClick={tab === 'jianying' ? handleExportJianying : handleExportMp4}
+                disabled={isTaskBusy}
+                className="px-4 py-1.5 rounded-md bg-[#00D4DA] hover:bg-[#22E5EA] disabled:opacity-50 text-[#090B0E] font-semibold text-xs transition"
+              >
+                {tab === 'jianying'
+                  ? '立即生成剪映草稿'
+                  : `开始渲染导出 ${exportFormat === 'mp4' && codec === 'prores' ? 'MOV' : exportFormat.toUpperCase()}`}
+              </button>
+            )}
           </div>
         </div>
       </div>

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Camera,
   Columns2,
+  Crop,
   Eye,
   EyeOff,
   Film,
@@ -134,8 +135,9 @@ function mergeAdjustmentColor(base: ColorSettings, adj?: ColorSettings | null): 
   }
 }
 
-/** Synced extra video overlay layer for simultaneous V3..V8 multi-track compositing (with crop, blend mode, animation & embedded audio!) */
+/** Synced extra video/image overlay layer for simultaneous V3..V8 multi-track compositing (with crop, blend mode, animation & embedded audio!) */
 const ExtraVideoOverlayLayer: React.FC<{
+  projectId?: string
   hit: ActiveClipHit
   asset: MediaAsset
   isPlaying: boolean
@@ -143,13 +145,16 @@ const ExtraVideoOverlayLayer: React.FC<{
   selected: boolean
   zIndex: number
   onMouseDown: (e: React.MouseEvent) => void
-}> = ({ hit, asset, isPlaying, shuttleSpeed, selected, zIndex, onMouseDown }) => {
+}> = ({ projectId, hit, asset, isPlaying, shuttleSpeed, selected, zIndex, onMouseDown }) => {
   const vRef = useRef<HTMLVideoElement>(null)
-  const src = resolveApiUrl(asset.proxy_url)
+  const isImg = asset.media_type === 'image'
+  const imgFallback = projectId ? `/api/projects/${projectId}/assets/${asset.id}/image` : null
+  const src = resolveApiUrl(isImg ? asset.image_url || imgFallback || asset.thumbnail_url : asset.proxy_url)
   const tr = evaluateClipTransform(hit.clip, hit.clipLocalTime)
   const anim = evaluateClipAnimation(hit.clip.animation, hit.clipLocalTime, clipDuration(hit.clip))
 
   useEffect(() => {
+    if (isImg) return
     const v = vRef.current
     if (!v || !src) return
     if (v.getAttribute('data-src') !== src) {
@@ -157,9 +162,10 @@ const ExtraVideoOverlayLayer: React.FC<{
       v.src = src
       v.load()
     }
-  }, [src])
+  }, [src, isImg])
 
   useEffect(() => {
+    if (isImg) return
     const v = vRef.current
     if (!v || v.readyState < 1) return
     if (!isPlaying || Math.abs(v.currentTime - hit.sourceTime) > 0.3) {
@@ -180,7 +186,7 @@ const ExtraVideoOverlayLayer: React.FC<{
     v.playbackRate = Math.max(0.25, Math.min(8, hit.instantSpeed * Math.max(0.25, Math.abs(shuttleSpeed))))
     if (isPlaying && shuttleSpeed > 0) v.play().catch(() => {})
     else v.pause()
-  }, [hit.sourceTime, hit.instantSpeed, hit.clip.overlay_audio_enabled, hit.clip.audio.vocals_volume, asset.has_audio, isPlaying, shuttleSpeed])
+  }, [isImg, hit.sourceTime, hit.instantSpeed, hit.clip.overlay_audio_enabled, hit.clip.audio.vocals_volume, asset.has_audio, isPlaying, shuttleSpeed])
 
   if (!src) return null
   const tx = (tr.pos_x || 0) * 50 + anim.txPct
@@ -200,16 +206,29 @@ const ExtraVideoOverlayLayer: React.FC<{
       }}
       className="absolute inset-0 flex items-center justify-center pointer-events-auto cursor-move"
     >
-      <video
-        ref={vRef}
-        playsInline
-        preload="auto"
-        crossOrigin="anonymous"
-        style={{ clipPath: cropToClipPath(hit.clip.transform.crop) }}
-        className={`max-w-full max-h-full object-contain rounded shadow-2xl ${
-          selected ? 'ring-2 ring-[#00D4DA]' : 'ring-1 ring-white/25'
-        }`}
-      />
+      {isImg ? (
+        <img
+          src={src}
+          alt={asset.name}
+          draggable={false}
+          crossOrigin="anonymous"
+          style={{ clipPath: cropToClipPath(hit.clip.transform.crop) }}
+          className={`max-w-full max-h-full object-contain rounded shadow-2xl ${
+            selected ? 'ring-2 ring-[#00D4DA]' : 'ring-1 ring-white/25'
+          }`}
+        />
+      ) : (
+        <video
+          ref={vRef}
+          playsInline
+          preload="auto"
+          crossOrigin="anonymous"
+          style={{ clipPath: cropToClipPath(hit.clip.transform.crop) }}
+          className={`max-w-full max-h-full object-contain rounded shadow-2xl ${
+            selected ? 'ring-2 ring-[#00D4DA]' : 'ring-1 ring-white/25'
+          }`}
+        />
+      )}
     </div>
   )
 }
@@ -326,6 +345,7 @@ export const PreviewPlayer: React.FC = () => {
     setSplitPos,
     setPreviewFullscreen,
     openCoverMaker,
+    openCropModal,
     pushUndoSnapshot,
     trimClip,
     updateClipTransform,
@@ -341,11 +361,13 @@ export const PreviewPlayer: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const rendererRef = useRef<WebGLLutRenderer | null>(null)
   const videoRef = useRef<HTMLVideoElement>(null)
+  const imageRef = useRef<HTMLImageElement>(null)
 
   // V2 B-roll PiP refs
   const v2CanvasRef = useRef<HTMLCanvasElement>(null)
   const v2RendererRef = useRef<WebGLLutRenderer | null>(null)
   const v2VideoRef = useRef<HTMLVideoElement>(null)
+  const v2ImageRef = useRef<HTMLImageElement>(null)
 
   // Audio refs + Web Audio API Real-Time Denoise / Voice Enhance / A/B Filter Chain
   const vocalsAudioRef = useRef<HTMLAudioElement>(null)
@@ -366,7 +388,9 @@ export const PreviewPlayer: React.FC = () => {
 
   const [draggingSplit, setDraggingSplit] = useState(false)
   const [videoReady, setVideoReady] = useState(false)
+  const [imageReady, setImageReady] = useState(false)
   const [v2Ready, setV2Ready] = useState(false)
+  const [v2ImageReady, setV2ImageReady] = useState(false)
   const [barDrag, setBarDrag] = useState<null | 'in' | 'out' | 'scrub'>(null)
   const [vuLevel, setVuLevel] = useState<{ l: number; r: number }>({ l: 0, r: 0 })
 
@@ -555,36 +579,50 @@ export const PreviewPlayer: React.FC = () => {
 
   const drawCurrentFrame = useCallback(() => {
     const vid = videoRef.current
+    const img = imageRef.current
     const renderer = rendererRef.current
     const st = useEditorStore.getState()
     const proj = st.project
-    if (!vid || !renderer || !proj) return
+    if (!renderer || !proj) return
     const curT = st.previewMode === 'timeline' && st.skimmerEnabled && st.skimmerTime !== null && !st.isPlaying
       ? st.skimmerTime
       : st.playhead
 
-    if (vid.readyState >= 2 && vid.videoWidth > 0) {
-      if (st.previewMode === 'source') {
-        const asset = proj.assets.find((a) => a.id === st.sourcePreviewAssetId) ?? proj.assets[0]
-        const lutId = asset ? asset.default_lut_id ?? proj.device_lut_rules[asset.device_type] ?? null : null
+    if (st.previewMode === 'source') {
+      const asset = proj.assets.find((a) => a.id === st.sourcePreviewAssetId) ?? proj.assets[0]
+      const isImg = asset?.media_type === 'image'
+      const mediaEl: HTMLVideoElement | HTMLImageElement | null = isImg ? img : vid
+      const ready = isImg
+        ? Boolean(img && img.complete && img.naturalWidth > 0)
+        : Boolean(vid && vid.readyState >= 2 && vid.videoWidth > 0)
+      if (asset && mediaEl && ready) {
+        const lutId = asset.default_lut_id ?? proj.device_lut_rules[asset.device_type] ?? null
         renderer.renderFrame(
-          vid,
+          mediaEl,
           { ...DEFAULT_COLOR, lut_id: lutId, lut_enabled: Boolean(lutId) },
           st.globalLutBypass,
           st.splitCompare,
           st.splitPos,
           undefined,
           undefined,
-          Boolean(asset?.alpha_packed),
+          Boolean(asset.alpha_packed),
+          undefined,
         )
-      } else {
-        const hit = findActiveV1AtTime(proj.clips, curT)
-        if (hit) {
-          const v1Asset = proj.assets.find((a) => a.id === hit.clip.asset_id)
+      }
+    } else {
+      const hit = findActiveV1AtTime(proj.clips, curT)
+      if (hit) {
+        const v1Asset = proj.assets.find((a) => a.id === hit.clip.asset_id)
+        const isImg = v1Asset?.media_type === 'image'
+        const mediaEl: HTMLVideoElement | HTMLImageElement | null = isImg ? img : vid
+        const ready = isImg
+          ? Boolean(img && img.complete && img.naturalWidth > 0)
+          : Boolean(vid && vid.readyState >= 2 && vid.videoWidth > 0)
+        if (mediaEl && ready) {
           const adj = !st.trackHidden['ADJ'] ? findActiveAdjustmentAtTime(proj, curT) : null
           const mergedCol = mergeAdjustmentColor(hit.clip.color, adj?.color)
           renderer.renderFrame(
-            vid,
+            mediaEl,
             mergedCol,
             st.globalLutBypass,
             st.splitCompare,
@@ -592,32 +630,42 @@ export const PreviewPlayer: React.FC = () => {
             hit.clip.mask,
             hit.clip.chroma_key,
             Boolean(v1Asset?.alpha_packed),
+            hit.clip.transform.crop,
           )
         }
       }
     }
 
-    // Also render primary overlay canvas (V2..V8 bottom overlay) with full WebGL LUT + Mask + Chroma Key + AI Alpha!
+    // Also render primary overlay canvas (V2..V8 bottom overlay) with full WebGL LUT + Crop + Mask + Chroma Key + AI Alpha!
     const v2Vid = v2VideoRef.current
+    const v2Img = v2ImageRef.current
     const v2Ren = v2RendererRef.current
-    if (st.previewMode === 'timeline' && v2Vid && v2Ren && v2Vid.readyState >= 2 && v2Vid.videoWidth > 0) {
+    if (st.previewMode === 'timeline' && v2Ren) {
       const ovHits = findActiveVideoOverlaysAtTime(proj.clips, curT).filter(
         (h) => !st.trackHidden[h.clip.track] && !(h.clip.track === 'V2' && st.trackMuted.V2),
       )
       const v2Hit = ovHits[0]
       if (v2Hit) {
         const v2Asset = proj.assets.find((a) => a.id === v2Hit.clip.asset_id)
-        const adj = !st.trackHidden['ADJ'] ? findActiveAdjustmentAtTime(proj, curT) : null
-        v2Ren.renderFrame(
-          v2Vid,
-          mergeAdjustmentColor(v2Hit.clip.color, adj?.color),
-          st.globalLutBypass,
-          false,
-          0.5,
-          v2Hit.clip.mask,
-          v2Hit.clip.chroma_key,
-          Boolean(v2Asset?.alpha_packed),
-        )
+        const isV2Img = v2Asset?.media_type === 'image'
+        const v2MediaEl: HTMLVideoElement | HTMLImageElement | null = isV2Img ? v2Img : v2Vid
+        const v2Ok = isV2Img
+          ? Boolean(v2Img && v2Img.complete && v2Img.naturalWidth > 0)
+          : Boolean(v2Vid && v2Vid.readyState >= 2 && v2Vid.videoWidth > 0)
+        if (v2MediaEl && v2Ok) {
+          const adj = !st.trackHidden['ADJ'] ? findActiveAdjustmentAtTime(proj, curT) : null
+          v2Ren.renderFrame(
+            v2MediaEl,
+            mergeAdjustmentColor(v2Hit.clip.color, adj?.color),
+            st.globalLutBypass,
+            false,
+            0.5,
+            v2Hit.clip.mask,
+            v2Hit.clip.chroma_key,
+            Boolean(v2Asset?.alpha_packed),
+            v2Hit.clip.transform.crop,
+          )
+        }
       }
     }
   }, [])
@@ -681,8 +729,27 @@ export const PreviewPlayer: React.FC = () => {
     }
   }, [activeV2LutId, drawCurrentFrame])
 
-  const proxySrc = resolveApiUrl(activeAsset?.proxy_url)
-  const v2ProxySrc = resolveApiUrl(activeV2Asset?.proxy_url)
+  const isActiveImage = activeAsset?.media_type === 'image'
+  const isV2Image = activeV2Asset?.media_type === 'image'
+  const imageSrc = isActiveImage
+    ? resolveApiUrl(
+        activeAsset?.image_url ||
+          (project && activeAsset ? `/api/projects/${project.id}/assets/${activeAsset.id}/image` : null) ||
+          activeAsset?.thumbnail_url,
+      )
+    : ''
+  const v2ImageSrc = isV2Image
+    ? resolveApiUrl(
+        activeV2Asset?.image_url ||
+          (project && activeV2Asset ? `/api/projects/${project.id}/assets/${activeV2Asset.id}/image` : null) ||
+          activeV2Asset?.thumbnail_url,
+      )
+    : ''
+  const proxySrc = isActiveImage ? '' : resolveApiUrl(activeAsset?.proxy_url)
+  const v2ProxySrc = isV2Image ? '' : resolveApiUrl(activeV2Asset?.proxy_url)
+  const mediaSrcReady = isActiveImage ? Boolean(imageSrc) : Boolean(proxySrc)
+  const frameReady = isActiveImage ? imageReady : videoReady
+  const v2MediaSrcReady = isV2Image ? Boolean(v2ImageSrc) : Boolean(v2ProxySrc)
   const vocalsSrc = resolveApiUrl(activeAsset?.vocals_url)
   const bgSrc = resolveApiUrl(activeAsset?.background_url)
   const activeBgm = previewMode === 'timeline' ? project?.bgm_clips[0] ?? null : null
@@ -692,15 +759,63 @@ export const PreviewPlayer: React.FC = () => {
   const useStems = Boolean(
     previewMode === 'timeline' &&
       activeClip &&
+      !isActiveImage &&
       vocalsSrc &&
       bgSrc &&
       (activeClip.audio.mode !== 'original' || trackMuted.A1 || trackMuted.A2),
   )
 
   useEffect(() => {
+    const img = imageRef.current
+    if (!img) return
+    if (!imageSrc) {
+      img.removeAttribute('src')
+      img.removeAttribute('data-src')
+      setImageReady(false)
+      return
+    }
+    if (img.getAttribute('data-src') !== imageSrc) {
+      setImageReady(false)
+      img.setAttribute('data-src', imageSrc)
+      img.src = imageSrc
+      if (img.complete && img.naturalWidth > 0) {
+        setImageReady(true)
+        drawCurrentFrame()
+      }
+    } else if (img.complete && img.naturalWidth > 0) {
+      setImageReady(true)
+      drawCurrentFrame()
+    }
+  }, [imageSrc, drawCurrentFrame])
+
+  useEffect(() => {
+    const v2Img = v2ImageRef.current
+    if (!v2Img) return
+    if (!v2ImageSrc) {
+      v2Img.removeAttribute('src')
+      v2Img.removeAttribute('data-src')
+      setV2ImageReady(false)
+      return
+    }
+    if (v2Img.getAttribute('data-src') !== v2ImageSrc) {
+      setV2ImageReady(false)
+      v2Img.setAttribute('data-src', v2ImageSrc)
+      v2Img.src = v2ImageSrc
+      if (v2Img.complete && v2Img.naturalWidth > 0) {
+        setV2ImageReady(true)
+        drawCurrentFrame()
+      }
+    } else if (v2Img.complete && v2Img.naturalWidth > 0) {
+      setV2ImageReady(true)
+      drawCurrentFrame()
+    }
+  }, [v2ImageSrc, drawCurrentFrame])
+
+  useEffect(() => {
     const vid = videoRef.current
     if (!vid) return
     if (!proxySrc) {
+      vid.pause()
       vid.removeAttribute('src')
       vid.removeAttribute('data-src')
       setVideoReady(false)
@@ -718,6 +833,7 @@ export const PreviewPlayer: React.FC = () => {
     const v2 = v2VideoRef.current
     if (!v2) return
     if (!v2ProxySrc) {
+      v2.pause()
       v2.removeAttribute('src')
       v2.removeAttribute('data-src')
       setV2Ready(false)
@@ -1027,8 +1143,9 @@ export const PreviewPlayer: React.FC = () => {
     const vo = voAudioRef.current
 
     if (isPlaying && shuttleSpeed > 0 && activeAsset) {
-      vid?.play().catch(() => {})
-      if (activeV2Hit && v2ProxySrc) v2?.play().catch(() => {})
+      if (!isActiveImage) vid?.play().catch(() => {})
+      else vid?.pause()
+      if (activeV2Hit && v2ProxySrc && !isV2Image) v2?.play().catch(() => {})
       else v2?.pause()
       if (useStems) {
         va?.play().catch(() => {})
@@ -1060,6 +1177,8 @@ export const PreviewPlayer: React.FC = () => {
     activeVoiceover?.id,
     trackMuted.A3,
     videoReady,
+    isActiveImage,
+    isV2Image,
   ])
 
   // Real-time VU Meter calculation from live waveform peaks + mix gains
@@ -1414,7 +1533,7 @@ export const PreviewPlayer: React.FC = () => {
   const v1Ty = (v1Eff?.pos_y ?? 0) * 50 + v1Anim.tyPct + shakeDy
   const v1Rot = v1Eff?.rotation ?? 0
   const v1Op = (v1Eff?.opacity ?? 1) * transitionVisual.opacity * v1Anim.opacity
-  const v1ClipPath = transitionVisual.clipPath || cropToClipPath(activeClip?.transform.crop)
+  const v1ClipPath = transitionVisual.clipPath
 
   const v2Eff = activeV2Clip && activeV2Hit ? evaluateClipTransform(activeV2Clip, activeV2Hit.clipLocalTime) : null
   const v2Anim = activeV2Clip && activeV2Hit ? evaluateClipAnimation(activeV2Clip.animation, activeV2Hit.clipLocalTime, clipDuration(activeV2Clip)) : { opacity: 1, scale: 1, txPct: 0, tyPct: 0, blurPx: 0 }
@@ -1426,7 +1545,6 @@ export const PreviewPlayer: React.FC = () => {
   const v2Rot = v2Eff?.rotation ?? 0
   const v2Op = (v2Eff?.opacity ?? 1) * v2Anim.opacity
   const v2Blend = (activeV2Clip?.transform.blend_mode || 'normal') as React.CSSProperties['mixBlendMode']
-  const v2ClipPath = cropToClipPath(activeV2Clip?.transform.crop)
 
   const isTransformModified =
     interactiveClip &&

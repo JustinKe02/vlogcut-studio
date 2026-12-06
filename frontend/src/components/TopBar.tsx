@@ -1,0 +1,268 @@
+import React, { useState } from 'react'
+import {
+  Activity,
+  Check,
+  Clapperboard,
+  Cpu,
+  Download,
+  FolderOpen,
+  HardDrive,
+  Keyboard,
+  Loader2,
+  Monitor,
+  Smartphone,
+  Square,
+  XCircle,
+  AlertCircle,
+} from 'lucide-react'
+import { api } from '../api/client'
+import { useEditorStore } from '../store/editorStore'
+import type { AspectRatio } from '../types'
+import { isTauriDesktop } from '../utils/nativeBridge'
+
+export const TopBar: React.FC = () => {
+  const {
+    project,
+    systemInfo,
+    tasks,
+    saveStatus,
+    setProjectName,
+    setAspectRatio,
+    setExportModalOpen,
+    setProjectModalOpen,
+    setShortcutsModalOpen,
+    setCacheModalOpen,
+    pushTaskUpdate,
+    showToast,
+  } = useEditorStore()
+
+  const [showTasks, setShowTasks] = useState(false)
+  const runningTasks = tasks.filter((t) => t.status === 'running' || t.status === 'queued')
+  const latestTask = runningTasks[0] || tasks[0]
+
+  const ratios: Array<{ id: AspectRatio; label: string; icon: React.ReactNode }> = [
+    { id: '16:9', label: '16:9 横屏', icon: <Monitor className="w-3.5 h-3.5" /> },
+    { id: '9:16', label: '9:16 抖音', icon: <Smartphone className="w-3.5 h-3.5" /> },
+    { id: '4:3', label: '4:3', icon: <Square className="w-3.5 h-3.5" /> },
+  ]
+
+  return (
+    <header className="h-11 bg-[#121316] border-b border-[#262930] px-3 flex items-center justify-between select-none shrink-0 z-30">
+      {/* Left: Brand + Project Switcher + Editable Title */}
+      <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center gap-1.5 pr-2 border-r border-[#2A2D34]">
+          <div className="w-6 h-6 rounded-md bg-gradient-to-br from-[#00D4DA] to-[#0284C7] flex items-center justify-center shadow-sm shadow-cyan-500/20">
+            <Clapperboard className="w-3.5 h-3.5 text-[#090B0E] stroke-[2.5]" />
+          </div>
+          <span className="font-semibold text-[13px] tracking-tight text-white">VlogCut</span>
+          <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#1E2025] text-[#00D4DA] border border-[#00D4DA]/25 font-medium">
+            {isTauriDesktop() ? 'Rust 桌面版' : '初剪工作台'}
+          </span>
+        </div>
+
+        <button
+          onClick={() => setProjectModalOpen(true)}
+          className="flex items-center gap-1.5 px-2 py-1 rounded hover:bg-[#22252C] text-zinc-300 hover:text-white transition text-xs"
+          title="切换或新建工程草稿"
+        >
+          <FolderOpen className="w-3.5 h-3.5 text-zinc-400" />
+          <span>草稿箱</span>
+        </button>
+
+        {project && (
+          <input
+            value={project.name}
+            onChange={(e) => setProjectName(e.target.value)}
+            className="bg-transparent hover:bg-[#1E2025] focus:bg-[#1E2025] border border-transparent focus:border-[#00D4DA]/50 rounded px-2 py-0.5 text-xs text-zinc-100 font-medium outline-none w-44 truncate transition"
+            placeholder="工程名称"
+          />
+        )}
+
+        <div className="flex items-center gap-1 text-[11px] text-zinc-500">
+          {saveStatus === 'saving' && (
+            <>
+              <Loader2 className="w-3 h-3 animate-spin text-[#00D4DA]" />
+              <span>保存中</span>
+            </>
+          )}
+          {saveStatus === 'saved' && (
+            <>
+              <Check className="w-3 h-3 text-emerald-400" />
+              <span>已自动保存</span>
+            </>
+          )}
+          {saveStatus === 'error' && (
+            <>
+              <AlertCircle className="w-3 h-3 text-red-400" />
+              <span className="text-red-400">保存异常</span>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Center: Aspect Ratio Switcher */}
+      {project && (
+        <div className="flex items-center bg-[#1A1C21] p-0.5 rounded-lg border border-[#2A2D34]">
+          {ratios.map((r) => {
+            const active = project.aspect_ratio === r.id
+            return (
+              <button
+                key={r.id}
+                onClick={() => setAspectRatio(r.id)}
+                className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition ${
+                  active
+                    ? 'bg-[#2A2E38] text-[#00D4DA] shadow-sm'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                {r.icon}
+                <span>{r.label}</span>
+              </button>
+            )
+          })}
+        </div>
+      )}
+
+      {/* Right: GPU Indicator + Task Progress + Primary Export Button */}
+      <div className="flex items-center gap-2 relative">
+        {systemInfo && (
+          <div
+            className="hidden xl:flex items-center gap-1.5 px-2 py-1 rounded bg-[#1A1C21] border border-[#262930] text-[11px] text-zinc-400"
+            title={`GPU: ${systemInfo.gpu_name} | NVENC: ${systemInfo.nvenc_h264 ? '已启用' : 'CPU模式'}`}
+          >
+            <Cpu className={`w-3.5 h-3.5 ${systemInfo.cuda_available ? 'text-emerald-400' : 'text-amber-400'}`} />
+            <span className="max-w-[160px] truncate">{systemInfo.gpu_name}</span>
+          </div>
+        )}
+
+        <button
+          onClick={() => setShowTasks((v) => !v)}
+          className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] transition ${
+            runningTasks.length > 0
+              ? 'bg-[#00D4DA]/10 border-[#00D4DA]/40 text-[#00D4DA]'
+              : 'bg-[#1A1C21] border-[#2A2D34] text-zinc-300 hover:bg-[#22252C]'
+          }`}
+        >
+          {runningTasks.length > 0 ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          ) : (
+            <Activity className="w-3.5 h-3.5 text-zinc-400" />
+          )}
+          <span>
+            {runningTasks.length > 0
+              ? `${latestTask.title} ${Math.round(latestTask.progress)}%`
+              : `任务 (${tasks.length})`}
+          </span>
+        </button>
+
+        {showTasks && (
+          <div className="absolute right-0 top-10 w-80 bg-[#1A1C21] border border-[#2E323C] rounded-lg shadow-2xl p-2.5 z-50">
+            <div className="flex items-center justify-between mb-2 pb-1.5 border-b border-[#2A2D34]">
+              <span className="text-xs font-semibold text-zinc-200">后台 AI 与渲染任务</span>
+              <button
+                onClick={() => setShowTasks(false)}
+                className="text-[11px] text-zinc-400 hover:text-white"
+              >
+                关闭
+              </button>
+            </div>
+            {tasks.length === 0 ? (
+              <div className="py-6 text-center text-xs text-zinc-500">暂无后台任务</div>
+            ) : (
+              <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                {tasks.slice(0, 10).map((t) => (
+                  <div key={t.id} className="bg-[#131418] rounded-md p-2 border border-[#24272F]">
+                    <div className="flex items-center justify-between text-[11px] mb-1">
+                      <span className="font-medium text-zinc-200 truncate pr-2">{t.title}</span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {(t.status === 'running' || t.status === 'queued') && (
+                          <button
+                            onClick={async () => {
+                              try {
+                                const res = await api.cancelTask(t.id)
+                                pushTaskUpdate(res)
+                                showToast('已发送取消任务指令', 'info')
+                              } catch (e) {
+                                showToast(`取消失败: ${String(e)}`, 'error')
+                              }
+                            }}
+                            className="text-[10px] text-rose-300 hover:text-rose-200 flex items-center gap-0.5"
+                            title="取消任务（不会破坏当前草稿）"
+                          >
+                            <XCircle className="w-3 h-3" />
+                            <span>取消</span>
+                          </button>
+                        )}
+                        <span
+                          className={
+                            t.status === 'done'
+                              ? 'text-emerald-400'
+                              : t.status === 'error'
+                                ? 'text-red-400'
+                                : t.status === 'cancelled'
+                                  ? 'text-amber-400'
+                                  : 'text-[#00D4DA]'
+                          }
+                        >
+                          {t.status === 'done'
+                            ? '完成'
+                            : t.status === 'error'
+                              ? '失败'
+                              : t.status === 'cancelled'
+                                ? '已取消'
+                                : `${Math.round(t.progress)}%`}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="h-1 bg-[#252830] rounded-full overflow-hidden">
+                      <div
+                        className={`h-full transition-all ${
+                          t.status === 'error'
+                            ? 'bg-red-500'
+                            : t.status === 'done'
+                              ? 'bg-emerald-400'
+                              : 'bg-[#00D4DA]'
+                        }`}
+                        style={{ width: `${Math.max(4, t.progress)}%` }}
+                      />
+                    </div>
+                    {t.message && (
+                      <div className="text-[10px] text-zinc-400 mt-1 truncate" title={t.message}>
+                        {t.message}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        <button
+          onClick={() => setCacheModalOpen(true)}
+          className="px-2 py-1 rounded-md bg-[#1A1C21] border border-[#2A2D34] text-zinc-300 hover:text-[#00D4DA] hover:bg-[#22252C] text-[11px] flex items-center gap-1 transition"
+          title="查看离线模型就绪状态与 F 盘缓存管理"
+        >
+          <HardDrive className="w-3.5 h-3.5" />
+          <span className="hidden lg:inline">离线/缓存</span>
+        </button>
+
+        <button
+          onClick={() => setShortcutsModalOpen(true)}
+          className="p-1.5 rounded-md bg-[#1A1C21] border border-[#2A2D34] text-zinc-300 hover:text-[#00D4DA] hover:bg-[#22252C] transition"
+          title="快捷键大全 (?)"
+        >
+          <Keyboard className="w-3.5 h-3.5" />
+        </button>
+
+        <button
+          onClick={() => setExportModalOpen(true)}
+          className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#00D4DA] hover:bg-[#22E5EA] text-[#090B0E] font-semibold text-xs shadow-sm shadow-cyan-500/20 transition"
+        >
+          <Download className="w-3.5 h-3.5 stroke-[2.4]" />
+          <span>导出 / 进剪映</span>
+        </button>
+      </div>
+    </header>
+  )
+}

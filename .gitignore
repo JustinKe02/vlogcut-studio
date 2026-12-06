@@ -1,0 +1,51 @@
+# Personal media, drafts, exports, and review fixtures
+/projects/
+/user_presets.json
+
+# Downloaded AI models and local runtimes
+/models/
+/.conda_env/
+/.cargo/
+/.cargo_cache/
+/.rustup/
+/.venv/
+/venv/
+
+# Dependencies and generated build output
+node_modules/
+dist/
+target/
+/src-tauri/gen/
+*.tsbuildinfo
+*.exe
+*.dll
+*.pdb
+*.msi
+
+# Python and test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local credentials and configuration
+.env
+.env.*
+!.env.example
+!.env.sample
+*.pem
+*.p12
+*.pfx
+*.key
+
+# Logs, temporary files, and editor settings
+*.log
+*.tmp
+*.downloading
+/.vscode/
+/.idea/
+.DS_Store
+Thumbs.db

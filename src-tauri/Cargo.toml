@@ -1,0 +1,30 @@
+[package]
+name = "vlogcut-studio"
+version = "1.0.0"
+description = "VlogCut Studio — 仿剪映个人长 Vlog 智能粗剪桌面版"
+authors = ["VlogCut Studio"]
+edition = "2021"
+
+[lib]
+name = "vlogcut_studio_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = "thin"
+opt-level = "s"
+strip = true

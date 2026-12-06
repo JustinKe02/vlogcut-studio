@@ -38,6 +38,19 @@ export function App() {
     }
   }, [projectId])
 
+  // Sync inspection view when an asset is deleted from Timeline LeftPanel
+  useEffect(() => {
+    const onRefresh = (ev: Event) => {
+      const pid = (ev as CustomEvent<string>).detail
+      const st = useInspectionStore.getState()
+      if (pid && st.loadedProjectId === pid) {
+        void st.loadInspectionData(pid, { silent: true })
+      }
+    }
+    window.addEventListener('vlogcut:inspection-refresh', onRefresh)
+    return () => window.removeEventListener('vlogcut:inspection-refresh', onRefresh)
+  }, [])
+
   // Real-time WebSocket subscription for background AI tasks & External Local AI live edits
   useEffect(() => {
     let ws: WebSocket | null = null

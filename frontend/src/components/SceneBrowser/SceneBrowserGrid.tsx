@@ -20,6 +20,7 @@ import {
   Sparkles,
   Square,
   Star,
+  Trash2,
   Volume2,
   X,
 } from 'lucide-react'
@@ -75,6 +76,17 @@ export const SceneBrowserGrid: React.FC = () => {
   const trimSegment = useInspectionStore((s) => s.trimSegment)
   const adjustBoundary = useInspectionStore((s) => s.adjustBoundary)
   const clearSearch = useInspectionStore((s) => s.clearSearch)
+  const removeAssetsFromProject = useInspectionStore((s) => s.removeAssetsFromProject)
+
+  const handleRemoveAsset = (assetId: string, assetName: string) => {
+    if (!projectId) return
+    const ok = window.confirm(
+      `确定将素材「${assetName || assetId}」从当前工程移除吗？\n\n将一并移除该素材的初检镜头和时间轴片段，绝不会删除电脑硬盘中的原始文件。`,
+    )
+    if (ok) {
+      void removeAssetsFromProject(projectId, [assetId])
+    }
+  }
 
   // Map search hits to full SceneSegments when search is active
   const displayItems: DisplayItem[] = useMemo(() => {
@@ -388,6 +400,16 @@ export const SceneBrowserGrid: React.FC = () => {
                       >
                         <Star className={`w-3.5 h-3.5 ${seg.is_favorite ? 'fill-amber-300' : ''}`} />
                       </button>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          handleRemoveAsset(seg.asset_id, seg.asset_name)
+                        }}
+                        className="p-1 rounded bg-black/65 backdrop-blur-sm border border-white/15 text-zinc-400 hover:text-rose-400 hover:border-rose-400/60 transition"
+                        title="从工程移除此素材（不删硬盘原片）"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
 
                     {/* Bottom overlay: Range + Media indicators */}
@@ -572,13 +594,23 @@ export const SceneBrowserGrid: React.FC = () => {
                 {CAMERA_MOTION_LABELS[detailSeg.camera_motion] || '未知运镜'}
               </div>
             </div>
-            <button
-              onClick={() => selectSegment(projectId, null)}
-              className="p-1 rounded hover:bg-[#242834] text-zinc-400 hover:text-white"
-              title="关闭镜头详情"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                onClick={() => handleRemoveAsset(detailSeg.asset_id, detailSeg.asset_name)}
+                className="px-2 py-1 rounded bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-300 text-[11px] flex items-center gap-1 transition"
+                title="从当前工程移除此素材（不会删除硬盘原片）"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>移除素材</span>
+              </button>
+              <button
+                onClick={() => selectSegment(projectId, null)}
+                className="p-1 rounded hover:bg-[#242834] text-zinc-400 hover:text-white"
+                title="关闭镜头详情"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
 
           {/* Drawer Body */}

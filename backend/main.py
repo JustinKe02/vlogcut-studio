@@ -435,6 +435,13 @@ def api_delete_asset(project_id: str, asset_id: str):
 
     try:
         proj, _ = mutate_project(project_id, _mut)
+        if (project_dir(project_id) / "inspection.db").exists():
+            try:
+                from media.segment_store import SegmentStore
+
+                SegmentStore(project_id).delete_asset_data(asset_id)
+            except Exception:
+                pass
         return {"project": proj}
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))

@@ -255,6 +255,7 @@ interface InspectionStore {
     group: DuplicateGroup,
     nonRecommendedStatus?: 'MAYBE' | 'REJECT',
   ) => Promise<void>
+  removeAssetsFromProject: (projectId: string, assetIds: string[]) => Promise<void>
 }
 
 let _lastInspectionLoadAt = 0
@@ -923,6 +924,53 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
       )
     } catch (e) {
       showToast(`采纳去重建议失败: ${String(e)}`, 'error')
+    }
+  },
+
+  removeAssetsFromProject: async (projectId, assetIds) => {
+    const uniqueIds = Array.from(new Set(assetIds.filter(Boolean)))
+    if (!projectId || uniqueIds.length === 0) return
+    const ed = useEditorStore.getState()
+    await ed.flushPendingSave()
+    let removed = 0
+    let latestProject = ed.project
+    try {
+      for (const aid of uniqueIds) {
+        const res = await api.deleteAsset(projectId, aid)
+        latestProject = res.project
+        removed += 1
+      }
+      if (latestProject) {
+        useEditorStore.setState((s) => ({
+          project: latestProject,
+          saveStatus: 'saved',
+          selectedClipId:
+            s.selectedClipId && latestProject!.clips.some((c) => c.id === s.selectedClipId)
+              ? s.selectedClipId
+              : null,
+          selectedClipIds: s.selectedClipIds.filter((cid) =>
+            latestProject!.clips.some((c) => c.id === cid),
+          ),
+        }))
+      }
+      set((s) => ({
+        selectedBatchIds: [],
+        selectedSegmentId:
+          s.selectedSegmentDetail && uniqueIds.includes(s.selectedSegmentDetail.segment.asset_id)
+            ? null
+            : s.selectedSegmentId,
+        selectedSegmentDetail:
+          s.selectedSegmentDetail && uniqueIds.includes(s.selectedSegmentDetail.segment.asset_id)
+            ? null
+            : s.selectedSegmentDetail,
+      }))
+      _lastInspectionLoadAt = 0
+      await get().loadInspectionData(projectId)
+      ed.showToast(`已从当前工程移除 ${removed} 个素材（硬盘原始文件未受影响）`, 'success')
+    } catch (e) {
+      _lastInspectionLoadAt = 0
+      await get().loadInspectionData(projectId, { silent: true })
+      ed.showToast(`移除素材失败: ${String(e)}`, 'error')
     }
   },
 }))

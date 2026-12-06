@@ -268,6 +268,86 @@ class SegmentStore:
             ).fetchall()
             return [MediaAssetInspectionMeta.model_validate_json(r["payload_json"]) for r in rows]
 
+    def delete_asset_data(self, asset_id: str) -> int:
+        """
+        Remove all inspection records belonging to `asset_id` from SQLite and delete its
+        cached keyframe JPEGs under `projects/<pid>/inspection/keyframes/` (NEVER touches source files).
+        Returns the number of deleted scene segments.
+        """
+        deleted_seg_ids: List[str] = []
+        kf_paths: List[str] = []
+        with self._connect() as conn:
+            seg_rows = conn.execute(
+                "SELECT segment_id, payload_json FROM scene_segments WHERE asset_id = ?",
+                (asset_id,),
+            ).fetchall()
+            for r in seg_rows:
+                deleted_seg_ids.append(str(r["segment_id"]))
+                try:
+                    seg_obj = SceneSegment.model_validate_json(r["payload_json"])
+                    kf_paths.extend(seg_obj.keyframe_paths or [])
+                except Exception:
+                    pass
+
+            if deleted_seg_ids:
+                ph = ",".join("?" for _ in deleted_seg_ids)
+                conn.execute(f"DELETE FROM frame_analyses WHERE segment_id IN ({ph})", deleted_seg_ids)
+                conn.execute(f"DELETE FROM review_feedback WHERE segment_id IN ({ph})", deleted_seg_ids)
+            conn.execute("DELETE FROM frame_analyses WHERE asset_id = ?", (asset_id,))
+            conn.execute("DELETE FROM transcript_segments WHERE asset_id = ?", (asset_id,))
+            conn.execute("DELETE FROM scene_segments WHERE asset_id = ?", (asset_id,))
+            conn.execute("DELETE FROM media_assets_ext WHERE asset_id = ?", (asset_id,))
+
+            # Clean up duplicate groups referencing deleted segments
+            if deleted_seg_ids:
+                del_set = set(deleted_seg_ids)
+                dup_rows = conn.execute(
+                    "SELECT duplicate_group_id, payload_json FROM duplicate_groups"
+                ).fetchall()
+                for dr in dup_rows:
+                    gid = str(dr["duplicate_group_id"])
+                    try:
+                        grp = DuplicateGroup.model_validate_json(dr["payload_json"])
+                    except Exception:
+                        continue
+                    remaining = [sid for sid in grp.segment_ids if sid not in del_set]
+                    if len(remaining) == len(grp.segment_ids):
+                        continue
+                    if len(remaining) < 2:
+                        conn.execute("DELETE FROM duplicate_groups WHERE duplicate_group_id = ?", (gid,))
+                        for rem_sid in remaining:
+                            srow = conn.execute(
+                                "SELECT payload_json FROM scene_segments WHERE segment_id = ?",
+                                (rem_sid,),
+                            ).fetchone()
+                            if srow:
+                                rem_seg = SceneSegment.model_validate_json(srow["payload_json"])
+                                rem_seg.duplicate_group_id = None
+                                rem_seg.is_duplicate_recommended = False
+                                conn.execute(
+                                    "UPDATE scene_segments SET duplicate_group_id = NULL, payload_json = ? WHERE segment_id = ?",
+                                    (rem_seg.model_dump_json(), rem_sid),
+                                )
+                    else:
+                        grp.segment_ids = remaining
+                        if grp.recommended_keep_segment in del_set:
+                            grp.recommended_keep_segment = remaining[0]
+                        conn.execute(
+                            "UPDATE duplicate_groups SET payload_json = ? WHERE duplicate_group_id = ?",
+                            (grp.model_dump_json(), gid),
+                        )
+
+        # Remove cached keyframes strictly inside project's inspection/keyframes dir
+        kf_root = (project_dir(self.project_id) / "inspection" / "keyframes").resolve()
+        for kp in kf_paths:
+            try:
+                p = Path(kp).resolve()
+                if p.exists() and p.is_file() and kf_root in p.parents:
+                    p.unlink()
+            except Exception:
+                pass
+        return len(deleted_seg_ids)
+
     # ---------------- scene_segments ---------------- #
     def _segment_row_tuple(self, seg: SceneSegment) -> tuple:
         updated_at = seg.updated_at or _now_iso()

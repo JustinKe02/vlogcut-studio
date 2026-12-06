@@ -835,7 +835,8 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
             : null,
         selectedClipIds: s.selectedClipIds.filter((cid) => res.project.clips.some((c) => c.id === cid)),
       }))
-      get().showToast('已删除素材及其时间轴片段（Ctrl+Z 可恢复）', 'info')
+      get().showToast('已从工程移除素材及其关联镜头（硬盘原片不受影响，Ctrl+Z 可恢复时间轴）', 'info')
+      window.dispatchEvent(new CustomEvent('vlogcut:inspection-refresh', { detail: cur.id }))
     } catch (e) {
       get().showToast(`删除素材失败: ${String(e)}`, 'error')
     }

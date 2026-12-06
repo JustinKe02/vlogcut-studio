@@ -16,6 +16,7 @@ import {
   RefreshCw,
   Search,
   Sparkles,
+  Trash2,
   Users,
   Utensils,
   X,
@@ -89,6 +90,7 @@ export const MediaInspectionWorkspace: React.FC = () => {
   const toggleFavorite = useInspectionStore((s) => s.toggleFavorite)
   const undoLastCommand = useInspectionStore((s) => s.undoLastCommand)
   const rescore = useInspectionStore((s) => s.rescore)
+  const removeAssetsFromProject = useInspectionStore((s) => s.removeAssetsFromProject)
 
   // Detect active background inspection task
   const activeInspectTask = useMemo(
@@ -148,6 +150,34 @@ export const MediaInspectionWorkspace: React.FC = () => {
     }
     return counts
   }, [allSegments])
+
+  // Assets whose ALL segments are marked REJECT (safe to one-click remove from project)
+  const fullyRejectedAssetIds = useMemo(() => {
+    const byAsset = new Map<string, ReviewStatus[]>()
+    for (const seg of allSegments) {
+      const list = byAsset.get(seg.asset_id) || []
+      list.push(seg.review_status)
+      byAsset.set(seg.asset_id, list)
+    }
+    const ids: string[] = []
+    byAsset.forEach((statuses, aid) => {
+      if (statuses.length > 0 && statuses.every((st) => st === 'REJECT')) {
+        ids.push(aid)
+      }
+    })
+    return ids
+  }, [allSegments])
+
+  const selectedBatchAssetIds = useMemo(() => {
+    const idSet = new Set(selectedBatchIds)
+    const assetsSet = new Set<string>()
+    for (const seg of allSegments) {
+      if (idSet.has(seg.segment_id)) {
+        assetsSet.add(seg.asset_id)
+      }
+    }
+    return Array.from(assetsSet)
+  }, [selectedBatchIds, allSegments])
 
   // Inspection-mode Keyboard Shortcuts
   useEffect(() => {
@@ -454,6 +484,23 @@ export const MediaInspectionWorkspace: React.FC = () => {
                   )
                 })}
               </div>
+              {fullyRejectedAssetIds.length > 0 && (
+                <button
+                  onClick={() => {
+                    const ok = window.confirm(
+                      `确定从当前工程移除 ${fullyRejectedAssetIds.length} 个已全部标为「排除」的素材吗？\n\n仅从工程与时间轴中移除，绝不会删除电脑硬盘中的原始文件。`,
+                    )
+                    if (ok) {
+                      void removeAssetsFromProject(projectId, fullyRejectedAssetIds)
+                    }
+                  }}
+                  className="w-full py-1.5 px-2 rounded-md bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/35 text-rose-300 text-[11px] font-medium flex items-center justify-center gap-1 transition"
+                  title="一键从工程移除所有片段均已标记为「排除」的素材（硬盘原片不删除）"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>移除已排除素材 ({fullyRejectedAssetIds.length})</span>
+                </button>
+              )}
             </div>
 
             {/* Sort Selector */}
@@ -516,6 +563,21 @@ export const MediaInspectionWorkspace: React.FC = () => {
                       排除
                     </button>
                   </div>
+                  <button
+                    onClick={() => {
+                      const ok = window.confirm(
+                        `确定将选中的 ${selectedBatchAssetIds.length} 个素材从当前工程移除吗？\n\n将一并移除其初检镜头和时间轴片段，绝不会删除电脑硬盘中的原始文件。`,
+                      )
+                      if (ok) {
+                        void removeAssetsFromProject(projectId, selectedBatchAssetIds)
+                      }
+                    }}
+                    className="w-full py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-300 text-[10.5px] font-medium flex items-center justify-center gap-1 transition"
+                    title="从当前工程中移除所选镜头对应的导入素材（硬盘原片保留）"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>移除所选素材 ({selectedBatchAssetIds.length})</span>
+                  </button>
                   <button
                     onClick={clearBatchSelect}
                     className="w-full py-1 rounded bg-[#212531] hover:bg-[#2B3040] text-[10px] text-zinc-400"

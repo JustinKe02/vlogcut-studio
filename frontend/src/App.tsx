@@ -99,6 +99,18 @@ export function App() {
           st.setProjectModalOpen(false)
         } else if (st.toolMode !== 'select') {
           st.setToolMode('select')
+        } else if (
+          st.selectedClipIds.length +
+            st.selectedBgmIds.length +
+            st.selectedVoiceoverIds.length +
+            st.selectedSubtitleIds.length +
+            st.selectedOverlayIds.length +
+            st.selectedAdjustmentIds.length +
+            st.selectedEffectIds.length +
+            st.selectedStickerIds.length >
+          1
+        ) {
+          st.clearAllSelections()
         }
         return
       }
@@ -153,6 +165,9 @@ export function App() {
         } else if (key === 'v') {
           e.preventDefault()
           st.pasteClip()
+        } else if (key === 'a' && !e.shiftKey) {
+          e.preventDefault()
+          st.selectAllTimelineItems()
         } else if (key === 'd') {
           e.preventDefault()
           if (st.selectedClipId) st.duplicateClip(st.selectedClipId)
@@ -187,6 +202,20 @@ export function App() {
         e.preventDefault()
         st.clearTimelineInOut()
         st.showToast('已清除入出点选区', 'info')
+        return
+      }
+
+      // Alt + A: Track Select Backward (向左全选工具)
+      if (e.altKey && key === 'a') {
+        e.preventDefault()
+        st.setToolMode('select_backward')
+        return
+      }
+
+      // Shift + A: Track Select Forward (向右全选 / 向后全选工具)
+      if (e.shiftKey && key === 'a') {
+        e.preventDefault()
+        st.setToolMode('select_forward')
         return
       }
 
@@ -263,7 +292,19 @@ export function App() {
         e.preventDefault()
         st.setPreviewFullscreen(!st.previewFullscreen)
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
-        if (st.selectedEffectId && !st.trackLocks['FX']) {
+        const multiCount =
+          st.selectedClipIds.length +
+          st.selectedBgmIds.length +
+          st.selectedVoiceoverIds.length +
+          st.selectedSubtitleIds.length +
+          st.selectedOverlayIds.length +
+          st.selectedAdjustmentIds.length +
+          st.selectedEffectIds.length +
+          st.selectedStickerIds.length
+        if (multiCount > 1) {
+          e.preventDefault()
+          st.deleteAllSelectedItems()
+        } else if (st.selectedEffectId && !st.trackLocks['FX']) {
           e.preventDefault()
           st.deleteEffectClip(st.selectedEffectId)
         } else if (st.selectedStickerId && !st.trackLocks['STK']) {

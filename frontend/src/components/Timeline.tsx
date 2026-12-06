@@ -2,13 +2,17 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlignHorizontalJustifyStart,
   ArrowLeft,
+  ArrowLeftFromLine,
   ArrowLeftToLine,
   ArrowRight,
+  ArrowRightFromLine,
   ArrowRightToLine,
   AudioWaveform,
   Bookmark,
   Camera,
+  ChevronDown,
   Copy,
+  Crop,
   Eye,
   EyeOff,
   Film,
@@ -25,6 +29,7 @@ import {
   Music,
   Plus,
   Redo2,
+  RotateCw,
   ScanLine,
   Scissors,
   SlidersHorizontal,
@@ -39,16 +44,18 @@ import {
   Volume2,
   VolumeX,
   Wand2,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
 import { api } from '../api/client'
-import { useEditorStore } from '../store/editorStore'
+import { useEditorStore, type MultiTrackDragSnapshot } from '../store/editorStore'
 import type { TimelineClip, WaveformData } from '../types'
 import { resolveApiUrl } from '../utils/nativeBridge'
 import {
   clipDuration,
   computeSnapTime,
+  findActiveV1AtTime,
   formatTimecode,
   getAudioTrackCount,
   getSubtitleTrackCount,
@@ -139,12 +146,19 @@ export const Timeline: React.FC = () => {
     selectedClipId,
     selectedClipIds,
     selectedSubtitleId,
+    selectedSubtitleIds,
     selectedBgmId,
+    selectedBgmIds,
     selectedVoiceoverId,
+    selectedVoiceoverIds,
     selectedAdjustmentId,
+    selectedAdjustmentIds,
     selectedEffectId,
+    selectedEffectIds,
     selectedStickerId,
+    selectedStickerIds,
     selectedOverlayId,
+    selectedOverlayIds,
     toolMode,
     magnetEnabled,
     linkEnabled,
@@ -179,7 +193,15 @@ export const Timeline: React.FC = () => {
     selectClip,
     setSelectedClipIds,
     toggleClipInSelection,
+    clearAllSelections,
+    selectAllTimelineItems,
+    selectTimelineDirection,
     deleteSelectedClips,
+    deleteAllSelectedItems,
+    moveSelectedItemsFromSnapshot,
+    moveClipAcrossTracks,
+    reorderV1ClipToIndex,
+    openCropModal,
     selectSubtitle,
     selectBgm,
     selectVoiceover,
@@ -212,7 +234,6 @@ export const Timeline: React.FC = () => {
     toggleClipDisabled,
     moveV1Clip,
     moveV1ClipFree,
-    reorderV1Clips,
     createCompoundClip,
     uncompoundClip,
     trimClip,
@@ -273,12 +294,13 @@ export const Timeline: React.FC = () => {
   const recChunksRef = useRef<Blob[]>([])
   const recStartTlRef = useRef<number>(0)
 
-  const [dragClipId, setDragClipId] = useState<string | null>(null)
+  const didDragRef = useRef<boolean>(false)
   const [scrubbing, setScrubbing] = useState(false)
   const [razorHoverX, setRazorHoverX] = useState<number | null>(null)
   const [snapGuideX, setSnapGuideX] = useState<number | null>(null)
   const [dropTrackHighlight, setDropTrackHighlight] = useState<string | null>(null)
   const [showAddTrackMenu, setShowAddTrackMenu] = useState(false)
+  const [toolMenuPos, setToolMenuPos] = useState<{ x: number; y: number } | null>(null)
   const [editingSeqId, setEditingSeqId] = useState<string | null>(null)
   const [editingSeqName, setEditingSeqName] = useState('')
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; clipId: string } | null>(null)
@@ -312,14 +334,24 @@ export const Timeline: React.FC = () => {
     speed: number
   } | null>(null)
 
-  const [overlayMoveState, setOverlayMoveState] = useState<{
+  const [videoClipDrag, setVideoClipDrag] = useState<{
     clipId: string
     startX: number
     startY: number
     origTlStart: number
-    origRank: number
-    maxRank: number
+    origTrack: string
     clipDur: number
+    snapCandidates: number[]
+  } | null>(null)
+
+  const [groupDragState, setGroupDragState] = useState<{
+    startX: number
+    anchorOrigStart: number
+    minDelta: number
+    maxDelta: number
+    snapshot: MultiTrackDragSnapshot
+    snapCandidates: number[]
+    clickedFallback?: { kind: 'clip' | 'bgm' | 'vo' | 'sub' | 'ov' | 'adj' | 'fx' | 'stk'; id: string }
   } | null>(null)
 
   const [bgmDragState, setBgmDragState] = useState<{
@@ -380,13 +412,6 @@ export const Timeline: React.FC = () => {
     startX: number
     origVal: number
     maxDur: number
-  } | null>(null)
-
-  const [v1FreeDrag, setV1FreeDrag] = useState<{
-    clipId: string
-    startX: number
-    origTlStart: number
-    clipDur: number
   } | null>(null)
 
   const [kfDrag, setKfDrag] = useState<{
@@ -508,16 +533,17 @@ export const Timeline: React.FC = () => {
 
   // Close floating popovers on outside click
   useEffect(() => {
-    if (!contextMenu && !itemContextMenu && !transitionPopover && !showAddTrackMenu) return
+    if (!contextMenu && !itemContextMenu && !transitionPopover && !showAddTrackMenu && !toolMenuPos) return
     const close = () => {
       setContextMenu(null)
       setItemContextMenu(null)
       setTransitionPopover(null)
       setShowAddTrackMenu(false)
+      setToolMenuPos(null)
     }
     window.addEventListener('click', close)
     return () => window.removeEventListener('click', close)
-  }, [contextMenu, itemContextMenu, transitionPopover, showAddTrackMenu])
+  }, [contextMenu, itemContextMenu, transitionPopover, showAddTrackMenu, toolMenuPos])
 
   // 1. Video clip edge trim (V1 AND V2..V8 overlays!)
   useEffect(() => {
@@ -559,44 +585,110 @@ export const Timeline: React.FC = () => {
     }
   }, [trimState, pxPerSec, trimClip, moveOverlayClip, setPlayhead, pushUndoSnapshot])
 
-  // 2. Overlay Video Clip (V2..V8) free horizontal + vertical cross-track drag with magnetic snap!
+  // 2. Unified Video Clip Drag: V1 ↔ V2..V8 bidirectional cross-track + magnetic V1 reorder + free V1 placement!
   useEffect(() => {
-    if (!overlayMoveState) return
+    if (!videoClipDrag) return
     let snappedUndo = false
     const onMove = (e: MouseEvent) => {
-      const dx = e.clientX - overlayMoveState.startX
-      const dy = e.clientY - overlayMoveState.startY
+      const dx = e.clientX - videoClipDrag.startX
+      const dy = e.clientY - videoClipDrag.startY
       if (!snappedUndo && Math.abs(dx) < 3 && Math.abs(dy) < 6) return
       if (!snappedUndo) {
         pushUndoSnapshot()
         snappedUndo = true
+        didDragRef.current = true
       }
-      const rawStart = Math.max(0, overlayMoveState.origTlStart + dx / pxPerSec)
+      const st = useEditorStore.getState()
+      const proj = st.project
+      if (!proj) return
+      const curClip = proj.clips.find((c) => c.id === videoClipDrag.clipId)
+      if (!curClip) return
+
+      // Determine target video track lane from pointer Y across [data-video-lane] DOM rows
+      let targetTrack = curClip.track
+      const container = scrollRef.current
+      if (container) {
+        const lanes = Array.from(container.querySelectorAll<HTMLElement>('[data-video-lane]'))
+        let matched: string | null = null
+        let v1Rect: DOMRect | null = null
+        let topOverlayRect: DOMRect | null = null
+        let topOverlayRank = 1
+        for (const lane of lanes) {
+          const tr = lane.dataset.videoLane || ''
+          const r = lane.getBoundingClientRect()
+          if (tr === 'V1') v1Rect = r
+          const rk = videoTrackRank(tr)
+          if (rk > topOverlayRank) {
+            topOverlayRank = rk
+            topOverlayRect = r
+          }
+          if (e.clientY >= r.top && e.clientY <= r.bottom) {
+            matched = tr
+          }
+        }
+        if (matched) {
+          targetTrack = matched
+        } else if (v1Rect && e.clientY >= v1Rect.top) {
+          targetTrack = 'V1'
+        } else if (topOverlayRect && e.clientY < topOverlayRect.top) {
+          const extraSteps = Math.max(0, Math.floor((topOverlayRect.top - e.clientY) / 36))
+          const nextRank = Math.min(8, topOverlayRank + (extraSteps > 0 ? 1 : 0))
+          targetTrack = `V${Math.max(2, nextRank)}`
+        } else if (v1Rect && e.clientY < v1Rect.top) {
+          targetTrack = 'V2'
+        }
+      }
+
+      if (st.trackLocks[targetTrack]) {
+        targetTrack = curClip.track
+      }
+      setDropTrackHighlight(targetTrack !== curClip.track ? targetTrack : null)
+
+      const rawStart = Math.max(0, videoClipDrag.origTlStart + dx / pxPerSec)
       let finalStart = rawStart
-      if (snapEnabled) {
-        const sHead = computeSnapTime(rawStart, snapPoints, pxPerSec)
-        const sTail = computeSnapTime(rawStart + overlayMoveState.clipDur, snapPoints, pxPerSec)
+      if (snapEnabled && !(targetTrack === 'V1' && curClip.track === 'V1' && st.magnetEnabled)) {
+        const sHead = computeSnapTime(rawStart, videoClipDrag.snapCandidates, pxPerSec)
+        const sTail = computeSnapTime(rawStart + videoClipDrag.clipDur, videoClipDrag.snapCandidates, pxPerSec)
         if (sHead.snappedTo !== null) {
           finalStart = sHead.time
           setSnapGuideX(sHead.snappedTo * pxPerSec)
         } else if (sTail.snappedTo !== null) {
-          finalStart = Math.max(0, sTail.time - overlayMoveState.clipDur)
+          finalStart = Math.max(0, sTail.time - videoClipDrag.clipDur)
           setSnapGuideX(sTail.snappedTo * pxPerSec)
         } else {
           setSnapGuideX(null)
         }
+      } else {
+        setSnapGuideX(null)
       }
-      // Video overlay tracks stack UPWARD (dragging up = negative dy = higher V rank!)
-      const dRank = Math.round(-dy / 40)
-      const nextRank = Math.max(2, Math.min(8, overlayMoveState.origRank + dRank))
-      const targetTrack = `V${nextRank}`
-      if (!useEditorStore.getState().trackLocks[targetTrack]) {
-        moveOverlayClip(overlayMoveState.clipId, finalStart, targetTrack, true)
+
+      if (targetTrack === 'V1' && curClip.track === 'V1') {
+        if (st.magnetEnabled) {
+          const el = scrollRef.current
+          const cursorTime = el
+            ? Math.max(0, e.clientX - el.getBoundingClientRect().left + el.scrollLeft) / pxPerSec
+            : finalStart + videoClipDrag.clipDur / 2
+          const otherV1 = proj.clips.filter((c) => c.track === 'V1' && c.id !== videoClipDrag.clipId)
+          let targetIdx = 0
+          for (const oc of otherV1) {
+            const mid = oc.disabled ? oc.timeline_start : oc.timeline_start + clipDuration(oc) / 2
+            if (cursorTime > mid) targetIdx += 1
+          }
+          reorderV1ClipToIndex(videoClipDrag.clipId, targetIdx, true)
+        } else {
+          moveV1ClipFree(videoClipDrag.clipId, finalStart, true)
+        }
+      } else {
+        moveClipAcrossTracks(videoClipDrag.clipId, targetTrack, finalStart, true)
       }
     }
     const onUp = () => {
-      setOverlayMoveState(null)
+      setVideoClipDrag(null)
       setSnapGuideX(null)
+      setDropTrackHighlight(null)
+      requestAnimationFrame(() => {
+        didDragRef.current = false
+      })
     }
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', onUp)
@@ -604,7 +696,7 @@ export const Timeline: React.FC = () => {
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
     }
-  }, [overlayMoveState, pxPerSec, snapEnabled, snapPoints, moveOverlayClip, pushUndoSnapshot])
+  }, [videoClipDrag, pxPerSec, snapEnabled, moveClipAcrossTracks, reorderV1ClipToIndex, moveV1ClipFree, pushUndoSnapshot])
 
   // 3. Independent Audio Track (BGM / SFX / Extracted) move + cross-track A1..A8 + edge trim
   useEffect(() => {
@@ -866,25 +958,51 @@ export const Timeline: React.FC = () => {
     }
   }, [fadeDrag, pxPerSec, updateClipAudio])
 
-  // 9. Non-Magnetic V1 Free Drag (allows intentional gaps on V1 when magnetEnabled is OFF!)
+  // 9. Multi-Track Synchronized Group Drag (for 向右全选 / 向左全选 / 框选 / 多选)
   useEffect(() => {
-    if (!v1FreeDrag) return
+    if (!groupDragState) return
     let snappedUndo = false
     const onMove = (e: MouseEvent) => {
-      const dx = e.clientX - v1FreeDrag.startX
+      const dx = e.clientX - groupDragState.startX
       if (!snappedUndo && Math.abs(dx) < 3) return
       if (!snappedUndo) {
         pushUndoSnapshot()
         snappedUndo = true
+        didDragRef.current = true
       }
-      const raw = Math.max(0, v1FreeDrag.origTlStart + dx / pxPerSec)
-      const snapped = snapEnabled ? computeSnapTime(raw, snapPoints, pxPerSec) : { time: raw, snappedTo: null }
-      setSnapGuideX(snapped.snappedTo !== null ? snapped.snappedTo * pxPerSec : null)
-      moveV1ClipFree(v1FreeDrag.clipId, snapped.time, true)
+      let delta = dx / pxPerSec
+      if (snapEnabled && groupDragState.snapCandidates.length > 0) {
+        const rawAnchor = groupDragState.anchorOrigStart + delta
+        const s = computeSnapTime(rawAnchor, groupDragState.snapCandidates, pxPerSec)
+        if (s.snappedTo !== null) {
+          delta = s.time - groupDragState.anchorOrigStart
+          setSnapGuideX(s.snappedTo * pxPerSec)
+        } else {
+          setSnapGuideX(null)
+        }
+      } else {
+        setSnapGuideX(null)
+      }
+      const clampedDelta = Math.max(groupDragState.minDelta, Math.min(groupDragState.maxDelta, delta))
+      moveSelectedItemsFromSnapshot(groupDragState.snapshot, clampedDelta, true)
     }
     const onUp = () => {
-      setV1FreeDrag(null)
+      if (!snappedUndo && groupDragState.clickedFallback) {
+        const fb = groupDragState.clickedFallback
+        if (fb.kind === 'clip') selectClip(fb.id)
+        else if (fb.kind === 'bgm') selectBgm(fb.id)
+        else if (fb.kind === 'vo') selectVoiceover(fb.id)
+        else if (fb.kind === 'sub') selectSubtitle(fb.id)
+        else if (fb.kind === 'ov') selectOverlay(fb.id)
+        else if (fb.kind === 'adj') selectAdjustment(fb.id)
+        else if (fb.kind === 'fx') selectEffect(fb.id)
+        else if (fb.kind === 'stk') selectSticker(fb.id)
+      }
+      setGroupDragState(null)
       setSnapGuideX(null)
+      requestAnimationFrame(() => {
+        didDragRef.current = false
+      })
     }
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', onUp)
@@ -892,7 +1010,21 @@ export const Timeline: React.FC = () => {
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
     }
-  }, [v1FreeDrag, pxPerSec, snapEnabled, snapPoints, moveV1ClipFree, pushUndoSnapshot])
+  }, [
+    groupDragState,
+    pxPerSec,
+    snapEnabled,
+    moveSelectedItemsFromSnapshot,
+    pushUndoSnapshot,
+    selectClip,
+    selectBgm,
+    selectVoiceover,
+    selectSubtitle,
+    selectOverlay,
+    selectAdjustment,
+    selectEffect,
+    selectSticker,
+  ])
 
   // 10. Visual Video Keyframe Diamond horizontal drag
   useEffect(() => {
@@ -1203,7 +1335,7 @@ export const Timeline: React.FC = () => {
 
   const handleTrackMouseMove = (e: React.MouseEvent) => {
     const x = clientXToPx(e.clientX)
-    if (toolMode === 'razor') setRazorHoverX(x)
+    if (toolMode === 'razor' || toolMode === 'select_forward' || toolMode === 'select_backward') setRazorHoverX(x)
     else if (razorHoverX !== null) setRazorHoverX(null)
     if (scrubbing) {
       setPlayhead(x / pxPerSec)
@@ -1262,15 +1394,252 @@ export const Timeline: React.FC = () => {
     e.preventDefault()
     e.stopPropagation()
     setTransitionPopover(null)
-    selectClip(clipId)
-    const menuW = 210
-    const menuH = 400
+    if (!selectedClipIds.includes(clipId)) {
+      selectClip(clipId)
+    }
+    const menuW = 224
+    const menuH = 460
     const x = Math.min(e.clientX, window.innerWidth - menuW - 12)
     const y = Math.max(12, Math.min(e.clientY - 20, window.innerHeight - menuH - 12))
     setContextMenu({ x, y, clipId })
   }
 
+  const totalSelectedCount =
+    selectedClipIds.length +
+    selectedBgmIds.length +
+    selectedVoiceoverIds.length +
+    selectedSubtitleIds.length +
+    selectedOverlayIds.length +
+    selectedAdjustmentIds.length +
+    selectedEffectIds.length +
+    selectedStickerIds.length
+
+  const buildClipSnapCandidates = (excludeClipId: string) => {
+    const pts = new Set<number>([0, playhead])
+    for (const c of project.clips) {
+      if (c.disabled || c.id === excludeClipId) continue
+      pts.add(c.timeline_start)
+      pts.add(c.timeline_start + clipDuration(c))
+    }
+    for (const b of project.bgm_clips || []) {
+      const s0 = b.source_start || 0
+      const s1 = b.source_end > s0 ? b.source_end : b.duration
+      const spd = Math.max(0.5, b.speed || 1)
+      const dur = Math.max(0.1, (s1 - s0) / spd)
+      pts.add(b.timeline_start)
+      pts.add(b.timeline_start + dur)
+      for (const bt of b.beat_markers || []) {
+        if (bt >= s0 && bt <= s1) pts.add(b.timeline_start + (bt - s0) / spd)
+      }
+    }
+    for (const v of project.voiceover_clips || []) {
+      const s0 = v.source_start ?? 0
+      const s1 = v.source_end && v.source_end > s0 ? v.source_end : v.duration
+      const spd = Math.max(0.5, v.speed || 1)
+      pts.add(v.timeline_start)
+      pts.add(v.timeline_start + Math.max(0.1, (s1 - s0) / spd))
+    }
+    for (const m of project.markers || []) pts.add(m.time)
+    return Array.from(pts)
+  }
+
+  const startGroupDragFromCurrentSelection = (
+    startX: number,
+    anchorOrigStart: number,
+    clickedFallback?: { kind: 'clip' | 'bgm' | 'vo' | 'sub' | 'ov' | 'adj' | 'fx' | 'stk'; id: string },
+  ) => {
+    const st = useEditorStore.getState()
+    const proj = st.project
+    if (!proj) return false
+    const locks = st.trackLocks
+    const clipSet = new Set(st.selectedClipIds)
+    const bgmSet = new Set(st.selectedBgmIds)
+    const voSet = new Set(st.selectedVoiceoverIds)
+    const subSet = new Set(st.selectedSubtitleIds)
+    const ovSet = new Set(st.selectedOverlayIds)
+    const adjSet = new Set(st.selectedAdjustmentIds)
+    const fxSet = new Set(st.selectedEffectIds)
+    const stkSet = new Set(st.selectedStickerIds)
+
+    const snapshot: MultiTrackDragSnapshot = {
+      clipStarts: {},
+      bgmStarts: {},
+      voStarts: {},
+      subRanges: {},
+      overlayStarts: {},
+      adjStarts: {},
+      effectStarts: {},
+      stickerStarts: {},
+      hasV1Clip: false,
+    }
+    let minItemStart = Infinity
+    const selectedV1AssetIds = new Set<string>()
+    for (const c of proj.clips) {
+      if (c.disabled || !clipSet.has(c.id) || locks[c.track]) continue
+      snapshot.clipStarts[c.id] = c.timeline_start
+      if (c.track === 'V1') {
+        snapshot.hasV1Clip = true
+        selectedV1AssetIds.add(c.asset_id)
+      }
+      if (c.timeline_start < minItemStart) minItemStart = c.timeline_start
+    }
+    for (const b of proj.bgm_clips || []) {
+      if (b.disabled || !bgmSet.has(b.id) || locks[`A${(b.track_index ?? 0) + 1}`]) continue
+      snapshot.bgmStarts[b.id] = b.timeline_start
+      if (b.timeline_start < minItemStart) minItemStart = b.timeline_start
+    }
+    for (const v of proj.voiceover_clips || []) {
+      if (v.disabled || !voSet.has(v.id) || locks[`A${(v.track_index ?? 1) + 1}`]) continue
+      snapshot.voStarts[v.id] = v.timeline_start
+      if (v.timeline_start < minItemStart) minItemStart = v.timeline_start
+    }
+    const curMappedSubs = mapSubtitlesToTimeline(proj)
+    for (const ms of curMappedSubs) {
+      if (!subSet.has(ms.id) || locks[`T${(ms.track_index ?? 0) + 1}`]) continue
+      const raw = proj.subtitles.find((x) => x.id === ms.id)
+      if (!raw) continue
+      const isIndependent = !raw.asset_id || (raw.timeline_start != null && raw.timeline_end != null)
+      // Clip-bound subtitles automatically move with their parent V1 clip when that clip is also selected
+      if (!isIndependent && raw.asset_id && selectedV1AssetIds.has(raw.asset_id)) continue
+      if (!snapshot.subRanges[ms.id]) {
+        snapshot.subRanges[ms.id] = { start: ms.start, end: ms.end }
+        if (ms.start < minItemStart) minItemStart = ms.start
+      }
+    }
+    if (!locks['OV']) {
+      for (const o of proj.text_overlays || []) {
+        if (!ovSet.has(o.id)) continue
+        snapshot.overlayStarts[o.id] = o.timeline_start
+        if (o.timeline_start < minItemStart) minItemStart = o.timeline_start
+      }
+    }
+    if (!locks['ADJ']) {
+      for (const a of proj.adjustment_clips || []) {
+        if (!adjSet.has(a.id)) continue
+        snapshot.adjStarts[a.id] = a.timeline_start
+        if (a.timeline_start < minItemStart) minItemStart = a.timeline_start
+      }
+    }
+    if (!locks['FX']) {
+      for (const e of proj.effect_clips || []) {
+        if (e.disabled || !fxSet.has(e.id)) continue
+        snapshot.effectStarts[e.id] = e.timeline_start
+        if (e.timeline_start < minItemStart) minItemStart = e.timeline_start
+      }
+    }
+    if (!locks['STK']) {
+      for (const s of proj.sticker_clips || []) {
+        if (s.disabled || !stkSet.has(s.id)) continue
+        snapshot.stickerStarts[s.id] = s.timeline_start
+        if (s.timeline_start < minItemStart) minItemStart = s.timeline_start
+      }
+    }
+
+    if (!Number.isFinite(minItemStart)) return false
+
+    // Prevent selected V1 clips from overlapping adjacent unselected V1 clips
+    let minDelta = -minItemStart
+    let maxDelta = Infinity
+    if (snapshot.hasV1Clip) {
+      const activeV1 = proj.clips
+        .filter((c) => c.track === 'V1' && !c.disabled)
+        .sort((a, b) => a.timeline_start - b.timeline_start)
+      const selV1 = activeV1.filter((c) => snapshot.clipStarts[c.id] !== undefined)
+      const unselV1 = activeV1.filter((c) => snapshot.clipStarts[c.id] === undefined)
+      for (const sc of selV1) {
+        const scEnd = sc.timeline_start + clipDuration(sc)
+        for (const uc of unselV1) {
+          const ucEnd = uc.timeline_start + clipDuration(uc)
+          if (ucEnd <= sc.timeline_start + 0.01) {
+            minDelta = Math.max(minDelta, ucEnd - sc.timeline_start)
+          }
+          if (uc.timeline_start >= scEnd - 0.01) {
+            maxDelta = Math.min(maxDelta, uc.timeline_start - scEnd)
+          }
+        }
+      }
+      if (maxDelta < minDelta) maxDelta = minDelta
+    }
+
+    // Build snap points from UNSELECTED items + playhead + markers
+    const snapCands = new Set<number>([0, st.playhead])
+    for (const c of proj.clips) {
+      if (c.disabled || snapshot.clipStarts[c.id] !== undefined) continue
+      snapCands.add(c.timeline_start)
+      snapCands.add(c.timeline_start + clipDuration(c))
+    }
+    for (const b of proj.bgm_clips || []) {
+      if (b.disabled || snapshot.bgmStarts[b.id] !== undefined) continue
+      const s0 = b.source_start || 0
+      const s1 = b.source_end > s0 ? b.source_end : b.duration
+      const dur = Math.max(0.1, (s1 - s0) / Math.max(0.5, b.speed || 1))
+      snapCands.add(b.timeline_start)
+      snapCands.add(b.timeline_start + dur)
+    }
+    for (const m of proj.markers || []) snapCands.add(m.time)
+
+    setGroupDragState({
+      startX,
+      anchorOrigStart,
+      minDelta,
+      maxDelta,
+      snapshot,
+      snapCandidates: Array.from(snapCands),
+      clickedFallback,
+    })
+    return true
+  }
+
+  const tryStartExistingGroupDrag = (
+    e: React.MouseEvent,
+    kind: 'clip' | 'bgm' | 'vo' | 'sub' | 'ov' | 'adj' | 'fx' | 'stk',
+    id: string,
+    anchorOrigStart: number,
+  ): boolean => {
+    if (totalSelectedCount <= 1) return false
+    const inSel =
+      (kind === 'clip' && selectedClipIds.includes(id)) ||
+      (kind === 'bgm' && selectedBgmIds.includes(id)) ||
+      (kind === 'vo' && selectedVoiceoverIds.includes(id)) ||
+      (kind === 'sub' && selectedSubtitleIds.includes(id)) ||
+      (kind === 'ov' && selectedOverlayIds.includes(id)) ||
+      (kind === 'adj' && selectedAdjustmentIds.includes(id)) ||
+      (kind === 'fx' && selectedEffectIds.includes(id)) ||
+      (kind === 'stk' && selectedStickerIds.includes(id))
+    if (!inSel) return false
+    return startGroupDragFromCurrentSelection(e.clientX, anchorOrigStart, { kind, id })
+  }
+
+  const handleDirectionalMouseDown = (
+    e: React.MouseEvent,
+    itemStart: number,
+    itemEnd: number,
+    trackKey: string,
+  ): boolean => {
+    if (toolMode !== 'select_forward' && toolMode !== 'select_backward') return false
+    e.stopPropagation()
+    const dir = toolMode === 'select_forward' ? 'forward' : 'backward'
+    const anchor = dir === 'forward' ? itemStart : itemEnd
+    const count = selectTimelineDirection(anchor, dir, e.shiftKey ? trackKey : null)
+    if (count > 0) {
+      startGroupDragFromCurrentSelection(e.clientX, itemStart)
+    }
+    return true
+  }
+
   const selectedClip = project.clips.find((c) => c.id === selectedClipId) ?? null
+  const activePlayheadV1Clip = findActiveV1AtTime(project.clips, playhead)?.clip ?? null
+  const toolbarTargetClip = selectedClip ?? activePlayheadV1Clip
+  const toolbarTargetAsset = toolbarTargetClip
+    ? project.assets.find((a) => a.id === toolbarTargetClip.asset_id) ?? null
+    : null
+  const toolbarHasCrop = Boolean(
+    toolbarTargetClip?.transform.crop &&
+      (toolbarTargetClip.transform.crop.top > 0.001 ||
+        toolbarTargetClip.transform.crop.bottom > 0.001 ||
+        toolbarTargetClip.transform.crop.left > 0.001 ||
+        toolbarTargetClip.transform.crop.right > 0.001),
+  )
   const ctxClip = contextMenu ? project.clips.find((c) => c.id === contextMenu.clipId) ?? null : null
   const trClip = transitionPopover ? project.clips.find((c) => c.id === transitionPopover.clipId) ?? null : null
   const disabledCount = v1All.filter((c) => c.disabled).length
@@ -1452,23 +1821,68 @@ export const Timeline: React.FC = () => {
             )}
           </div>
 
-          {/* A / B Tool Switcher */}
+          {/* Jianying-Style Tool Switcher Dropdown (选择 A / 剃刀 B / 向右全选 Shift+A / 向左全选 Alt+A) */}
           <div className="flex items-center bg-[#111216] p-0.5 rounded border border-[#2A2E38] mr-0.5">
             <button
-              onClick={() => setToolMode('select')}
-              className={`px-1.5 py-0.5 rounded text-[11px] flex items-center gap-1 transition ${
+              onClick={() => {
+                if (toolMode === 'razor') setToolMode('select')
+                else setToolMode(toolMode === 'select' ? 'select' : 'select')
+              }}
+              className={`px-1.5 py-0.5 rounded-l text-[11px] flex items-center gap-1 transition ${
                 toolMode === 'select'
                   ? 'bg-[#282D38] text-[#00D4DA] font-medium'
-                  : 'text-zinc-400 hover:text-zinc-200'
+                  : toolMode === 'select_forward' || toolMode === 'select_backward'
+                    ? 'bg-[#00D4DA] text-[#090B0E] font-semibold'
+                    : 'text-zinc-400 hover:text-zinc-200'
               }`}
-              title="选择工具 (A)"
+              title={
+                toolMode === 'select_forward'
+                  ? '当前：向右全选工具 (Shift+A) — 点击轨道选中右侧全部，点此返回选择工具'
+                  : toolMode === 'select_backward'
+                    ? '当前：向左全选工具 (Alt+A) — 点击轨道选中左侧全部，点此返回选择工具'
+                    : '选择工具 (A)'
+              }
             >
-              <MousePointer2 className="w-3 h-3" />
-              <span className="hidden xl:inline">选择</span>
+              {toolMode === 'select_forward' ? (
+                <ArrowRightFromLine className="w-3 h-3" />
+              ) : toolMode === 'select_backward' ? (
+                <ArrowLeftFromLine className="w-3 h-3" />
+              ) : (
+                <MousePointer2 className="w-3 h-3" />
+              )}
+              <span className="hidden xl:inline">
+                {toolMode === 'select_forward'
+                  ? '向右全选'
+                  : toolMode === 'select_backward'
+                    ? '向左全选'
+                    : '选择'}
+              </span>
+            </button>
+            <button
+              onClick={(e) => {
+                e.stopPropagation()
+                if (toolMenuPos) {
+                  setToolMenuPos(null)
+                } else {
+                  const rect = e.currentTarget.getBoundingClientRect()
+                  setToolMenuPos({
+                    x: Math.max(8, Math.min(rect.left - 44, window.innerWidth - 236)),
+                    y: Math.min(rect.bottom + 4, window.innerHeight - 250),
+                  })
+                }
+              }}
+              className={`px-1 py-0.5 rounded-r border-l border-[#262A34] transition ${
+                toolMenuPos || toolMode === 'select_forward' || toolMode === 'select_backward'
+                  ? 'bg-[#282D38] text-[#00D4DA]'
+                  : 'text-zinc-400 hover:text-zinc-100 hover:bg-[#1E222B]'
+              }`}
+              title="切换工具：选择 / 剃刀 / 向右全选 / 向左全选"
+            >
+              <ChevronDown className="w-3 h-3" />
             </button>
             <button
               onClick={() => setToolMode('razor')}
-              className={`px-1.5 py-0.5 rounded text-[11px] flex items-center gap-1 transition ${
+              className={`ml-0.5 px-1.5 py-0.5 rounded text-[11px] flex items-center gap-1 transition ${
                 toolMode === 'razor'
                   ? 'bg-[#00D4DA] text-[#090B0E] font-semibold'
                   : 'text-zinc-400 hover:text-zinc-200'
@@ -1479,6 +1893,95 @@ export const Timeline: React.FC = () => {
               <span className="hidden xl:inline">剃刀</span>
             </button>
           </div>
+          {toolMenuPos && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              style={{ left: toolMenuPos.x, top: toolMenuPos.y }}
+              className="fixed z-50 w-56 bg-[#1C1F27] border border-[#323846] rounded-lg shadow-2xl py-1 text-xs text-zinc-200"
+            >
+              <button
+                onClick={() => {
+                  setToolMode('select')
+                  setToolMenuPos(null)
+                }}
+                className={`w-full px-3 py-1.5 hover:bg-[#272B36] flex items-center justify-between ${
+                  toolMode === 'select' ? 'text-[#00D4DA] font-medium bg-[#00D4DA]/10' : ''
+                }`}
+              >
+                <span className="flex items-center gap-2"><MousePointer2 className="w-3.5 h-3.5" />选择工具</span>
+                <span className="text-[10px] font-mono text-zinc-400">A</span>
+              </button>
+              <button
+                onClick={() => {
+                  setToolMode('razor')
+                  setToolMenuPos(null)
+                }}
+                className={`w-full px-3 py-1.5 hover:bg-[#272B36] flex items-center justify-between ${
+                  toolMode === 'razor' ? 'text-[#00D4DA] font-medium bg-[#00D4DA]/10' : ''
+                }`}
+              >
+                <span className="flex items-center gap-2"><Scissors className="w-3.5 h-3.5" />剃刀分割工具</span>
+                <span className="text-[10px] font-mono text-zinc-400">B</span>
+              </button>
+              <button
+                onClick={() => {
+                  setToolMode('select_forward')
+                  setToolMenuPos(null)
+                }}
+                className={`w-full px-3 py-1.5 hover:bg-[#272B36] flex items-center justify-between ${
+                  toolMode === 'select_forward' ? 'text-[#00D4DA] font-medium bg-[#00D4DA]/10' : ''
+                }`}
+                title="点击时间轴任意处选中右侧全轨片段（按住 Shift 仅选单轨），可直接整组拖动"
+              >
+                <span className="flex items-center gap-2"><ArrowRightFromLine className="w-3.5 h-3.5 text-[#00D4DA]" />向右全选（向后全选）</span>
+                <span className="text-[10px] font-mono text-zinc-400">Shift+A</span>
+              </button>
+              <button
+                onClick={() => {
+                  setToolMode('select_backward')
+                  setToolMenuPos(null)
+                }}
+                className={`w-full px-3 py-1.5 hover:bg-[#272B36] flex items-center justify-between ${
+                  toolMode === 'select_backward' ? 'text-[#00D4DA] font-medium bg-[#00D4DA]/10' : ''
+                }`}
+                title="点击时间轴任意处选中左侧全轨片段（按住 Shift 仅选单轨），可直接整组拖动"
+              >
+                <span className="flex items-center gap-2"><ArrowLeftFromLine className="w-3.5 h-3.5 text-[#00D4DA]" />向左全选</span>
+                <span className="text-[10px] font-mono text-zinc-400">Alt+A</span>
+              </button>
+              <div className="my-1 border-t border-[#2A2F3B]" />
+              <button
+                onClick={() => {
+                  selectTimelineDirection(playhead, 'forward', null)
+                  setToolMenuPos(null)
+                }}
+                className="w-full px-3 py-1.5 hover:bg-[#272B36] flex items-center justify-between text-zinc-300"
+              >
+                <span className="flex items-center gap-2"><ArrowRightFromLine className="w-3.5 h-3.5 text-zinc-400" />立即全选播放头右侧</span>
+                <span className="text-[10px] text-zinc-500">全轨</span>
+              </button>
+              <button
+                onClick={() => {
+                  selectTimelineDirection(playhead, 'backward', null)
+                  setToolMenuPos(null)
+                }}
+                className="w-full px-3 py-1.5 hover:bg-[#272B36] flex items-center justify-between text-zinc-300"
+              >
+                <span className="flex items-center gap-2"><ArrowLeftFromLine className="w-3.5 h-3.5 text-zinc-400" />立即全选播放头左侧</span>
+                <span className="text-[10px] text-zinc-500">全轨</span>
+              </button>
+              <button
+                onClick={() => {
+                  selectAllTimelineItems()
+                  setToolMenuPos(null)
+                }}
+                className="w-full px-3 py-1.5 hover:bg-[#272B36] flex items-center justify-between text-zinc-300"
+              >
+                <span className="flex items-center gap-2"><Layers className="w-3.5 h-3.5 text-zinc-400" />全选时间轴全部片段</span>
+                <span className="text-[10px] font-mono text-zinc-400">Ctrl+A</span>
+              </button>
+            </div>
+          )}
 
           <button onClick={undo} disabled={!past.length} className="p-1.5 rounded hover:bg-[#262A33] disabled:opacity-30 text-zinc-300" title="撤销 (Ctrl+Z)">
             <Undo2 className="w-3.5 h-3.5" />
@@ -1500,13 +2003,11 @@ export const Timeline: React.FC = () => {
           <button onClick={trimRightAtPlayhead} className="p-1.5 rounded hover:bg-[#262A33] text-zinc-300 hover:text-[#00D4DA]" title="向右删 (W)">
             <ArrowRightToLine className="w-3.5 h-3.5" />
           </button>
-          <button onClick={freezeFrameAtPlayhead} className="p-1.5 rounded hover:bg-[#262A33] text-sky-300" title="定格当前帧插入 3 秒静态画面">
-            <Camera className="w-3.5 h-3.5" />
-          </button>
 
           <button
             onClick={() => {
-              if (selectedEffectId) deleteEffectClip(selectedEffectId)
+              if (totalSelectedCount > 1) deleteAllSelectedItems()
+              else if (selectedEffectId) deleteEffectClip(selectedEffectId)
               else if (selectedStickerId) deleteStickerClip(selectedStickerId)
               else if (selectedOverlayId) deleteTextOverlay(selectedOverlayId)
               else if (selectedAdjustmentId) deleteAdjustmentClip(selectedAdjustmentId)
@@ -1517,8 +2018,8 @@ export const Timeline: React.FC = () => {
               else if (selectedClipId) deleteClip(selectedClipId)
             }}
             disabled={
+              totalSelectedCount === 0 &&
               !selectedClipId &&
-              !selectedClipIds.length &&
               !selectedSubtitleId &&
               !selectedBgmId &&
               !selectedVoiceoverId &&
@@ -1528,10 +2029,81 @@ export const Timeline: React.FC = () => {
               !selectedOverlayId
             }
             className="p-1.5 rounded hover:bg-red-500/20 disabled:opacity-30 text-zinc-300 hover:text-red-300"
-            title="删除选中项 (Del)"
+            title={totalSelectedCount > 1 ? `批量删除已选 ${totalSelectedCount} 项 (Del)` : '删除选中项 (Del)'}
           >
             <Trash2 className="w-3.5 h-3.5" />
           </button>
+
+          <div className="w-px h-4 bg-[#2D313B] mx-0.5" />
+
+          {/* Jianying-Style Quick Transform & Crop Group (定格 / 镜像 / 旋转90° / 裁剪) */}
+          <button onClick={freezeFrameAtPlayhead} className="p-1.5 rounded hover:bg-[#262A33] text-sky-300" title="定格当前帧插入 3 秒静态画面">
+            <Camera className="w-3.5 h-3.5" />
+          </button>
+          <button
+            disabled={!toolbarTargetClip}
+            onClick={() => {
+              if (!toolbarTargetClip) return
+              if (selectedClipId !== toolbarTargetClip.id) selectClip(toolbarTargetClip.id)
+              updateClipTransform(toolbarTargetClip.id, {
+                flip_horizontal: !toolbarTargetClip.transform.flip_horizontal,
+              })
+            }}
+            className={`p-1.5 rounded transition disabled:opacity-30 ${
+              toolbarTargetClip?.transform.flip_horizontal
+                ? 'bg-[#00D4DA]/20 text-[#00D4DA] hover:bg-[#00D4DA]/30'
+                : 'text-zinc-300 hover:bg-[#262A33] hover:text-white'
+            }`}
+            title={toolbarTargetClip?.transform.flip_horizontal ? '取消水平镜像翻转' : '水平镜像翻转'}
+          >
+            <FlipHorizontal2 className="w-3.5 h-3.5" />
+          </button>
+          <button
+            disabled={!toolbarTargetClip}
+            onClick={() => {
+              if (!toolbarTargetClip) return
+              if (selectedClipId !== toolbarTargetClip.id) selectClip(toolbarTargetClip.id)
+              const nextRot = ((Math.round((toolbarTargetClip.transform.rotation || 0) / 90) * 90 + 90) % 360)
+              updateClipTransform(toolbarTargetClip.id, { rotation: nextRot })
+            }}
+            className={`p-1.5 rounded transition disabled:opacity-30 ${
+              toolbarTargetClip && Math.abs(toolbarTargetClip.transform.rotation || 0) > 0.5
+                ? 'bg-[#00D4DA]/20 text-[#00D4DA] hover:bg-[#00D4DA]/30'
+                : 'text-zinc-300 hover:bg-[#262A33] hover:text-white'
+            }`}
+            title={`顺时针旋转 90°${toolbarTargetClip ? `（当前 ${Math.round(toolbarTargetClip.transform.rotation || 0)}°）` : ''}`}
+          >
+            <RotateCw className="w-3.5 h-3.5" />
+          </button>
+          <button
+            disabled={!toolbarTargetClip}
+            onClick={() => {
+              if (!toolbarTargetClip) return
+              if (selectedClipId !== toolbarTargetClip.id) selectClip(toolbarTargetClip.id)
+              openCropModal(toolbarTargetClip.id)
+            }}
+            className={`p-1.5 rounded transition disabled:opacity-30 flex items-center gap-1 ${
+              toolbarTargetClip && (toolbarTargetAsset?.media_type === 'image' || toolbarHasCrop)
+                ? 'bg-[#00D4DA]/20 border border-[#00D4DA]/50 text-[#00D4DA] hover:bg-[#00D4DA]/30'
+                : 'text-zinc-300 hover:bg-[#262A33] hover:text-[#00D4DA]'
+            }`}
+            title="画面裁剪与构图（支持 4:3 → 16:9 / 9:16 / 1:1 / 自由框选与水平拉直）"
+          >
+            <Crop className="w-3.5 h-3.5" />
+          </button>
+
+          {totalSelectedCount > 1 && (
+            <div className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#00D4DA]/15 border border-[#00D4DA]/45 text-[#00D4DA] text-[10px] font-medium">
+              <span>已选 {totalSelectedCount} 项</span>
+              <button
+                onClick={() => clearAllSelections()}
+                className="hover:text-white p-0.5 rounded"
+                title="取消多选 (Esc)"
+              >
+                <X className="w-2.5 h-2.5" />
+              </button>
+            </div>
+          )}
 
           {selectedClipIds.length > 1 && (
             <button
@@ -1972,7 +2544,20 @@ export const Timeline: React.FC = () => {
           onWheel={handleWheel}
           onMouseMove={handleTrackMouseMove}
           onMouseDown={(e) => {
-            if (e.button === 0 && toolMode === 'select' && (e.target as HTMLElement).dataset.emptyTrack === '1') {
+            if (e.button !== 0) return
+            const elTarget = e.target as HTMLElement
+            if (elTarget.dataset.emptyTrack !== '1') return
+            if (toolMode === 'select_forward' || toolMode === 'select_backward') {
+              const dir = toolMode === 'select_forward' ? 'forward' : 'backward'
+              const t = clientXToTime(e.clientX)
+              const trackKey = elTarget.dataset.trackKey || null
+              const count = selectTimelineDirection(t, dir, e.shiftKey ? trackKey : null)
+              if (count > 0) {
+                startGroupDragFromCurrentSelection(e.clientX, t)
+              }
+              return
+            }
+            if (toolMode === 'select') {
               const el = scrollRef.current
               if (!el) return
               const rect = el.getBoundingClientRect()
@@ -1984,13 +2569,19 @@ export const Timeline: React.FC = () => {
             }
           }}
           onClick={(e) => {
+            if (didDragRef.current) return
+            if (toolMode === 'select_forward' || toolMode === 'select_backward') return
             if ((e.target as HTMLElement).dataset.emptyTrack === '1') {
               setIsPlaying(false)
               setPlayhead(clientXToTime(e.clientX))
             }
           }}
           className={`flex-1 overflow-x-auto overflow-y-hidden relative bg-[#111215] self-start min-h-full ${
-            toolMode === 'razor' ? 'cursor-crosshair' : ''
+            toolMode === 'razor'
+              ? 'cursor-crosshair'
+              : toolMode === 'select_forward' || toolMode === 'select_backward'
+                ? 'cursor-pointer'
+                : ''
           }`}
         >
           <div style={{ width: timelineWidth, minWidth: '100%' }} className="relative min-h-full">
@@ -2026,16 +2617,18 @@ export const Timeline: React.FC = () => {
 
             {/* Adjustment Layer Track Lane (调节层 — Golden Amber Bar just like Jianying's 调节 7!) */}
             {adjustmentClips.length > 0 && (
-              <div data-empty-track="1" className="h-7 border-b border-[#1E2027] relative bg-yellow-500/[0.03]">
+              <div data-empty-track="1" data-track-key="ADJ" className="h-7 border-b border-[#1E2027] relative bg-yellow-500/[0.03]">
                 {!trackHidden['ADJ'] &&
                   adjustmentClips.map((adj) => {
-                    const isSel = selectedAdjustmentId === adj.id
+                    const isSel = selectedAdjustmentId === adj.id || selectedAdjustmentIds.includes(adj.id)
                     return (
                       <div
                         key={adj.id}
                         onMouseDown={(e) => {
                           if (e.button !== 0) return
+                          if (handleDirectionalMouseDown(e, adj.timeline_start, adj.timeline_start + adj.duration, 'ADJ')) return
                           e.stopPropagation()
+                          if (tryStartExistingGroupDrag(e, 'adj', adj.id, adj.timeline_start)) return
                           selectAdjustment(adj.id)
                           if (trackLocks['ADJ']) return
                           setAdjDragState({
@@ -2101,16 +2694,18 @@ export const Timeline: React.FC = () => {
 
             {/* Dedicated Effects Track Lane (特效轨) */}
             {effectClips.length > 0 && (
-              <div data-empty-track="1" className="h-7 border-b border-[#1E2027] relative bg-indigo-500/[0.04]">
+              <div data-empty-track="1" data-track-key="FX" className="h-7 border-b border-[#1E2027] relative bg-indigo-500/[0.04]">
                 {!trackHidden['FX'] &&
                   effectClips.map((ef) => {
-                    const isSel = selectedEffectId === ef.id
+                    const isSel = selectedEffectId === ef.id || selectedEffectIds.includes(ef.id)
                     return (
                       <div
                         key={ef.id}
                         onMouseDown={(e) => {
                           if (e.button !== 0) return
+                          if (handleDirectionalMouseDown(e, ef.timeline_start, ef.timeline_start + ef.duration, 'FX')) return
                           e.stopPropagation()
+                          if (tryStartExistingGroupDrag(e, 'fx', ef.id, ef.timeline_start)) return
                           selectEffect(ef.id)
                           if (trackLocks['FX']) return
                           setEfDragState({ efId: ef.id, mode: 'move', startX: e.clientX, origStart: ef.timeline_start, origDur: ef.duration })
@@ -2169,16 +2764,18 @@ export const Timeline: React.FC = () => {
 
             {/* Dedicated Stickers Track Lane (贴纸轨) */}
             {stickerClips.length > 0 && (
-              <div data-empty-track="1" className="h-7 border-b border-[#1E2027] relative bg-emerald-500/[0.04]">
+              <div data-empty-track="1" data-track-key="STK" className="h-7 border-b border-[#1E2027] relative bg-emerald-500/[0.04]">
                 {!trackHidden['STK'] &&
                   stickerClips.map((stk) => {
-                    const isSel = selectedStickerId === stk.id
+                    const isSel = selectedStickerId === stk.id || selectedStickerIds.includes(stk.id)
                     return (
                       <div
                         key={stk.id}
                         onMouseDown={(e) => {
                           if (e.button !== 0) return
+                          if (handleDirectionalMouseDown(e, stk.timeline_start, stk.timeline_start + stk.duration, 'STK')) return
                           e.stopPropagation()
+                          if (tryStartExistingGroupDrag(e, 'stk', stk.id, stk.timeline_start)) return
                           selectSticker(stk.id)
                           setPlayhead(stk.timeline_start)
                           if (trackLocks['STK']) return
@@ -2237,32 +2834,41 @@ export const Timeline: React.FC = () => {
             )}
 
             {/* Dedicated Track T 贴片 */}
-            <div data-empty-track="1" className="h-7 border-b border-[#1E2027] relative bg-[#15121A]/50">
+            <div data-empty-track="1" data-track-key="OV" className="h-7 border-b border-[#1E2027] relative bg-[#15121A]/50">
               {!trackMuted.OV &&
-                textOverlays.map((ov) => (
-                  <div
-                    key={ov.id}
-                    onMouseDown={(e) => {
-                      e.stopPropagation()
-                      selectOverlay(ov.id)
-                      setPlayhead(ov.timeline_start)
-                      if (trackLocks['OV']) return
-                      setOvDragState({
-                        ovId: ov.id,
-                        mode: 'move',
-                        startX: e.clientX,
-                        origStart: ov.timeline_start,
-                        origDur: ov.duration,
-                      })
-                    }}
-                    onContextMenu={(e) => {
-                      selectOverlay(ov.id)
-                      openItemContextMenu(e, 'ov', ov.id, ov.text, Boolean(trackLocks['OV']))
-                    }}
-                    style={{ left: ov.timeline_start * pxPerSec, width: Math.max(36, ov.duration * pxPerSec) }}
-                    className="group absolute top-0.5 bottom-0.5 rounded bg-fuchsia-500/25 border border-fuchsia-400/65 px-2 text-[10px] text-fuchsia-100 flex items-center justify-between gap-1 cursor-grab active:cursor-grabbing hover:bg-fuchsia-500/35 z-10"
-                    title={`标题/角标贴片: ${ov.text}`}
-                  >
+                textOverlays.map((ov) => {
+                  const isOvSel = selectedOverlayId === ov.id || selectedOverlayIds.includes(ov.id)
+                  return (
+                    <div
+                      key={ov.id}
+                      onMouseDown={(e) => {
+                        if (e.button !== 0) return
+                        if (handleDirectionalMouseDown(e, ov.timeline_start, ov.timeline_start + ov.duration, 'OV')) return
+                        e.stopPropagation()
+                        if (tryStartExistingGroupDrag(e, 'ov', ov.id, ov.timeline_start)) return
+                        selectOverlay(ov.id)
+                        setPlayhead(ov.timeline_start)
+                        if (trackLocks['OV']) return
+                        setOvDragState({
+                          ovId: ov.id,
+                          mode: 'move',
+                          startX: e.clientX,
+                          origStart: ov.timeline_start,
+                          origDur: ov.duration,
+                        })
+                      }}
+                      onContextMenu={(e) => {
+                        selectOverlay(ov.id)
+                        openItemContextMenu(e, 'ov', ov.id, ov.text, Boolean(trackLocks['OV']))
+                      }}
+                      style={{ left: ov.timeline_start * pxPerSec, width: Math.max(36, ov.duration * pxPerSec) }}
+                      className={`group absolute top-0.5 bottom-0.5 rounded px-2 text-[10px] flex items-center justify-between gap-1 cursor-grab active:cursor-grabbing border transition ${
+                        isOvSel
+                          ? 'bg-fuchsia-500/45 border-white text-white ring-1 ring-fuchsia-300 z-20'
+                          : 'bg-fuchsia-500/25 border-fuchsia-400/65 text-fuchsia-100 hover:bg-fuchsia-500/35 z-10'
+                      }`}
+                      title={`标题/角标贴片: ${ov.text}`}
+                    >
                     <span className="truncate pointer-events-none">{ov.text}</span>
                     {!trackLocks['OV'] && (
                       <>
@@ -2285,8 +2891,9 @@ export const Timeline: React.FC = () => {
                         />
                       </>
                     )}
-                  </div>
-                ))}
+                    </div>
+                  )
+                })}
             </div>
 
             {/* Dynamic Independent Subtitle Tracks (T1..T6) */}
@@ -2299,6 +2906,7 @@ export const Timeline: React.FC = () => {
                 <div
                   key={`sub_lane_${ti}`}
                   data-empty-track="1"
+                  data-track-key={lockKey}
                   onDoubleClick={(e) => {
                     if (!isLocked && (e.target as HTMLElement).dataset.emptyTrack === '1') {
                       e.stopPropagation()
@@ -2319,13 +2927,15 @@ export const Timeline: React.FC = () => {
                       const rawSub = project.subtitles.find((s) => s.id === sub.id)
                       const x = sub.start * pxPerSec
                       const w = Math.max(28, (sub.end - sub.start) * pxPerSec)
-                      const isSel = selectedSubtitleId === sub.id
+                      const isSel = selectedSubtitleId === sub.id || selectedSubtitleIds.includes(sub.id)
                       return (
                         <div
                           key={`${sub.id}_${sub.start}`}
                           onMouseDown={(e) => {
                             if (e.button !== 0) return
+                            if (handleDirectionalMouseDown(e, sub.start, sub.end, lockKey)) return
                             e.stopPropagation()
+                            if (tryStartExistingGroupDrag(e, 'sub', sub.id, sub.start)) return
                             selectSubtitle(sub.id)
                             setPlayhead(sub.start)
                             if (isLocked) return
@@ -2424,16 +3034,17 @@ export const Timeline: React.FC = () => {
               )
             })}
 
-            {/* Multi-Track Video Overlay Lanes (V8..V2 stacked UPWARD above V1 — Full Drag/Cross-Track/Trim/Drop!) */}
+            {/* Multi-Track Video Overlay Lanes (V8..V2 stacked UPWARD above V1 — Full Bidirectional Drag/Cross-Track/Trim/Drop!) */}
             {overlayVideoTracks.map((tr) => {
               const isLocked = Boolean(trackLocks[tr])
               const isHidden = Boolean(trackHidden[tr]) || (tr === 'V2' && trackMuted.V2)
               const trackClips = project.clips.filter((c) => c.track === tr && !c.disabled)
-              const rank = videoTrackRank(tr)
               return (
                 <div
                   key={`vlane_${tr}`}
                   data-empty-track="1"
+                  data-video-lane={tr}
+                  data-track-key={tr}
                   onDragOver={(e) => {
                     if (e.dataTransfer.types.includes('application/x-vlogcut-asset-id')) {
                       e.preventDefault()
@@ -2448,7 +3059,7 @@ export const Timeline: React.FC = () => {
                 >
                   {trackClips.length === 0 && (
                     <div className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-[9px] text-violet-300/30">
-                      拖入左侧视频/图片到 {tr} 画中画轨（支持自由拖动、上下跨轨与裁剪）
+                      拖入左侧素材或直接从 V1 主轨拖到 {tr} 画中画轨（支持自由拖动、上下跨轨与裁剪）
                     </div>
                   )}
                   {trackClips.map((c) => {
@@ -2463,6 +3074,7 @@ export const Timeline: React.FC = () => {
                         key={c.id}
                         onMouseDown={(e) => {
                           if (e.button !== 0) return
+                          if (handleDirectionalMouseDown(e, c.timeline_start, c.timeline_start + dur, tr)) return
                           e.stopPropagation()
                           if (toolMode === 'razor') {
                             if (!isLocked) splitClipAtTimelineTime(c.id, clientXToTime(e.clientX))
@@ -2472,28 +3084,33 @@ export const Timeline: React.FC = () => {
                             toggleClipInSelection(c.id)
                             return
                           }
+                          if (tryStartExistingGroupDrag(e, 'clip', c.id, c.timeline_start)) return
                           selectClip(c.id)
                           if (isLocked) return
-                          setOverlayMoveState({
+                          setVideoClipDrag({
                             clipId: c.id,
                             startX: e.clientX,
                             startY: e.clientY,
                             origTlStart: c.timeline_start,
-                            origRank: rank,
-                            maxRank: videoTrackCount,
+                            origTrack: tr,
                             clipDur: dur,
+                            snapCandidates: buildClipSnapCandidates(c.id),
                           })
                         }}
                         onContextMenu={(e) => openClipContextMenu(e, c.id)}
                         style={{ left: x, width: w }}
                         className={`group absolute top-1 bottom-1 rounded overflow-hidden flex items-center border transition ${
-                          toolMode === 'razor' ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'
+                          toolMode === 'razor'
+                            ? 'cursor-crosshair'
+                            : toolMode === 'select_forward' || toolMode === 'select_backward'
+                              ? 'cursor-pointer'
+                              : 'cursor-grab active:cursor-grabbing'
                         } ${isHidden ? 'opacity-40' : ''} ${
                           isSel
                             ? 'bg-violet-500/35 border-white text-white ring-1 ring-violet-300/60 z-20'
                             : 'bg-violet-900/45 border-violet-500/60 text-violet-100 hover:border-violet-300 z-10'
                         }`}
-                        title={`${asset?.name || '画中画'} (${dur.toFixed(1)}s) — 左右拖平移 · 上下拖跨视频轨(拖到顶自动建新轨) · 拖左右边裁剪`}
+                        title={`${asset?.name || '画中画'} (${dur.toFixed(1)}s) — 左右拖平移 · 上下拖跨视频轨(可拖回 V1 主轨或拖到顶建新轨) · 拖左右边裁剪`}
                       >
                         {stripUrl && (
                           <div
@@ -2584,6 +3201,8 @@ export const Timeline: React.FC = () => {
             {/* Centered Magnetic Spine: Track V1 Main Video Track + Embedded Mini Waveforms */}
             <div
               data-empty-track="1"
+              data-video-lane="V1"
+              data-track-key="V1"
               onDragOver={(e) => {
                 if (e.dataTransfer.types.includes('application/x-vlogcut-asset-id')) {
                   e.preventDefault()
@@ -2608,37 +3227,41 @@ export const Timeline: React.FC = () => {
                 return (
                   <React.Fragment key={clip.id}>
                     <div
-                      draggable={magnetEnabled && toolMode === 'select' && !clip.disabled && !isLocked}
-                      onDragStart={() => setDragClipId(clip.id)}
-                      onDragEnd={() => setDragClipId(null)}
-                      onDragOver={(e) => e.preventDefault()}
+                      onDragOver={(e) => {
+                        if (e.dataTransfer.types.includes('application/x-vlogcut-asset-id')) {
+                          e.preventDefault()
+                          setDropTrackHighlight('V1')
+                        }
+                      }}
                       onDrop={(e) => {
-                        e.preventDefault()
                         const droppedAsset = e.dataTransfer.getData('application/x-vlogcut-asset-id')
                         if (droppedAsset) {
+                          e.preventDefault()
                           handleDropAssetOnTrack(e, 'V1')
-                          return
                         }
-                        if (dragClipId && dragClipId !== clip.id && !isLocked) {
-                          reorderV1Clips(dragClipId, clip.id)
-                        }
-                        setDragClipId(null)
                       }}
                       onMouseDown={(e) => {
                         if (e.button !== 0) return
-                        if (!magnetEnabled && toolMode === 'select' && !clip.disabled && !isLocked && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+                        if (handleDirectionalMouseDown(e, clip.timeline_start, clip.timeline_start + dur, 'V1')) return
+                        if (toolMode === 'select' && !clip.disabled && !isLocked && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
                           e.stopPropagation()
+                          if (tryStartExistingGroupDrag(e, 'clip', clip.id, clip.timeline_start)) return
                           selectClip(clip.id)
-                          setV1FreeDrag({
+                          setVideoClipDrag({
                             clipId: clip.id,
                             startX: e.clientX,
+                            startY: e.clientY,
                             origTlStart: clip.timeline_start,
+                            origTrack: 'V1',
                             clipDur: dur,
+                            snapCandidates: buildClipSnapCandidates(clip.id),
                           })
                         }
                       }}
                       onClick={(e) => {
                         e.stopPropagation()
+                        if (didDragRef.current) return
+                        if (toolMode === 'select_forward' || toolMode === 'select_backward') return
                         if (toolMode === 'razor') {
                           if (!isLocked) splitClipAtTimelineTime(clip.id, clientXToTime(e.clientX))
                         } else if (e.shiftKey || e.ctrlKey || e.metaKey) {
@@ -2650,7 +3273,11 @@ export const Timeline: React.FC = () => {
                       onContextMenu={(e) => openClipContextMenu(e, clip.id)}
                       style={{ left: x, width: w }}
                       className={`group absolute top-1 bottom-1 rounded overflow-hidden border transition ${
-                        toolMode === 'razor' ? 'cursor-crosshair' : !magnetEnabled ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
+                        toolMode === 'razor'
+                          ? 'cursor-crosshair'
+                          : toolMode === 'select_forward' || toolMode === 'select_backward'
+                            ? 'cursor-pointer'
+                            : 'cursor-grab active:cursor-grabbing'
                       } ${
                         clip.disabled
                           ? 'bg-red-950/30 border-red-500/40 opacity-50'
@@ -2660,6 +3287,7 @@ export const Timeline: React.FC = () => {
                               ? 'bg-indigo-950/55 border-indigo-400/70 hover:border-indigo-300 z-10'
                               : 'bg-[#19222C] border-[#2C3F4E] hover:border-[#00D4DA]/75 z-10'
                       }`}
+                      title={`${asset?.name || '主轨片段'} (${dur.toFixed(1)}s) — 左右拖排序/平移 · 向上拖可直接移至 V2~V8 画中画轨`}
                     >
                       {stripUrl && !clip.disabled && (
                         <div
@@ -2911,6 +3539,7 @@ export const Timeline: React.FC = () => {
                 <div
                   key={`alane_${aKey}`}
                   data-empty-track="1"
+                  data-track-key={aKey}
                   className={`h-10 border-b border-[#1E2027] relative ${
                     ai % 2 === 0 ? 'bg-[#0F141A]' : 'bg-[#101319]'
                   }`}
@@ -2929,18 +3558,20 @@ export const Timeline: React.FC = () => {
                     const dur = Math.max(0.2, (s1 - s0) / spd)
                     const x = bgm.timeline_start * pxPerSec
                     const w = Math.max(36, dur * pxPerSec)
-                    const isSel = selectedBgmId === bgm.id
+                    const isSel = selectedBgmId === bgm.id || selectedBgmIds.includes(bgm.id)
                     const isExtracted = bgm.kind === 'extracted'
                     return (
                       <div
                         key={bgm.id}
                         onMouseDown={(e) => {
                           if (e.button !== 0) return
+                          if (handleDirectionalMouseDown(e, bgm.timeline_start, bgm.timeline_start + dur, aKey)) return
                           e.stopPropagation()
                           if (toolMode === 'razor') {
                             if (!isLocked) splitBgmAtTime(bgm.id, clientXToTime(e.clientX))
                             return
                           }
+                          if (tryStartExistingGroupDrag(e, 'bgm', bgm.id, bgm.timeline_start)) return
                           selectBgm(bgm.id)
                           if (isLocked) return
                           setBgmDragState({
@@ -3119,17 +3750,19 @@ export const Timeline: React.FC = () => {
                     const sEnd = vo.source_end && vo.source_end > sStart ? Math.min(vo.duration, vo.source_end) : vo.duration
                     const spd = Math.max(0.5, vo.speed || 1)
                     const effDur = Math.max(0.2, (sEnd - sStart) / spd)
-                    const isSel = selectedVoiceoverId === vo.id
+                    const isSel = selectedVoiceoverId === vo.id || selectedVoiceoverIds.includes(vo.id)
                     return (
                       <div
                         key={vo.id}
                         onMouseDown={(e) => {
                           if (e.button !== 0) return
+                          if (handleDirectionalMouseDown(e, vo.timeline_start, vo.timeline_start + effDur, aKey)) return
                           e.stopPropagation()
                           if (toolMode === 'razor') {
                             if (!isLocked) splitVoiceoverAtTime(vo.id, clientXToTime(e.clientX))
                             return
                           }
+                          if (tryStartExistingGroupDrag(e, 'vo', vo.id, vo.timeline_start)) return
                           selectVoiceover(vo.id)
                           if (isLocked) return
                           setVoDragState({
@@ -3271,6 +3904,28 @@ export const Timeline: React.FC = () => {
               />
             )}
 
+            {/* Directional Track Select Forward / Backward Guide Line */}
+            {(toolMode === 'select_forward' || toolMode === 'select_backward') && razorHoverX !== null && (
+              <>
+                <div
+                  style={
+                    toolMode === 'select_forward'
+                      ? { left: razorHoverX, right: 0 }
+                      : { left: 0, width: razorHoverX }
+                  }
+                  className="absolute top-6 bottom-0 bg-[#00D4DA]/[0.06] pointer-events-none z-20"
+                />
+                <div
+                  style={{ left: razorHoverX }}
+                  className="absolute top-6 bottom-0 w-px border-l-2 border-dashed border-[#00D4DA] pointer-events-none z-30"
+                >
+                  <div className="mt-1 ml-1 px-1.5 py-0.5 rounded bg-[#00D4DA] text-[#090B0E] text-[9px] font-bold whitespace-nowrap shadow">
+                    {toolMode === 'select_forward' ? '→ 向右全选（点选/拖动）' : '← 向左全选（点选/拖动）'}
+                  </div>
+                </div>
+              </>
+            )}
+
             {/* Global CapCut Cyan Playhead Needle */}
             <div
               style={{ left: playhead * pxPerSec }}
@@ -3373,9 +4028,33 @@ export const Timeline: React.FC = () => {
             <span className="flex items-center gap-2"><AlignHorizontalJustifyStart className="w-3.5 h-3.5 text-zinc-400" />克隆一份</span>
             <span className="text-[10px] text-zinc-500 font-mono">Ctrl+D</span>
           </button>
+          <button onClick={() => { openCropModal(ctxClip.id); setContextMenu(null) }} className="w-full px-3 py-1.5 hover:bg-[#292D38] text-[#00D4DA] flex items-center gap-2 font-medium">
+            <Crop className="w-3.5 h-3.5" />
+            <span>画面裁剪与构图</span>
+          </button>
           <button onClick={() => { updateClipTransform(ctxClip.id, { flip_horizontal: !ctxClip.transform.flip_horizontal }); setContextMenu(null) }} className="w-full px-3 py-1.5 hover:bg-[#292D38] flex items-center gap-2">
             <FlipHorizontal2 className="w-3.5 h-3.5 text-zinc-400" />
             <span>{ctxClip.transform.flip_horizontal ? '取消水平镜像' : '水平镜像翻转'}</span>
+          </button>
+          <button
+            onClick={() => {
+              selectTimelineDirection(ctxClip.timeline_start, 'forward', null)
+              setContextMenu(null)
+            }}
+            className="w-full px-3 py-1.5 hover:bg-[#292D38] flex items-center justify-between"
+          >
+            <span className="flex items-center gap-2"><ArrowRightFromLine className="w-3.5 h-3.5 text-[#00D4DA]" />向右全选（从此片段起）</span>
+            <span className="text-[10px] text-zinc-500 font-mono">Shift+A</span>
+          </button>
+          <button
+            onClick={() => {
+              selectTimelineDirection(ctxClip.timeline_start + clipDuration(ctxClip), 'backward', null)
+              setContextMenu(null)
+            }}
+            className="w-full px-3 py-1.5 hover:bg-[#292D38] flex items-center justify-between"
+          >
+            <span className="flex items-center gap-2"><ArrowLeftFromLine className="w-3.5 h-3.5 text-[#00D4DA]" />向左全选（到此片段止）</span>
+            <span className="text-[10px] text-zinc-500 font-mono">Alt+A</span>
           </button>
 
           {/* Move Clip to V1 / V2 / V3 / New Track */}
@@ -3438,8 +4117,23 @@ export const Timeline: React.FC = () => {
 
           <div className="my-1 border-t border-[#2A2E38]" />
 
-          <button onClick={() => { deleteClip(ctxClip.id); setContextMenu(null) }} className="w-full px-3 py-1.5 hover:bg-red-500/20 text-red-300 flex items-center justify-between">
-            <span className="flex items-center gap-2"><Trash2 className="w-3.5 h-3.5" />删除片段</span>
+          <button
+            onClick={() => {
+              if (totalSelectedCount > 1 && selectedClipIds.includes(ctxClip.id)) {
+                deleteAllSelectedItems()
+              } else {
+                deleteClip(ctxClip.id)
+              }
+              setContextMenu(null)
+            }}
+            className="w-full px-3 py-1.5 hover:bg-red-500/20 text-red-300 flex items-center justify-between"
+          >
+            <span className="flex items-center gap-2">
+              <Trash2 className="w-3.5 h-3.5" />
+              {totalSelectedCount > 1 && selectedClipIds.includes(ctxClip.id)
+                ? `批量删除已选 (${totalSelectedCount}项)`
+                : '删除片段'}
+            </span>
             <span className="text-[10px] text-red-400/70 font-mono">Del</span>
           </button>
         </div>

@@ -1137,21 +1137,34 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   clearTimelineInOut: () => set({ timelineIn: null, timelineOut: null }),
 
   selectClip: (id) =>
-    set({
-      selectedClipId: id,
-      selectedClipIds: id ? [id] : [],
-      selectedSubtitleId: null,
-      selectedBgmId: null,
-      selectedVoiceoverId: null,
-      selectedAdjustmentId: null,
-      selectedEffectId: null,
-      selectedStickerId: null,
-      selectedOverlayId: null,
-      previewMode: 'timeline',
+    set((s) => {
+      let nextTab = s.inspectorTab
+      if (id && s.project) {
+        const c = s.project.clips.find((x) => x.id === id)
+        const a = c ? s.project.assets.find((x) => x.id === c.asset_id) : null
+        if (a?.media_type === 'image' && (s.inspectorTab === 'audio' || s.inspectorTab === 'subtitle')) {
+          nextTab = 'video'
+        }
+      }
+      return {
+        ...EMPTY_MULTI_SELECTION,
+        selectedClipId: id,
+        selectedClipIds: id ? [id] : [],
+        selectedSubtitleId: null,
+        selectedBgmId: null,
+        selectedVoiceoverId: null,
+        selectedAdjustmentId: null,
+        selectedEffectId: null,
+        selectedStickerId: null,
+        selectedOverlayId: null,
+        inspectorTab: nextTab,
+        previewMode: 'timeline',
+      }
     }),
   setSelectedClipIds: (ids) => {
     const uniq = Array.from(new Set(ids))
     set({
+      ...EMPTY_MULTI_SELECTION,
       selectedClipIds: uniq,
       selectedClipId: uniq[0] ?? null,
       selectedSubtitleId: null,
@@ -1169,6 +1182,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       const exists = s.selectedClipIds.includes(id)
       const next = exists ? s.selectedClipIds.filter((x) => x !== id) : [...s.selectedClipIds, id]
       return {
+        ...EMPTY_MULTI_SELECTION,
         selectedClipIds: next,
         selectedClipId: next[0] ?? null,
         selectedSubtitleId: null,
@@ -1180,9 +1194,167 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
         selectedOverlayId: null,
       }
     }),
+  clearAllSelections: () =>
+    set({
+      ...EMPTY_MULTI_SELECTION,
+      selectedClipId: null,
+      selectedSubtitleId: null,
+      selectedBgmId: null,
+      selectedVoiceoverId: null,
+      selectedAdjustmentId: null,
+      selectedEffectId: null,
+      selectedStickerId: null,
+      selectedOverlayId: null,
+    }),
+  selectAllTimelineItems: () => {
+    const { project, trackLocks } = get()
+    if (!project) return
+    const clipIds = project.clips.filter((c) => !c.disabled && !trackLocks[c.track]).map((c) => c.id)
+    const bgmIds = (project.bgm_clips || [])
+      .filter((b) => !b.disabled && !trackLocks[`A${(b.track_index ?? 0) + 1}`])
+      .map((b) => b.id)
+    const voIds = (project.voiceover_clips || [])
+      .filter((v) => !v.disabled && !trackLocks[`A${(v.track_index ?? 1) + 1}`])
+      .map((v) => v.id)
+    const mappedSubs = mapSubtitlesToTimeline(project)
+    const subIds = Array.from(
+      new Set(
+        mappedSubs
+          .filter((s) => !trackLocks[`T${(s.track_index ?? 0) + 1}`])
+          .map((s) => s.id),
+      ),
+    )
+    const ovIds = trackLocks['OV'] ? [] : (project.text_overlays || []).map((o) => o.id)
+    const adjIds = trackLocks['ADJ'] ? [] : (project.adjustment_clips || []).map((a) => a.id)
+    const fxIds = trackLocks['FX'] ? [] : (project.effect_clips || []).filter((e) => !e.disabled).map((e) => e.id)
+    const stkIds = trackLocks['STK'] ? [] : (project.sticker_clips || []).filter((s) => !s.disabled).map((s) => s.id)
+    const total = clipIds.length + bgmIds.length + voIds.length + subIds.length + ovIds.length + adjIds.length + fxIds.length + stkIds.length
+    set({
+      selectedClipId: clipIds[0] ?? null,
+      selectedClipIds: clipIds,
+      selectedBgmId: clipIds.length ? null : (bgmIds[0] ?? null),
+      selectedBgmIds: bgmIds,
+      selectedVoiceoverId: clipIds.length || bgmIds.length ? null : (voIds[0] ?? null),
+      selectedVoiceoverIds: voIds,
+      selectedSubtitleId: clipIds.length || bgmIds.length || voIds.length ? null : (subIds[0] ?? null),
+      selectedSubtitleIds: subIds,
+      selectedOverlayId: null,
+      selectedOverlayIds: ovIds,
+      selectedAdjustmentId: null,
+      selectedAdjustmentIds: adjIds,
+      selectedEffectId: null,
+      selectedEffectIds: fxIds,
+      selectedStickerId: null,
+      selectedStickerIds: stkIds,
+      previewMode: 'timeline',
+    })
+    get().showToast(total > 0 ? `已全选时间轴 ${total} 个未锁定片段（拖动可整组平移，Del 可批量删除）` : '当前时间轴没有可选片段', 'info')
+  },
+  selectTimelineDirection: (anchorTime, direction, singleTrackKey = null) => {
+    const { project, trackLocks } = get()
+    if (!project) return 0
+    const eps = 0.025
+    const matchRange = (start: number, end: number) =>
+      direction === 'forward' ? start >= anchorTime - eps : end <= anchorTime + eps
+    const allowTrack = (tr: string) => !trackLocks[tr] && (!singleTrackKey || singleTrackKey === tr)
+
+    const clipIds = project.clips
+      .filter((c) => !c.disabled && allowTrack(c.track) && matchRange(c.timeline_start, c.timeline_start + clipDuration(c)))
+      .map((c) => c.id)
+
+    const bgmIds = (project.bgm_clips || [])
+      .filter((b) => {
+        if (b.disabled) return false
+        const tr = `A${(b.track_index ?? 0) + 1}`
+        if (!allowTrack(tr)) return false
+        const s0 = b.source_start || 0
+        const s1 = b.source_end > s0 ? b.source_end : b.duration
+        const dur = Math.max(0.1, (s1 - s0) / Math.max(0.2, b.speed || 1))
+        return matchRange(b.timeline_start, b.timeline_start + dur)
+      })
+      .map((b) => b.id)
+
+    const voIds = (project.voiceover_clips || [])
+      .filter((v) => {
+        if (v.disabled) return false
+        const tr = `A${(v.track_index ?? 1) + 1}`
+        if (!allowTrack(tr)) return false
+        const s0 = v.source_start ?? 0
+        const s1 = v.source_end && v.source_end > s0 ? v.source_end : v.duration
+        const dur = Math.max(0.1, (s1 - s0) / Math.max(0.2, v.speed || 1))
+        return matchRange(v.timeline_start, v.timeline_start + dur)
+      })
+      .map((v) => v.id)
+
+    const mappedSubs = mapSubtitlesToTimeline(project)
+    const subIds = Array.from(
+      new Set(
+        mappedSubs
+          .filter((s) => allowTrack(`T${(s.track_index ?? 0) + 1}`) && matchRange(s.start, s.end))
+          .map((s) => s.id),
+      ),
+    )
+
+    const ovIds = allowTrack('OV')
+      ? (project.text_overlays || []).filter((o) => matchRange(o.timeline_start, o.timeline_start + o.duration)).map((o) => o.id)
+      : []
+
+    const adjIds = allowTrack('ADJ')
+      ? (project.adjustment_clips || []).filter((a) => matchRange(a.timeline_start, a.timeline_start + a.duration)).map((a) => a.id)
+      : []
+
+    const fxIds = allowTrack('FX')
+      ? (project.effect_clips || [])
+          .filter((e) => !e.disabled && matchRange(e.timeline_start, e.timeline_start + e.duration))
+          .map((e) => e.id)
+      : []
+
+    const stkIds = allowTrack('STK')
+      ? (project.sticker_clips || [])
+          .filter((s) => !s.disabled && matchRange(s.timeline_start, s.timeline_start + s.duration))
+          .map((s) => s.id)
+      : []
+
+    const total = clipIds.length + bgmIds.length + voIds.length + subIds.length + ovIds.length + adjIds.length + fxIds.length + stkIds.length
+    set({
+      selectedClipId: clipIds[0] ?? null,
+      selectedClipIds: clipIds,
+      selectedBgmId: clipIds.length ? null : (bgmIds[0] ?? null),
+      selectedBgmIds: bgmIds,
+      selectedVoiceoverId: clipIds.length || bgmIds.length ? null : (voIds[0] ?? null),
+      selectedVoiceoverIds: voIds,
+      selectedSubtitleId: clipIds.length || bgmIds.length || voIds.length ? null : (subIds[0] ?? null),
+      selectedSubtitleIds: subIds,
+      selectedOverlayId: clipIds.length || bgmIds.length || voIds.length || subIds.length ? null : (ovIds[0] ?? null),
+      selectedOverlayIds: ovIds,
+      selectedAdjustmentId:
+        clipIds.length || bgmIds.length || voIds.length || subIds.length || ovIds.length ? null : (adjIds[0] ?? null),
+      selectedAdjustmentIds: adjIds,
+      selectedEffectId:
+        clipIds.length || bgmIds.length || voIds.length || subIds.length || ovIds.length || adjIds.length ? null : (fxIds[0] ?? null),
+      selectedEffectIds: fxIds,
+      selectedStickerId:
+        clipIds.length || bgmIds.length || voIds.length || subIds.length || ovIds.length || adjIds.length || fxIds.length
+          ? null
+          : (stkIds[0] ?? null),
+      selectedStickerIds: stkIds,
+      previewMode: 'timeline',
+    })
+    const dirLabel = direction === 'forward' ? '向右' : '向左'
+    const scopeLabel = singleTrackKey ? `（仅 ${singleTrackKey} 轨）` : '（全轨道）'
+    get().showToast(
+      total > 0
+        ? `已${dirLabel}全选 ${total} 个片段${scopeLabel} — 拖动任意选中项可整组平移，Del 批量删除`
+        : `${dirLabel}方向${scopeLabel}没有可选片段`,
+      'info',
+    )
+    return total
+  },
   selectSubtitle: (id) =>
     set((s) => ({
+      ...(id ? EMPTY_MULTI_SELECTION : {}),
       selectedSubtitleId: id,
+      selectedSubtitleIds: id ? [id] : [],
       selectedClipId: id ? null : s.selectedClipId,
       selectedClipIds: id ? [] : s.selectedClipIds,
       selectedBgmId: id ? null : s.selectedBgmId,
@@ -1195,7 +1367,9 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     })),
   selectBgm: (id) =>
     set((s) => ({
+      ...(id ? EMPTY_MULTI_SELECTION : {}),
       selectedBgmId: id,
+      selectedBgmIds: id ? [id] : [],
       selectedClipId: id ? null : s.selectedClipId,
       selectedClipIds: id ? [] : s.selectedClipIds,
       selectedSubtitleId: id ? null : s.selectedSubtitleId,
@@ -1208,7 +1382,9 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     })),
   selectVoiceover: (id) =>
     set((s) => ({
+      ...(id ? EMPTY_MULTI_SELECTION : {}),
       selectedVoiceoverId: id,
+      selectedVoiceoverIds: id ? [id] : [],
       selectedClipId: id ? null : s.selectedClipId,
       selectedClipIds: id ? [] : s.selectedClipIds,
       selectedSubtitleId: id ? null : s.selectedSubtitleId,
@@ -1221,7 +1397,9 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     })),
   selectAdjustment: (id) =>
     set((s) => ({
+      ...(id ? EMPTY_MULTI_SELECTION : {}),
       selectedAdjustmentId: id,
+      selectedAdjustmentIds: id ? [id] : [],
       selectedClipId: id ? null : s.selectedClipId,
       selectedClipIds: id ? [] : s.selectedClipIds,
       selectedSubtitleId: id ? null : s.selectedSubtitleId,
@@ -1234,7 +1412,9 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     })),
   selectEffect: (id) =>
     set((s) => ({
+      ...(id ? EMPTY_MULTI_SELECTION : {}),
       selectedEffectId: id,
+      selectedEffectIds: id ? [id] : [],
       selectedClipId: id ? null : s.selectedClipId,
       selectedClipIds: id ? [] : s.selectedClipIds,
       selectedSubtitleId: id ? null : s.selectedSubtitleId,
@@ -1247,7 +1427,9 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     })),
   selectSticker: (id) =>
     set((s) => ({
+      ...(id ? EMPTY_MULTI_SELECTION : {}),
       selectedStickerId: id,
+      selectedStickerIds: id ? [id] : [],
       selectedClipId: id ? null : s.selectedClipId,
       selectedClipIds: id ? [] : s.selectedClipIds,
       selectedSubtitleId: id ? null : s.selectedSubtitleId,
@@ -1260,7 +1442,9 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     })),
   selectOverlay: (id) =>
     set((s) => ({
+      ...(id ? EMPTY_MULTI_SELECTION : {}),
       selectedOverlayId: id,
+      selectedOverlayIds: id ? [id] : [],
       selectedClipId: id ? null : s.selectedClipId,
       selectedClipIds: id ? [] : s.selectedClipIds,
       selectedSubtitleId: id ? null : s.selectedSubtitleId,
@@ -1609,12 +1793,16 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       clips: [...p.clips, clip],
     }))
     set({
+      ...EMPTY_MULTI_SELECTION,
       selectedClipId: newId,
       selectedClipIds: [newId],
       selectedSubtitleId: null,
       selectedBgmId: null,
       selectedVoiceoverId: null,
       selectedAdjustmentId: null,
+      selectedEffectId: null,
+      selectedStickerId: null,
+      selectedOverlayId: null,
       previewMode: 'timeline',
       playhead: tlStart,
       isPlaying: false,
@@ -2034,12 +2222,12 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       subtitle_track_count: 1,
     }))
     set({
+      ...EMPTY_MULTI_SELECTION,
       playhead: 0,
       isPlaying: false,
       timelineIn: null,
       timelineOut: null,
       selectedClipId: null,
-      selectedClipIds: [],
       selectedSubtitleId: null,
       selectedBgmId: null,
       selectedVoiceoverId: null,
@@ -2100,6 +2288,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       subtitle_track_count: loaded.subtitle_track_count || 1,
     }))
     set({
+      ...EMPTY_MULTI_SELECTION,
       playhead: 0,
       isPlaying: false,
       timelineIn: null,
@@ -4145,6 +4334,209 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       skipHistory,
     )
     if (get().magnetEnabled) set({ magnetEnabled: false })
+  },
+
+  deleteAllSelectedItems: () => {
+    const st = get()
+    const { project, trackLocks } = st
+    if (!project) return
+    const clipIds = st.selectedClipIds.filter((cid) => {
+      const c = project.clips.find((x) => x.id === cid)
+      return c && !trackLocks[c.track]
+    })
+    const bgmIds = st.selectedBgmIds.filter((bid) => {
+      const b = (project.bgm_clips || []).find((x) => x.id === bid)
+      return b && !trackLocks[`A${(b.track_index ?? 0) + 1}`]
+    })
+    const voIds = st.selectedVoiceoverIds.filter((vid) => {
+      const v = (project.voiceover_clips || []).find((x) => x.id === vid)
+      return v && !trackLocks[`A${(v.track_index ?? 1) + 1}`]
+    })
+    const subIds = st.selectedSubtitleIds.filter((sid) => {
+      const s = project.subtitles.find((x) => x.id === sid)
+      return s && !trackLocks[`T${(s.track_index ?? 0) + 1}`]
+    })
+    const ovIds = trackLocks['OV'] ? [] : [...st.selectedOverlayIds]
+    const adjIds = trackLocks['ADJ'] ? [] : [...st.selectedAdjustmentIds]
+    const fxIds = trackLocks['FX'] ? [] : [...st.selectedEffectIds]
+    const stkIds = trackLocks['STK'] ? [] : [...st.selectedStickerIds]
+
+    const total =
+      clipIds.length +
+      bgmIds.length +
+      voIds.length +
+      subIds.length +
+      ovIds.length +
+      adjIds.length +
+      fxIds.length +
+      stkIds.length
+    if (total === 0) return
+
+    const clipSet = new Set(clipIds)
+    const bgmSet = new Set(bgmIds)
+    const voSet = new Set(voIds)
+    const subSet = new Set(subIds)
+    const ovSet = new Set(ovIds)
+    const adjSet = new Set(adjIds)
+    const fxSet = new Set(fxIds)
+    const stkSet = new Set(stkIds)
+
+    get().mutateProject((p) => ({
+      ...p,
+      clips: p.clips.filter((c) => !clipSet.has(c.id)),
+      bgm_clips: (p.bgm_clips || []).filter((b) => !bgmSet.has(b.id)),
+      voiceover_clips: (p.voiceover_clips || []).filter((v) => !voSet.has(v.id)),
+      subtitles: p.subtitles
+        .filter((s) => {
+          if (!subSet.has(s.id)) return true
+          const isStandalone = !s.asset_id || (s.timeline_start != null && s.timeline_end != null)
+          return !isStandalone
+        })
+        .map((s) => (subSet.has(s.id) ? { ...s, deleted: true } : s)),
+      text_overlays: (p.text_overlays || []).filter((o) => !ovSet.has(o.id)),
+      adjustment_clips: (p.adjustment_clips || []).filter((a) => !adjSet.has(a.id)),
+      effect_clips: (p.effect_clips || []).filter((e) => !fxSet.has(e.id)),
+      sticker_clips: (p.sticker_clips || []).filter((s) => !stkSet.has(s.id)),
+    }))
+    get().clearAllSelections()
+    get().showToast(`已批量删除 ${total} 个选中片段（Ctrl+Z 可一键撤销）`, 'info')
+  },
+
+  moveSelectedItemsFromSnapshot: (snap, deltaSec, skipHistory = false) => {
+    const d = Math.round(deltaSec * 1000) / 1000
+    const needDisableMagnet = snap.hasV1Clip && get().magnetEnabled
+    get().mutateProject(
+      (p) => ({
+        ...p,
+        magnet_enabled: needDisableMagnet ? false : p.magnet_enabled,
+        clips: p.clips.map((c) => {
+          const orig = snap.clipStarts[c.id]
+          if (orig === undefined) return c
+          return { ...c, timeline_start: Math.round(Math.max(0, orig + d) * 1000) / 1000 }
+        }),
+        bgm_clips: (p.bgm_clips || []).map((b) => {
+          const orig = snap.bgmStarts[b.id]
+          if (orig === undefined) return b
+          return { ...b, timeline_start: Math.round(Math.max(0, orig + d) * 1000) / 1000 }
+        }),
+        voiceover_clips: (p.voiceover_clips || []).map((v) => {
+          const orig = snap.voStarts[v.id]
+          if (orig === undefined) return v
+          return { ...v, timeline_start: Math.round(Math.max(0, orig + d) * 1000) / 1000 }
+        }),
+        subtitles: p.subtitles.map((s) => {
+          const orig = snap.subRanges[s.id]
+          if (!orig) return s
+          const dur = Math.max(0.15, orig.end - orig.start)
+          const ns = Math.round(Math.max(0, orig.start + d) * 1000) / 1000
+          const ne = Math.round((ns + dur) * 1000) / 1000
+          return {
+            ...s,
+            timeline_start: ns,
+            timeline_end: ne,
+            source_start: !s.asset_id ? ns : s.source_start,
+            source_end: !s.asset_id ? ne : s.source_end,
+          }
+        }),
+        text_overlays: (p.text_overlays || []).map((o) => {
+          const orig = snap.overlayStarts[o.id]
+          if (orig === undefined) return o
+          return { ...o, timeline_start: Math.round(Math.max(0, orig + d) * 1000) / 1000 }
+        }),
+        adjustment_clips: (p.adjustment_clips || []).map((a) => {
+          const orig = snap.adjStarts[a.id]
+          if (orig === undefined) return a
+          return { ...a, timeline_start: Math.round(Math.max(0, orig + d) * 1000) / 1000 }
+        }),
+        effect_clips: (p.effect_clips || []).map((e) => {
+          const orig = snap.effectStarts[e.id]
+          if (orig === undefined) return e
+          return { ...e, timeline_start: Math.round(Math.max(0, orig + d) * 1000) / 1000 }
+        }),
+        sticker_clips: (p.sticker_clips || []).map((s) => {
+          const orig = snap.stickerStarts[s.id]
+          if (orig === undefined) return s
+          return { ...s, timeline_start: Math.round(Math.max(0, orig + d) * 1000) / 1000 }
+        }),
+      }),
+      skipHistory,
+    )
+    if (needDisableMagnet) {
+      set({ magnetEnabled: false })
+      get().showToast('已自动关闭主轨磁吸以允许整组平移留空（按 P 可重新磁吸闭合）', 'info')
+    }
+  },
+
+  moveClipAcrossTracks: (clipId, targetTrack, newStart, skipHistory = false) => {
+    const { project, trackLocks, magnetEnabled } = get()
+    if (!project) return
+    const clip = project.clips.find((c) => c.id === clipId)
+    if (!clip) return
+    if (trackLocks[clip.track] || trackLocks[targetTrack]) return
+    const ns = Math.round(Math.max(0, newStart) * 1000) / 1000
+
+    if (targetTrack === 'V1') {
+      if (clip.track === 'V1') {
+        if (!magnetEnabled) {
+          get().moveV1ClipFree(clipId, ns, skipHistory)
+        }
+        return
+      }
+      // Moving V2..V8 clip DOWN into V1 at the time-appropriate slot
+      get().mutateProject((p) => {
+        const cur = p.clips.find((c) => c.id === clipId)
+        if (!cur) return p
+        const v1 = p.clips.filter((c) => c.track === 'V1' && c.id !== clipId)
+        const others = p.clips.filter((c) => c.track !== 'V1' && c.id !== clipId)
+        const moved: TimelineClip = { ...cur, track: 'V1', timeline_start: ns }
+        let insertIdx = v1.length
+        for (let i = 0; i < v1.length; i++) {
+          const mid = v1[i].timeline_start + clipDuration(v1[i]) / 2
+          if (ns < mid) {
+            insertIdx = i
+            break
+          }
+        }
+        const nextV1 = [...v1]
+        nextV1.splice(insertIdx, 0, moved)
+        return { ...p, clips: [...nextV1, ...others] }
+      }, skipHistory)
+      return
+    }
+
+    // Moving V1 -> V2..V8 or V2..V8 -> V2..V8
+    const rank = Math.max(2, Math.min(8, videoTrackRank(targetTrack)))
+    const normTrack = `V${rank}`
+    get().mutateProject((p) => {
+      const nextCount = Math.max(getVideoTrackCount(p), rank)
+      return {
+        ...p,
+        video_track_count: nextCount,
+        clips: p.clips.map((c) => (c.id === clipId ? { ...c, track: normTrack, timeline_start: ns } : c)),
+      }
+    }, skipHistory)
+  },
+
+  reorderV1ClipToIndex: (clipId, targetIndex, skipHistory = false) => {
+    const { project, trackLocks } = get()
+    if (!project || trackLocks['V1']) return
+    const curV1 = project.clips.filter((c) => c.track === 'V1')
+    const fromIdx = curV1.findIndex((c) => c.id === clipId)
+    if (fromIdx < 0) return
+    const clampedTo = Math.max(0, Math.min(curV1.length - 1, targetIndex))
+    if (fromIdx === clampedTo) return
+    get().mutateProject((p) => {
+      const v1 = p.clips.filter((c) => c.track === 'V1')
+      const others = p.clips.filter((c) => c.track !== 'V1')
+      const fi = v1.findIndex((c) => c.id === clipId)
+      if (fi < 0) return p
+      const ti = Math.max(0, Math.min(v1.length - 1, targetIndex))
+      if (fi === ti) return p
+      const arr = [...v1]
+      const [moved] = arr.splice(fi, 1)
+      arr.splice(ti, 0, moved)
+      return { ...p, clips: [...arr, ...others] }
+    }, skipHistory)
   },
 
   createCompoundClip: (clipIds) => {

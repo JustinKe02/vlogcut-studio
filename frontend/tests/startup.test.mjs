@@ -46,6 +46,24 @@ test('缺少文件或 Python 时明确提示，不能向其他服务请求草稿
   }
 })
 
+test('断线后立即重试，等旧进程退出再启动一次，仍然校验工程目录', async () => {
+  for (const outcome of ['ready','exited','wrong-directory']) {
+    const calls = []
+    const { waitForEngine } = start(async url => {
+      assert.equal(url,'/api/system/health')
+      if (calls.length < 3 || outcome==='exited') throw new TypeError('offline')
+      return Response.json(outcome==='ready' ? health : {ok:true, projects_dir:'X:/Other/projects'})
+    })
+    const pending = waitForEngine(true, async start => {
+      calls.push(start)
+      return start ? engine : {...engine,status:'exited'}
+    })
+    if (outcome === 'ready') assert.equal(await pending,engine)
+    else await assert.rejects(pending, outcome==='exited' ? /Setup-Windows/ : /另一份/)
+    assert.deepEqual(calls,outcome==='exited' ? [true,false,true,false] : [true,false,true])
+  }
+})
+
 test('初次启动共享加载，慢速显卡和字体探测不阻塞编辑，迟来的预设不会覆盖编辑', async () => {
   let calls = 0, resolveGPU, resolvePresets
   const { state, useEditorStore } = start(async (url, options) => {

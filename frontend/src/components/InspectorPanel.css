@@ -377,6 +377,8 @@
   gap: 6px;
 }
 .vc-inspector .ip-sub-row > .inspector-button { flex: 1; }
+.vc-inspector .ip-sub-row > .vc-sub-primary { background:var(--ip-accent); color:#0c201f; font-weight:600 }
+.vc-inspector .ip-sub-row > .vc-sub-primary:enabled:hover { background:#83efdb }
 .vc-inspector .ip-sub-fields {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

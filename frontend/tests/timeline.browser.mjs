@@ -98,8 +98,10 @@ try {
           format,track_index:0,name:'clip.'+format,count:1,path:'clip.'+format,url:'/api/projects/editor-lab/files/exports/clip.'+format,
         })),
       }})
+      const options = request.postDataJSON().options
       if (path.endsWith('/preflight')) return route.fulfill({ json: {
-        duration:4, aspect:'16:9', dimensions:request.postDataJSON().options.resolution === '4k' ? '3840×2160' : '1920×1080', estimated_bytes:12000000,
+        duration:options.range_start == null ? 12 : options.range_end-options.range_start,
+        aspect:'16:9', dimensions:options.resolution === '4k' ? '3840×2160' : '1920×1080', estimated_bytes:12000000,
         temp_bytes:300000, tracks:['V1','T1','A1'], free_gb:120, errors:[], warnings:[],
       }})
       return route.fulfill({ json:{ id:'test-export', kind:'export_mp4', status:'queued', progress:0, title:'导出' }})
@@ -1676,6 +1678,131 @@ try {
     await monitor.waitFor({ state: 'detached' })
     await page.evaluate(() => window.urls.forEach(url => URL.revokeObjectURL(url)))
   })
+  await test('ui-caption-inheritance-and-overlay-selection', async () => {
+    await page.evaluate(()=>window.ed.getState().selectSubtitle('sub'))
+    const size = page.getByLabel('字幕字号',{exact:true})
+    assert.equal(await size.inputValue(),'60')
+    for (const input of [size, page.getByLabel('字幕垂直位置',{exact:true})]) {
+      assert.ok(await input.evaluate(el=>el.offsetWidth >= 60 && el.scrollWidth <= el.clientWidth))
+    }
+    await size.fill('96')
+    await size.press('Enter')
+    assert.deepEqual(await page.evaluate(()=>{
+      const p=window.ed.getState().project
+      return [p.subtitle_style.font_size,p.subtitle_track_styles.T1.font_size,p.subtitles[0].style_override.font_size]
+    }),[40,60,96])
+    await page.evaluate(()=>window.ed.getState().addTextOverlay('chapter_title'))
+    await page.evaluate(()=>window.ed.getState().selectSubtitle('sub'))
+    await page.locator('[data-item-kind="ov"]').first().click()
+    await page.getByLabel('主标题',{exact:true}).fill('沿着湖边走')
+    assert.equal(await page.locator('.inspector-subtitles').count(),0)
+    assert.deepEqual(await page.evaluate(()=>{
+      const p=window.ed.getState().project
+      return [p.text_overlays[0].text,p.subtitles[0].text]
+    }),['沿着湖边走','TEST'])
+  },{project:{...fixture,subtitle_style:{...fixture.subtitle_style,font_size:40},subtitle_track_styles:{T1:{font_size:60}}}})
+
+  await test('ui-track-lock-and-undo', async () => {
+    const lock = page.getByLabel('锁定 A2',{exact:true})
+    const menu = page.getByLabel('A2 轨道选项',{exact:true})
+    await lock.click()
+    assert.ok(await menu.isDisabled())
+    assert.equal((await snapshot()).music.length,1)
+    await lock.click()
+    await menu.click()
+    await page.getByRole('button',{name:'移除 A2 及 1 个片段'}).click()
+    assert.equal((await snapshot()).music.length,0)
+    assert.equal(await page.locator('.tl-heading.tl-audio').count(),1)
+    await page.locator('.vc-toast-undo').click()
+    assert.equal((await snapshot()).music.length,1)
+    assert.equal(await page.locator('.tl-heading.tl-audio').count(),2)
+  },{project:{...fixture,bgm_clips:[{...fixture.bgm_clips[0],track_index:1}]}})
+
+  await test('ui-transcript-standalone-and-linked', async () => {
+    const original = (await snapshot()).main
+    await page.getByRole('button',{name:'隐藏字幕',exact:true}).click()
+    assert.deepEqual((await snapshot()).main,original)
+    assert.ok(await page.evaluate(()=>window.ed.getState().project.subtitles[0].deleted))
+    await page.locator('.vc-toast-undo').click()
+    const cut = page.getByRole('button',{name:'剪除音画',exact:true})
+    assert.match(await cut.innerText(),/2\.0s/)
+    await cut.click()
+    assert.deepEqual((await snapshot()).main,original)
+    assert.match(await page.locator('.studio-toast').innerText(),/已锁定/)
+    await page.evaluate(()=>window.ed.getState().toggleTrackLock('V1'))
+    await cut.click()
+    assert.ok(await page.evaluate(()=>window.ed.getState().project.clips.some(c=>c.disabled)))
+    await page.locator('.vc-toast-undo').click()
+    assert.deepEqual((await snapshot()).main,original)
+  },{leftTab:'transcript',trackLocks:{V1:true},project:{...fixture,track_locks:{V1:true},subtitles:[
+    ...fixture.subtitles,{...fixture.subtitles[0],id:'spoken',asset_id:'A',timeline_start:null,timeline_end:null},
+  ]}})
+
+  await test('ui-export-range-and-keyboard-focus', async () => {
+    const button=page.locator('.vc-header .vc-export')
+    await button.click()
+    const dialog=page.locator('.vc-export-dialog')
+    await dialog.getByText(/预计成片/).waitFor()
+    assert.ok(await dialog.evaluate(el=>el.contains(document.activeElement)))
+    assert.ok(await dialog.getByLabel('整条时间线',{exact:true}).isChecked())
+    assert.match(await dialog.locator('.vc-export-footer').innerText(),/12 秒/)
+    assert.equal(deliveryRequests.at(-1).data.options.range_start,null)
+    await dialog.getByLabel('仅导出 I/O 选区',{exact:true}).check()
+    await dialog.getByText(/预计成片/).waitFor()
+    assert.match(await dialog.locator('.vc-export-footer').innerText(),/仅选区 · 2 秒/)
+    assert.equal(await dialog.locator('.vc-range-ruler').getAttribute('aria-label'),'导出范围 00:01 至 00:03')
+    const o=deliveryRequests.at(-1).data.options
+    assert.deepEqual([o.range_start,o.range_end],[1,3])
+    await dialog.getByLabel('输出目录',{exact:true}).press('Escape')
+    await dialog.waitFor({state:'hidden'})
+    assert.ok(await button.evaluate(el=>el===document.activeElement))
+  },{timelineIn:1,timelineOut:3})
+
+  await test('ui-workspace-and-toolbar-widths', async () => {
+    for (const [width,height] of [[1100,700],[1280,720],[1366,768],[1440,900],[1920,1080]]) {
+      await page.setViewportSize({width,height})
+      await settle()
+      for(const sel of ['.vc-header','.vc-monitor-bar','.tl-toolbar','.vc-import']) {
+        assert.ok(await page.locator(sel).first().evaluate(el=>el.scrollWidth<=el.clientWidth+1),sel+' at '+width)
+      }
+    }
+    assert.ok(await page.locator('.vc-lut-state').isDisabled())
+    const button=page.getByLabel('工作区布局与显示')
+    const choose=async name=>{
+      await button.click()
+      await page.locator('.vc-layout-pop').getByRole('button',{name,exact:true}).click()
+    }
+    const left=page.getByRole('separator',{name:'素材栏宽度'})
+    await left.press('ArrowLeft')
+    const saved=await left.getAttribute('aria-valuenow')
+    await choose('专注预览')
+    assert.ok(await page.locator('.vc-library').isHidden())
+    assert.ok(await page.locator('.vc-settings').isHidden())
+    await choose('专注调色')
+    await page.getByText('重置本组',{exact:true}).first().waitFor()
+    await choose('专注字幕')
+    await page.getByLabel('字幕正文',{exact:true}).waitFor()
+    await choose('标准剪辑')
+    assert.equal(await left.getAttribute('aria-valuenow'),saved)
+    await choose('紧凑')
+    await page.waitForFunction(()=>JSON.parse(localStorage.getItem('vlogcut.workspace.v2')||'{}').density==='compact')
+    assert.equal(await page.locator('.studio-app').getAttribute('data-density'),'compact')
+    await page.locator('.vc-layout-pop').getByText('舒适',{exact:true}).click()
+    await page.keyboard.press('Escape')
+    await left.press('Home')
+  })
+  await test('ui-fit-long-video', async () => {
+    await page.locator('.tl-scroll').evaluate(el=>{el.scrollLeft=600})
+    await press('Shift+z')
+    await settle()
+    const [width,scroll,scale]=await page.evaluate(()=>{
+      const el=document.querySelector('.tl-scroll')
+      return [el.clientWidth,el.scrollLeft,window.ed.getState().pxPerSec]
+    })
+    assert.equal(scroll,0)
+    assert.ok(scale>0 && scale*300<=width)
+  },{project:{...fixture,clips:[{...fixture.clips[0],source_end:300}],assets:[{...fixture.assets[0],duration:300}],subtitles:[],bgm_clips:[]}})
+
   if (!count) throw new Error('No matching editor tests: ' + process.argv[2])
   if (errors.length) console.error(errors)
   console.log('UI cases:', count, 'failures:', failures, 'browser errors:', errors.length)

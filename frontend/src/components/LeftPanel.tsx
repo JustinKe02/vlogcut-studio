@@ -1556,9 +1556,9 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                     value={silenceScope}
                     onChange={(e) => setSilenceScope(e.target.value as 'all_speech' | 'selected_asset')}
                     className="bg-[#121316] border border-[#2E323C] rounded px-1.5 py-0.5 text-[10px] text-zinc-300"
-                    title="自动跳过标记了「护原声」的风景/空镜片段"
+                    title="自动跳过标记了「护原声」的风景和空镜片段" aria-label="停顿清理范围"
                   >
-                    <option value="all_speech">全部口播（跳过保护）</option>
+                    <option value="all_speech">全部未保护口播</option>
                     <option value="selected_asset">仅所选素材</option>
                   </select>
                   <button
@@ -1568,7 +1568,7 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                       if (silenceScope==='selected_asset' && !selectedAsset) return
                       removeAllSilences(silencePad, silenceScope === 'selected_asset' ? selectedAsset : null)
                     }}
-                    className="flex-1 px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[11px] font-medium flex items-center justify-center gap-1 transition shrink-0"
+                    className="vc-script-action flex-1"
                   >
                     <Scissors className="w-3 h-3" />
                     <span>清理停顿</span>
@@ -1581,6 +1581,7 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                     max={0.35}
                     step={0.05}
                     value={silencePad}
+                    aria-label="停顿留白秒数"
                     onChange={(e) => setSilencePad(parseFloat(e.target.value))}
                     className="flex-1"
                   />
@@ -1600,6 +1601,7 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                     max={2.0}
                     step={0.05}
                     value={minSilence}
+                    aria-label="停顿检测阈值秒数"
                     onChange={(e) => setMinSilence(parseFloat(e.target.value))}
                     className="w-24"
                   />

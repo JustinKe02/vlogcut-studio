@@ -127,12 +127,24 @@ def launch(exe, profile, expected_name):
 
             if expected_name is not None:
                 wait_for(lambda: evaluate(f"{NAME_INPUT}?.value") == expected_name, f"project {expected_name}", proc, 60)
+                wait_for_workspace(proc, evaluate)
             yield proc, evaluate
             check(proc.wait(timeout=20) == 0, f"Bad exit code {proc.returncode}")
     finally:
         if proc.poll() is None:
             proc.terminate()  # Only the child created above, and only on test failure.
             proc.wait(timeout=10)
+
+
+def wait_for_workspace(proc, evaluate, panel=".vc-edit .tl-toolbar, .inspection-workspace"):
+    # The header mounts before the lazy workspace. Let WebView2 finish its
+    # initial layout and effects before starting the strict 600 ms close check.
+    wait_for(lambda: evaluate(f"!!document.querySelector('{panel}')"), "workspace mounted", proc, 20)
+    evaluate("""(() => {
+        window.testWorkspaceReady = false;
+        document.fonts.ready.then(() => setTimeout(() => {window.testWorkspaceReady = true}, 0));
+    })()""")
+    wait_for(lambda: evaluate("window.testWorkspaceReady"), "first workspace layout", proc, 10)
 
 
 def rename(proc, evaluate, name):
@@ -300,6 +312,8 @@ def exercise(exe, temp, listener):
                 evaluate(f"{button}.click()")
                 wait_for(lambda: evaluate(f"{button}.getAttribute('aria-pressed') === 'true'"),
                          "switch workspace", proc, 5)
+                panel = ".inspection-workspace" if index == 0 else ".vc-edit .tl-toolbar"
+                wait_for_workspace(proc, evaluate, panel)
                 fail.set()
                 failed.clear()
                 rename(proc, evaluate, name)

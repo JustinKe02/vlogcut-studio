@@ -852,7 +852,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
 
   showToast: (text, type = 'info', undoTarget) => {
     if (toastTimer) window.clearTimeout(toastTimer)
-    set({ toast: { text, type, undoTarget } })
+    set({ toast: undoTarget ? { text, type, undoTarget } : { text, type } })
     toastTimer = window.setTimeout(() => set({ toast: null }), undoTarget ? 5200 : 3200)
   },
 

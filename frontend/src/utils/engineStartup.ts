@@ -36,6 +36,10 @@ async function desktopStatus(start: boolean) {
 
 export async function waitForEngine(retry: boolean, status = desktopStatus) {
   let engine = await status(retry)
+  // Windows may close the HTTP connection before reporting process exit.
+  // An immediate retry then sees the old child as running. Only a confirmed
+  // exit during that retry may consume one additional start request.
+  let pendingRestart = retry && engine.status === 'starting'
   const deadline = Date.now() + 30000
   for (let attempt = 0; ; attempt++) {
     switch (engine.status) {
@@ -65,7 +69,13 @@ export async function waitForEngine(retry: boolean, status = desktopStatus) {
         throw new StartupError('本地引擎响应超时', '请查看日志或稍后重试。', engine)
       }
       await new Promise(resolve => window.setTimeout(resolve, Math.min(600, 150 + attempt * 100)))
-      if (attempt % 3 === 2) engine = await status(false)
+      if (attempt % 3 === 2) {
+        engine = await status(false)
+        if (pendingRestart && engine.status === 'exited') {
+          pendingRestart = false
+          engine = await status(true)
+        }
+      }
     }
   }
 }

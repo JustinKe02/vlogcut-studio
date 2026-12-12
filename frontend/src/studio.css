@@ -64,7 +64,7 @@
 .vc-project {gap:5px; min-width:0}
 .vc-brand {gap:8px; letter-spacing:-.55px; font-weight:700; font-size:17px; color:#f4f7fa; white-space:nowrap; margin-right:7px}
 .vc-brand b {font-weight:400; color:#abb4c2}
-.vc-project-name {height:30px; min-width:48px; width:clamp(88px,9vw,180px); flex-shrink:1; border-radius:5px; padding:0 6px;
+.vc-project-name {height:30px; min-width:48px; width:clamp(100px,14vw,240px); flex-shrink:1; border-radius:5px; padding:0 6px;
   font-size:13px; font-weight:500; background:transparent; text-overflow:ellipsis;}
 .vc-project-name:is(:hover,:focus) {background:var(--vc-control)}
 .vc-saved {gap:4px; font-size:var(--vc-caption); color:var(--vc-muted); flex-shrink:0;white-space:nowrap}
@@ -117,7 +117,7 @@
   .vc-header-actions .vc-vline {margin-inline:1px}
   .vc-header-actions {gap:1px}
   .vc-header-actions .vc-send {padding-inline:7px}
-  .vc-layout > button span {display:none}
+  .vc-layout > button span {font-size:12px}
 }
 @media (max-width:1399px) {
   .vc-header {padding-inline:12px; gap:10px}
@@ -131,7 +131,7 @@
   .vc-mode button {padding-inline:11px}
   .vc-header-actions {gap:1px}
   .vc-header-actions .vc-export {padding-inline:10px}
-  .vc-layout > button svg:last-child {display:none}
+  .vc-layout > button svg:last-child,.vc-layout > button span {display:none}
   .vc-header-actions .vc-btn,.vc-ratio {min-width:28px;padding-inline:5px}
   .vc-project .vc-vline {margin-inline:1px}
 }
@@ -333,6 +333,16 @@
 @container monitor (min-width:480px) {
   .vc-monitor .vc-monitor-bar > div:last-child > button.vc-lut-state span,
   .vc-monitor .vc-monitor-bar .vc-view-menu > button > span {display:inline}
+}
+@container monitor (min-width:401px) and (max-width:479px) {
+  .vc-monitor .vc-monitor-bar > div:last-child > button.vc-lut-state span,
+  .vc-monitor .vc-monitor-bar .vc-view-menu > button > span {display:inline;font-size:11px}
+  .vc-monitor .vc-monitor-bar .vc-lut-state svg, .vc-monitor .vc-view-menu > button svg {display:none}
+  .vc-monitor-bar > div:last-child button {padding-inline:4px}
+}
+@container monitor (max-width:400px) {
+  .vc-monitor-bar {padding-inline:5px;gap:2px}
+  .vc-monitor-bar > div:last-child button {padding-inline:3px}
 }
 .vc-left-body :is(.text-\[9px\], .text-\[10px\], .text-\[11px\]) {font-size:var(--vc-caption)}
 .vc-left-body .text-xs {font-size:var(--vc-body)}

@@ -12,7 +12,7 @@ import threading
 import time
 
 from save_exit_smoke import (
-    DEFAULT_EXE, NAME_INPUT, ROOT, check, launch, post_close, rename, require_no_instance, wait_for,
+    DEFAULT_EXE, NAME_INPUT, ROOT, check, launch, post_close, rename, require_no_instance, wait_for, wait_for_workspace,
 )
 
 
@@ -91,6 +91,7 @@ def save_editor_project(*args, **kw):
                     retry()
                     wait_for(lambda: evaluate(f"{NAME_INPUT}?.value") == "我的第一个 Vlog 粗剪",
                              "first draft", proc, timeout=60)
+                    wait_for_workspace(proc, evaluate)
                     print(f"PASS working editor in {time.monotonic() - started:.2f}s after retry", flush=True)
                     (root / "backend/fail-once").touch()
                     rename(proc, evaluate, "重启验证")

@@ -2,17 +2,20 @@ import React, { useState } from 'react'
 import { Keyboard, Search, X } from 'lucide-react'
 import { useEditorStore } from '../store/editorStore'
 import { SHORTCUT_GROUPS } from '../utils/editorShortcuts'
+import { shortcutLabel } from '../utils/shortcutProfiles'
 import './WorkspaceDialogs.css'
 
 const normalize = (text: string) => text.toLowerCase().replace(/\s/g, '')
 
 function ShortcutReference({ close }: { close: () => void }) {
+  const profile = useEditorStore(s => s.shortcutProfile)
+  const setProfile = useEditorStore(s => s.setShortcutProfile)
   const [category, setCategory] = useState('')
   const [query, setQuery] = useState('')
   const keyword = normalize(query)
   const groups = SHORTCUT_GROUPS.map(g => ({
     ...g,
-    items: g.items.filter(([key, description]) =>
+    items: g.items.map(([keys, description]) => [shortcutLabel(profile, keys), description]).filter(([key, description]) =>
       normalize(g.title + key + description).includes(keyword)),
   }))
   const all = groups.reduce((n, g) => n + g.items.length, 0)
@@ -28,6 +31,11 @@ function ShortcutReference({ close }: { close: () => void }) {
       aria-labelledby="vc-keyboard-title" onClick={e => e.stopPropagation()}>
       <header>
         <h2 id="vc-keyboard-title"><Keyboard size={20} />快捷键速查</h2>
+        <select aria-label="快捷键方案" className="vc-btn" value={profile}
+          onChange={e => setProfile(e.target.value === 'fcp' ? 'fcp' : 'vlogcut')}>
+          <option value="vlogcut">VlogCut 默认</option>
+          <option value="fcp">Final Cut Pro X 常用键位</option>
+        </select>
         <label className="vc-dialog-search">
           <Search size={15} />
           <input type="search" autoFocus aria-label="搜索快捷键或操作" placeholder="搜索按键或操作名称"

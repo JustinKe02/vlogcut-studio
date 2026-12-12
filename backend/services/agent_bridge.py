@@ -27,6 +27,7 @@ from models import (
     TimelineSequence,
     TransformSettings,
     TransitionSettings,
+    TRANSITION_NAMES,
 )
 from services.jianying_export import export_to_jianying_draft
 from services.lut_manager import list_luts
@@ -403,7 +404,7 @@ AGENT_ACTION_CATALOG: List[Dict[str, Any]] = [
         "desc": "设置片段入场转场",
         "params": {
             "clip_id": "片段 ID",
-            "type": "'none'|'fade'|'fadeblack'|'fadewhite'|'wipeleft'|'wiperight'|'slideright'|'slideleft'|'circleopen'|'zoomin'|'dissolve'",
+            "type": "|".join(map(repr, TRANSITION_NAMES)),
             "duration": "默认 0.4",
         },
     },
@@ -513,7 +514,7 @@ AGENT_ACTION_CATALOG: List[Dict[str, Any]] = [
     {
         "action": "export_mp4",
         "desc": "提交本地 RTX NVENC MP4 成片渲染导出任务",
-        "params": {"filename": "可选", "resolution": "'1080p'|'4k'|'720p'", "fps": "60", "burn_subtitles": "true"},
+        "params": {"filename": "可选", "resolution": "480p/720p/1080p/2k/4k/original", "fps": "24/25/29.97/30/50/59.94/60/120", "burn_subtitles": "true"},
     },
     {
         "action": "ui_focus",
@@ -1254,7 +1255,7 @@ def execute_agent_request(req: AgentExecuteRequest) -> Dict[str, Any]:
             mp4_req = ExportMp4Request(
                 filename=p.get("filename") or project.name,
                 resolution=p.get("resolution", "1080p"),
-                fps=int(p.get("fps", 60)),
+                fps=float(p.get("fps", 60)),
                 burn_subtitles=bool(p.get("burn_subtitles", True)),
                 export_srt=bool(p.get("export_srt", True)),
             )

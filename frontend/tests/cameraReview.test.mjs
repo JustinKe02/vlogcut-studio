@@ -11,7 +11,7 @@ async function load(file) {
   return import('data:text/javascript;base64,' + Buffer.from(result.outputFiles[0].contents).toString('base64'))
 }
 const { comparisonTiming, seekComparison } = await load('../src/components/HighlightReview/comparePlayback.ts')
-const { alignedBounds, cameraCut, cameraResults, cutBackToMaster } = await load('../src/utils/cameraCuts.ts')
+const { alignedBounds, cameraCut, cameraResults, cameraSample, cutBackToMaster } = await load('../src/utils/cameraCuts.ts')
 
 test('对比使用各自裁剪后的入点，较短的出点决定播放长度', () => {
   const a = { media_type: 'video', source_start: 20, source_end: 60, trim_start: 23.5, trim_end: 35 }
@@ -55,6 +55,22 @@ const fit = { first: 4, last: 65, offset: -3, rate: 1.000125, anchors: 7, residu
 const other = Object.freeze({ id: 'other', asset_id: 'overlay', track: 'V2', source_start: 1,
   source_end: 4, timeline_start: 16, speed: 1 })
 const asset = id => ({ id, duration: 90, device_type: 'standard' })
+
+test('多机位监看与落轨使用同一时钟，裁过、变速、负偏移和时钟漂移仍可对齐', () => {
+  const project = { clips: [master], device_lut_rules: {} }
+  const moved = { ...fit, offset: -9, first: 9 / fit.rate, last: 52 }
+  const range = alignedBounds(master, moved)
+  assert.equal(cameraSample(master, null, 1, 90), 4)
+  assert.equal(cameraSample(master, null, 49, 90), null)
+  assert.equal(cameraSample(master, moved, range.start - 0.0001, 90), null)
+  assert.equal(cameraSample(master, moved, range.end, 90), null)
+  assert.equal(cameraSample(master, moved, 25, 8), null)
+  assert.equal(cameraSample(master, { ...fit, rate: NaN }, 2, 90), null)
+  for (const time of [range.start, 9, 25.9, range.end - 0.5]) {
+    const cut = cameraCut(project, master, asset('b'), moved, time).at(-1)
+    assert.equal(cameraSample(master, moved, time, 90), cut.source_start)
+  }
+})
 
 test('九机位直接切换，保留主音轨、下一段 V2，重开后无需再分析即可切回主机', () => {
   const project = { clips: [master, other], device_lut_rules: {} }

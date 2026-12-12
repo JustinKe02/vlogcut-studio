@@ -28,6 +28,7 @@ import { useEditorStore } from '../../store/editorStore'
 import { useInspectionStore } from '../../store/inspectionStore'
 import type { SceneSegment, SegmentSearchHit } from '../../types'
 import { resolveApiUrl } from '../../utils/nativeBridge'
+import { MediaName } from '../MediaName'
 import {
   CAMERA_MOTION_LABELS,
   formatSec,
@@ -53,6 +54,34 @@ const SCORE_DIMS: Array<{ key: 'quality' | 'content' | 'visual' | 'audio' | 'edi
   { key: 'audio', label: '声音价值', color: 'bg-amber-400' },
   { key: 'editing_fit', label: '剪辑适配', color: 'bg-sky-400' },
 ]
+
+function searchReason(hit?: SegmentSearchHit) {
+  return hit?.matched_reasons?.join(' · ') || hit?.reason || ''
+}
+
+function SceneNotes({ segment, hit }: { segment: SceneSegment; hit?: SegmentSearchHit }) {
+  const tags = Array.from(new Set([
+    segment.scene_type !== 'unknown' && segment.scene_type,
+    segment.shot_scale !== 'unknown' && SHOT_SCALE_LABELS[segment.shot_scale],
+    ...(segment.subjects || []), ...(segment.actions || []), ...(segment.tags || []),
+  ].filter(Boolean)))
+  const match = searchReason(hit)
+  const issues = segment.quality?.issues || []
+  if (!tags.length && !match && !segment.summary && !issues.length) return null
+  return <section className="inspection-notes" aria-label="镜头内容与风险">
+    {segment.summary && <p>{segment.caption_key && <strong>多帧推测 · </strong>}{segment.summary}</p>}
+    {match && <p><strong>匹配原因 · </strong>{match}</p>}
+    {tags.length > 0 && <p className="inspection-tags">标签 · {tags.join(' · ')}</p>}
+    {issues.length > 0 && <div>
+      {issues.map((issue, i) => {
+        const badge = getIssueBadge(issue)
+        return <span key={i} className="inspection-risk" data-severity={badge.severity}>
+          <AlertTriangle size={13} />{badge.label}
+        </span>
+      })}
+    </div>}
+  </section>
+}
 
 export const SceneBrowserGrid: React.FC = () => {
   const project = useEditorStore((s) => s.project)
@@ -105,6 +134,11 @@ export const SceneBrowserGrid: React.FC = () => {
   }, [searchActive, searchHits, allSegments, segments])
 
   const detailSeg = selectedSegmentDetail?.segment || null
+  const opener = useRef<HTMLButtonElement | null>(null)
+  const closeButton = useRef<HTMLButtonElement | null>(null)
+  useEffect(() => {
+    if (detailSeg && opener.current) closeButton.current?.focus({ preventScroll: true })
+  }, [detailSeg?.segment_id])
 
   // Detail drawer playback & trim/boundary state
   const videoRef = useRef<HTMLVideoElement | null>(null)
@@ -287,18 +321,11 @@ export const SceneBrowserGrid: React.FC = () => {
               const eff = getEffectiveRange(seg)
               const statusMeta = STATUS_META[seg.review_status]
               const scoreVal = Math.round(seg.score?.overall ?? 0)
-              const issues = seg.quality?.issues || []
-              const reasons = (searchHit?.matched_reasons?.length
-                ? searchHit.matched_reasons
-                : searchHit?.reason
-                  ? [searchHit.reason]
-                  : seg.score?.reasons) || []
-              const tags = [
-                seg.scene_type && seg.scene_type !== 'unknown' && seg.scene_type,
-                seg.shot_scale && seg.shot_scale !== 'unknown' && SHOT_SCALE_LABELS[seg.shot_scale],
-                ...(seg.subjects || []).slice(0, 2),
-                ...(seg.actions || []).slice(0, 1),
-              ].filter(Boolean)
+              const issues = (seg.quality?.issues || []).map(getIssueBadge)
+              const risk = issues.find(item => item.severity === 'danger') ?? issues[0]
+              const match = searchReason(searchHit)
+              const summary = match || seg.summary || seg.transcript_snippet || '查看镜头详情'
+              const name = seg.asset_name || seg.asset_id
               const roleMeta = seg.score?.suggested_role
                 ? ROLE_LABELS[seg.score.suggested_role]
                 : null
@@ -306,7 +333,10 @@ export const SceneBrowserGrid: React.FC = () => {
               return (
                 <div
                   key={seg.segment_id}
-                  onClick={() => selectSegment(projectId, seg.segment_id)}
+                  onClick={() => {
+                    opener.current = null
+                    void selectSegment(projectId, seg.segment_id)
+                  }}
                   className={`group rounded-lg overflow-hidden border flex flex-col cursor-pointer transition bg-[#171a20] ${
                     isSelected
                       ? 'border-[#5ce5cb]'
@@ -347,6 +377,7 @@ export const SceneBrowserGrid: React.FC = () => {
                             ? 'border-[#5ce5cb] text-[#5ce5cb]'
                             : 'border-white/15 text-zinc-300 hover:text-white'
                         }`}
+                        aria-pressed={isBatchChecked}
                         title="勾选以批量操作"
                       >
                         {isBatchChecked ? (
@@ -378,7 +409,7 @@ export const SceneBrowserGrid: React.FC = () => {
                     {/* Top-right: Score Pill + Favorite */}
                     <div className="inspection-badges absolute top-1.5 right-1.5 flex items-center gap-1">
                       <span
-                        className={`px-1.5 py-0.5 rounded border text-[11px] font-mono font-bold backdrop-blur-sm ${getScoreTierClass(scoreVal)}`}
+                        className={`px-1.5 py-0.5 rounded border text-[12px] font-mono font-bold backdrop-blur-sm ${getScoreTierClass(scoreVal)}`}
                         title={`综合评分 ${scoreVal} / 100 · 置信度 ${Math.round((seg.confidence ?? 0.5) * 100)}%`}
                       >
                         {scoreVal}
@@ -393,24 +424,15 @@ export const SceneBrowserGrid: React.FC = () => {
                             ? 'border-amber-400/70 text-[#e0bf88]'
                             : 'border-white/15 text-[#9ba5b5] hover:text-[#e0bf88]'
                         }`}
+                        aria-pressed={Boolean(seg.is_favorite)}
                         title="收藏 (F)"
                       >
                         <Star className={`w-3.5 h-3.5 ${seg.is_favorite ? 'fill-amber-300' : ''}`} />
                       </button>
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          handleRemoveAsset(seg.asset_id, seg.asset_name)
-                        }}
-                        className="p-1 rounded bg-black/65 backdrop-blur-sm border border-white/15 text-[#9ba5b5] hover:text-rose-400 hover:border-rose-400/60 transition"
-                        title="从工程移除此素材（不删硬盘原片）"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
                     </div>
 
                     {/* Bottom overlay: Range + Media indicators */}
-                    <div className="inspection-strip absolute inset-x-0 bottom-0 bg-black/65 px-2 py-1.5 flex items-center justify-between text-[11px] text-zinc-200">
+                    <div className="inspection-strip absolute inset-x-0 bottom-0 bg-black/70 px-2 py-1 flex items-center justify-between text-[12px] text-zinc-100">
                       <span className="font-mono flex items-center gap-1">
                         <Clock className="w-3 h-3 text-[#5ce5cb]" />
                         {formatSec(eff.start)} - {formatSec(eff.end)}
@@ -440,66 +462,31 @@ export const SceneBrowserGrid: React.FC = () => {
                   </div>
 
                   {/* Card Body */}
-                  <div className="inspection-meta p-3 flex-1 flex flex-col gap-1.5">
-                    <div className="flex items-center justify-between gap-1 text-[13px]">
-                      <span className="font-medium text-zinc-100 truncate" title={seg.asset_name}>
-                        {seg.asset_name || seg.asset_id}
-                      </span>
-                      <span className="text-[11px] font-mono text-[#9ba5b5] shrink-0">
-                        {eff.duration.toFixed(1)}s
-                      </span>
+                  <div className="inspection-meta">
+                    <button className="inspection-open" aria-expanded={isSelected}
+                      aria-label={'查看镜头详情 ' + name + ' ' + formatSec(eff.start)}
+                      onClick={e => {
+                        e.stopPropagation()
+                        opener.current = e.detail === 0 ? e.currentTarget : null
+                        void selectSegment(projectId, seg.segment_id)
+                      }}>
+                      <MediaName name={name} />
+                      <span>{eff.duration.toFixed(1)} s</span>
+                    </button>
+                    <div className="inspection-summary">
+                      {risk && <span className="inspection-risk" data-severity={risk.severity}
+                        title={issues.map(item => item.label).join(' · ')}>
+                        <AlertTriangle size={13} />
+                        <span className="truncate">{risk.label}</span>
+                        {issues.length > 1 && <span>+{issues.length - 1}</span>}
+                      </span>}
+                      <p className="truncate" title={summary}>
+                        {match ? '匹配 · ' : seg.caption_key ? '多帧推测 · ' : ''}{summary}
+                      </p>
                     </div>
 
-                    {/* AI Summary */}
-                    <p
-                      className="text-[12px] text-[#b7c0cd] leading-normal line-clamp-2"
-                      title={seg.caption_key ? '本地多帧推测 · ' + seg.summary : seg.summary || seg.transcript_snippet}
-                    >
-                      {seg.caption_key && <span className="mr-1 text-[#70dcd1]">多帧推测</span>}
-                      {seg.summary || seg.transcript_snippet || '点按镜头查看详情'}
-                    </p>
-
-                    {tags.length > 0 && (
-                      <div className="text-[11px] text-[#9ba5b5] truncate" title={tags.join(' · ')}>
-                        {tags.join(' · ')}
-                      </div>
-                    )}
-
-                    {/* Quality Issues Warning Badges */}
-                    {issues.length > 0 && (
-                      <div className="flex flex-wrap gap-1 pt-0.5">
-                        {issues.map((iss) => {
-                          const badge = getIssueBadge(iss)
-                          return (
-                            <span
-                              key={iss}
-                              className={`px-1.5 py-0.5 rounded text-[11px] border flex items-center gap-0.5 ${
-                                badge.severity === 'danger'
-                                  ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
-                                  : 'bg-amber-500/15 border-amber-500/40 text-[#e0bf88]'
-                              }`}
-                            >
-                              <AlertTriangle className="w-2.5 h-2.5" />
-                              <span>{badge.label}</span>
-                            </span>
-                          )
-                        })}
-                      </div>
-                    )}
-
-                    {/* Explainable Reasons Footer */}
-                    {reasons.length > 0 && (
-                      <div
-                        className="mt-auto pt-1 text-[11px] text-[#9ba5b5] truncate border-t border-[#22252F]"
-                        title={reasons.join(' · ')}
-                      >
-                        <span className="text-[#9ba5b5]">理由：</span>
-                        {reasons.slice(0, 2).join(' · ')}
-                      </div>
-                    )}
-
                     {/* Instant Action Bar */}
-                    <div className="inspection-actions grid grid-cols-3 gap-1 pt-1.5 mt-auto">
+                    <div className="inspection-actions grid grid-cols-3 gap-1 mt-auto">
                       <button
                         onClick={(e) => {
                           e.stopPropagation()
@@ -510,6 +497,7 @@ export const SceneBrowserGrid: React.FC = () => {
                             ? STATUS_META.KEEP.activeBtnCls
                             : 'bg-[#1A1D24] border-[#2B303C] text-zinc-300 hover:border-emerald-400/60 hover:text-[#85d9c9]'
                         }`}
+                        aria-pressed={seg.review_status === 'KEEP'}
                         title="保留此镜头 (快捷键 1 / K)"
                       >
                         <Check className="w-3 h-3" />
@@ -525,6 +513,7 @@ export const SceneBrowserGrid: React.FC = () => {
                             ? STATUS_META.MAYBE.activeBtnCls
                             : 'bg-[#1A1D24] border-[#2B303C] text-zinc-300 hover:border-amber-400/60 hover:text-[#e0bf88]'
                         }`}
+                        aria-pressed={seg.review_status === 'MAYBE'}
                         title="标记为待定 (快捷键 2 / M)"
                       >
                         <HelpCircle className="w-3 h-3" />
@@ -540,6 +529,7 @@ export const SceneBrowserGrid: React.FC = () => {
                             ? STATUS_META.REJECT.activeBtnCls
                             : 'bg-[#1A1D24] border-[#2B303C] text-zinc-300 hover:border-rose-400/60 hover:text-rose-300'
                         }`}
+                        aria-pressed={seg.review_status === 'REJECT'}
                         title="排除此镜头，原片不删除 (快捷键 3 / X)"
                       >
                         <X className="w-3 h-3" />
@@ -560,9 +550,7 @@ export const SceneBrowserGrid: React.FC = () => {
           {/* Drawer Header */}
           <div className="px-3.5 py-2.5 border-b border-[#30353f] flex items-center justify-between gap-2 shrink-0">
             <div className="min-w-0">
-              <div className="text-[12px] font-semibold text-white truncate" title={detailSeg.asset_name}>
-                {detailSeg.asset_name}
-              </div>
+              <MediaName name={detailSeg.asset_name || detailSeg.asset_id} className="text-[13px] font-semibold text-white" />
               <div className="text-[11px] text-[#9ba5b5] font-mono">
                 源区间 {formatSec(detailSeg.source_start)} - {formatSec(detailSeg.source_end)} ·{' '}
                 {CAMERA_MOTION_LABELS[detailSeg.camera_motion] || '未知运镜'}
@@ -578,7 +566,12 @@ export const SceneBrowserGrid: React.FC = () => {
                 <span>移除素材</span>
               </button>
               <button
-                onClick={() => selectSegment(projectId, null)}
+                ref={closeButton}
+                onClick={() => {
+                  void selectSegment(projectId, null)
+                  opener.current?.focus()
+                  opener.current = null
+                }}
                 className="p-1 rounded hover:bg-[#242834] text-[#9ba5b5] hover:text-white"
                 title="关闭镜头详情"
               >
@@ -654,7 +647,7 @@ export const SceneBrowserGrid: React.FC = () => {
                             <span>循环</span>
                           </button>
                         </div>
-                        <span className="text-[11px] font-mono text-zinc-300">
+                        <span className="text-[12px] font-mono text-zinc-200">
                           {formatSec(curTime)} / {formatSec(trimEnd)}
                         </span>
                       </div>
@@ -715,6 +708,8 @@ export const SceneBrowserGrid: React.FC = () => {
               </button>
             </div>
 
+            <SceneNotes segment={detailSeg} hit={searchActive ? searchHits.find(hit => hit.segment_id === detailSeg.segment_id) : undefined}/>
+
             {/* 5-Dim Score Breakdown & Explainable Reasons */}
             <div className="rounded-lg bg-[#171920] border border-[#30353f] p-3 space-y-2.5">
               <div className="flex items-center justify-between">
@@ -753,8 +748,8 @@ export const SceneBrowserGrid: React.FC = () => {
 
               {detailSeg.score?.reasons && detailSeg.score.reasons.length > 0 && (
                 <div className="pt-2 border-t border-[#242834] space-y-1">
-                  <div className="text-[11px] font-semibold text-[#9ba5b5]">可解释推荐理由</div>
-                  <ul className="space-y-1 text-[11px] text-zinc-200">
+                  <div className="text-[12px] font-semibold text-[#b7c0cd]">评分理由</div>
+                  <ul className="space-y-1 text-[12px] text-zinc-200">
                     {detailSeg.score.reasons.map((r, i) => (
                       <li key={i} className="flex items-start gap-1.5">
                         <span className="text-[#5ce5cb] mt-0.5">•</span>

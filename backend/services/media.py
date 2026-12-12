@@ -20,8 +20,14 @@ from models import (
     ProjectState,
     SubtitleStyle,
     TimelineClip,
+    TRANSITION_NAMES,
 )
 from services.color_lut_baker import bake_color_settings_to_cube, needs_baked_color_lut
+from services.export_settings import (
+    AUDIO_FORMATS, VIDEO_FORMATS, audio_args, dimensions as _target_dimensions,
+    frame_rate, video_args, video_codec,
+)
+from services.video_effects import build_effect
 from services.voice_review import measure_loudness
 from services.overlay_renderer import render_text_overlay_png
 from services.subtitle_stream import write_subtitle_stream
@@ -939,23 +945,13 @@ def _clip_video_filter(clip: TimelineClip, asset: MediaAsset, seek: float, fps: 
         pts = f"({' + '.join(terms)})/TB"
     else:
         pts = f"(PTS-STARTPTS)/{clip.speed:.9f}"
-    rate = f"fps={fps:.3f}:eof_action=pass"
+    rate = f"fps={frame_rate(fps)}:eof_action=pass"
     if clip.optical_flow and count >= 4 and (clip.speed < .99 or any(v < .95 for _, _, v in curve)):
-        rate = f"minterpolate=fps={fps:.3f}:mi_mode=mci:mc_mode=aobmc"
+        rate = f"minterpolate=fps={frame_rate(fps)}:mi_mode=mci:mc_mode=aobmc"
     return (
         f"trim=start={start:.6f}:end={end:.6f},settb=AVTB,setpts='{pts}',{rate},"
         f"tpad=stop_mode=clone:stop={count},trim=end_frame={count},setpts=N+{first if overlay else 0}"
     )
-
-
-def _target_dimensions(aspect_ratio: str, resolution: str) -> Tuple[int, int]:
-    if resolution == "4k":
-        mapping = {"16:9": (3840, 2160), "9:16": (2160, 3840), "4:3": (2880, 2160)}
-    elif resolution == "720p":
-        mapping = {"16:9": (1280, 720), "9:16": (720, 1280), "4:3": (960, 720)}
-    else:
-        mapping = {"16:9": (1920, 1080), "9:16": (1080, 1920), "4:3": (1440, 1080)}
-    return mapping.get(aspect_ratio, (1920, 1080))
 
 
 def _build_audio_eq_filter(preset: str) -> str:
@@ -1155,7 +1151,7 @@ def _build_mask_and_chromakey_filter(
         cur = f"[{ck_lbl}]"
         has_alpha = True
 
-    if mask and mask.type not in ("none", "pen"):
+    if mask and mask.type not in ("none", "pen", "text"):
         ar = max(0.3, min(3.0, float(aspect_ratio_val)))
         kfs = sorted(list(getattr(mask, "keyframes", None) or []), key=lambda k: k.time)
         has_kfs = len(kfs) >= 2
@@ -1306,7 +1302,7 @@ def _build_fit_filter(
     pix = "yuv420p10le" if use_10bit else "yuv420p"
     return (
         f"{base_str};"
-        f"color=c=black:s={w}x{h}:r={target_fps:.3f}:d={clip_dur + 0.25:.3f},format={pix}[{bg_l}];"
+        f"color=c=black:s={w}x{h}:r={frame_rate(target_fps)}:d={clip_dur + 0.25:.3f},format={pix}[{bg_l}];"
         f"[{fit_lbl}]scale={sw}:{sh}:flags=lanczos[{sc_l}];"
         f"[{bg_l}][{sc_l}]overlay=x='(W-w)/2+{ox}':y='(H-h)/2+{oy}':shortest=1{ov_fmt}[{out_label}]"
     )
@@ -1528,6 +1524,53 @@ def render_export_mp4(
         return _render_to_file(project, req, progress_cb, proc_cb, cancel_check, Path(tmp))
 
 
+def _run_delivery_command(cmd, duration, progress_cb, proc_cb, cancel_check):
+    """Run a single pass. The caller owns the filter script, scratch files and output path."""
+    from collections import deque
+
+    if cancel_check and cancel_check():
+        raise RuntimeError("任务已取消")
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace", creationflags=flags,
+    )
+    tail = deque(maxlen=40)
+    time_pat = re.compile(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)")
+    try:
+        if proc_cb:
+            proc_cb(proc)
+        for line in proc.stderr:
+            if cancel_check and cancel_check():
+                raise RuntimeError("任务已取消")
+            tail.append(line)
+            m = time_pat.search(line)
+            if m and duration > 0 and progress_cb:
+                seconds = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
+                pct = 28 + min(68, seconds / duration * 68)
+                progress_cb(pct, f"渲染中 {seconds:.1f}s / {duration:.1f}s")
+        proc.wait()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stderr.close()
+    if cancel_check and cancel_check():
+        raise RuntimeError("任务已取消")
+    return proc.returncode, "".join(tail)
+
+
+def _hardware_encode_error(log):
+    # A successful 256px probe doesn't guarantee UHD support or an available session.
+    # Avoid a second render on missing input, filter, disk or permission errors.
+    return bool(re.search(
+        r"(?:nvenc|nvEncodeAPI|nvcuda|cuInit|CUDA driver|OpenEncodeSessionEx).{0,180}"
+        r"(?:failed|unsupported|cannot|could not|does not support|not supported|error|invalid|no capable|exceeds|not found)"
+        r"|(?:cannot load|failed to load|unknown encoder|error initializing).{0,60}(?:nvenc|nvcuda|nvEncodeAPI)",
+        log, re.I,
+    )) and not re.search(r"no space left|disk full|permission denied|error writing|no such file or directory", log, re.I)
+
+
 def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_dir):
     check = inspect_export(project, req)
     if check["errors"]:
@@ -1545,12 +1588,12 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
     if not magnet_enabled:
         active_v1.sort(key=lambda c: c.timeline_start)
     assets_by_id = {a.id: a for a in project.assets}
-    w, h = _target_dimensions(project.aspect_ratio, req.resolution)
+    w, h = _target_dimensions(project.aspect_ratio, req.resolution, project)
     ar_val = float(w) / max(1.0, float(h))
-    target_fps = float(req.fps or project.fps or 30.0)
+    target_fps = float(frame_rate(req.fps))
     export_fmt = getattr(req, "export_format", "mp4") or "mp4"
-    is_audio_only = export_fmt in ("mp3", "wav")
-    req_codec = getattr(req, "codec", "auto") or "auto"
+    is_audio_only = export_fmt in AUDIO_FORMATS
+    req_codec = video_codec(req)
     rng_s = getattr(req, "range_start", None)
     rng_e = getattr(req, "range_end", None)
     has_range = rng_s is not None and rng_e is not None and rng_e > rng_s
@@ -1582,8 +1625,8 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
         from services.pen_mask import write_pen
         path = work_tmp_dir / f"{prefix}.nut"
         if progress_cb:
-            progress_cb(10, "正在绘制钢笔蒙版…")
-        write_pen(path, mask, w, h, int(target_fps), duration, cancel_check)
+            progress_cb(10, "正在绘制文字蒙版…" if mask.type == "text" else "正在绘制钢笔蒙版…")
+        write_pen(path, mask, w, h, target_fps, duration, cancel_check)
         source = add_shared_input(str(path))
         fmt = "gbrp10le" if use_10bit else "gbrp"
         if not background:
@@ -1607,8 +1650,8 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
             return idx, seek_base
         return add_shared_input(p, is_image=is_image), 0.0
 
-    nvenc = check_nvenc_support() if req.use_hw_accel else {}
-    use_10bit = (req.bit_depth == 10 or req_codec == "prores") and export_fmt == "mp4"
+    nvenc = check_nvenc_support() if req.use_hw_accel and export_fmt in VIDEO_FORMATS and req_codec in ("h264", "hevc") else {}
+    use_10bit = (req.bit_depth == 10 or req_codec == "prores") and export_fmt in VIDEO_FORMATS
     clip_pix_fmt = "yuv420p10le" if use_10bit else "yuv420p"
     ov_fmt = ":format=yuv420p10" if use_10bit else ""
 
@@ -1650,7 +1693,7 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
             avg = f"avgap_{idx}"
             if not is_audio_only:
                 filters.append(
-                    f"color=c=black:s={w}x{h}:r={target_fps:.3f},trim=end_frame={gap_frames},format={clip_pix_fmt}[{vg}]"
+                    f"color=c=black:s={w}x{h}:r={frame_rate(target_fps)},trim=end_frame={gap_frames},format={clip_pix_fmt}[{vg}]"
                 )
             filters.append(f"anullsrc=r=44100:cl=stereo,atrim=0:{gap_d:.4f},asetpts=PTS-STARTPTS[{ag}]")
             filters.append(f"anullsrc=r=44100:cl=stereo,atrim=0:{gap_d:.4f},asetpts=PTS-STARTPTS[{avg}]")
@@ -1719,7 +1762,7 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
                     py_expr = _build_pwl_expr(_sample_eased_kfs(kfs, lambda k: k.pos_y))
                     v_bg, v_sc, v_kf = f"vkb{idx}", f"vks{idx}", f"vkf{idx}"
                     filters.append(
-                        f"color=c=black:s={w}x{h}:r={target_fps:.3f}:d={clip_out_dur + 0.25:.3f},format={clip_pix_fmt}[{v_bg}]"
+                        f"color=c=black:s={w}x{h}:r={frame_rate(target_fps)}:d={clip_out_dur + 0.25:.3f},format={clip_pix_fmt}[{v_bg}]"
                     )
                     kf_chain = [
                         f"scale=w='max(32,trunc(iw*({s_expr})/2)*2)':h='max(32,trunc(ih*({s_expr})/2)*2)':eval=frame"
@@ -1742,7 +1785,7 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
                 # V1 Zoom + Slide IN/OUT animations
                 v_bg, v_sc, v_kf = f"vkb{idx}", f"vks{idx}", f"vkf{idx}"
                 filters.append(
-                    f"color=c=black:s={w}x{h}:r={target_fps:.3f}:d={clip_out_dur + 0.25:.3f},format={clip_pix_fmt}[{v_bg}]"
+                    f"color=c=black:s={w}x{h}:r={frame_rate(target_fps)}:d={clip_out_dur + 0.25:.3f},format={clip_pix_fmt}[{v_bg}]"
                 )
                 if anim.in_type == "zoom_in" or anim.out_type == "zoom_out":
                     pts_s: List[Tuple[float, float]] = [(0.0, 0.84 if anim.in_type == "zoom_in" else 1.0)]
@@ -1797,7 +1840,7 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
             )
 
             # V1 Mask & ChromaKey + Static Opacity (composited over black)
-            v1_has_mask = bool(getattr(clip, "mask", None) and clip.mask.type not in ("none", "pen"))
+            v1_has_mask = bool(getattr(clip, "mask", None) and clip.mask.type not in ("none", "pen", "text"))
             v1_has_ck = bool(getattr(clip, "chroma_key", None) and clip.chroma_key.enabled)
             v1_static_op = (not has_kfs) and (float(clip.transform.opacity) < 0.99)
             if v1_has_mask or v1_has_ck or v1_static_op:
@@ -1813,12 +1856,12 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
                 bg_m = f"v1mbg{idx}"
                 out_m = f"v1mo{idx}"
                 filters.append(
-                    f"color=c=black:s={w}x{h}:r={target_fps:.3f}:d={clip_out_dur + 0.25:.3f},format={clip_pix_fmt}[{bg_m}]"
+                    f"color=c=black:s={w}x{h}:r={frame_rate(target_fps)}:d={clip_out_dur + 0.25:.3f},format={clip_pix_fmt}[{bg_m}]"
                 )
                 filters.append(f"[{bg_m}]{cur_m}overlay=x=0:y=0:shortest=1{ov_fmt}[{out_m}]")
                 v_col = out_m
 
-            if clip.mask.type == "pen":
+            if clip.mask.type in ("pen", "text"):
                 v_col = pen_merge(clip.mask, f"penv{idx}", f"[{v_col}]", None, clip_out_dur)
 
             # V1 Fade / Blur-In animations (plus fade-in from black if preceded by non-magnetic gap with transition)
@@ -1929,7 +1972,7 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
         if not is_audio_only:
             base_frames = max(1, _frame_at(max_overlay_end, target_fps))
             filters.append(
-                f"color=c=black:s={w}x{h}:r={target_fps:.3f},trim=end_frame={base_frames},format={clip_pix_fmt}[vbase_empty]"
+                f"color=c=black:s={w}x{h}:r={frame_rate(target_fps)},trim=end_frame={base_frames},format={clip_pix_fmt}[vbase_empty]"
             )
         filters.append(f"anullsrc=r=44100:cl=stereo,atrim=0:{max_overlay_end:.4f},asetpts=PTS-STARTPTS[abase_empty]")
         filters.append(f"anullsrc=r=44100:cl=stereo,atrim=0:{max_overlay_end:.4f},asetpts=PTS-STARTPTS[scbase_empty]")
@@ -1959,11 +2002,6 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
         v_prev = f"[{v_prev}]"
         a_prev = f"[{a_prev}]"
         sc_prev = f"[{sc_prev}]"
-        VALID_XFADES = {
-            "fade", "fadeblack", "fadewhite", "wipeleft", "wiperight",
-            "slideright", "slideleft", "circleopen", "zoomin", "dissolve",
-            "smoothleft", "pixelize",
-        }
         for i in range(1, len(v1_segs)):
             v_nxt, a_nxt, sc_nxt, cur_dur, tr_type, tr_dur, _ = v1_segs[i]
             out_v = "v_main" if i == len(v1_segs) - 1 else f"vx_{i}"
@@ -1972,11 +2010,11 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
             d = compute_transition_overlap(tr_type, tr_dur, prev_seg_dur, cur_dur, acc_dur)
             if d > 0:
                 offset = max(0.0, acc_dur - d)
-                xf_name = tr_type if tr_type in VALID_XFADES else "fade"
+                xf_name = tr_type if tr_type in TRANSITION_NAMES else "fade"
                 if not is_audio_only and _frame_at(offset, target_fps) < _frame_at(acc_dur, target_fps):
                     vp_tb, vn_tb = f"xfa_{i}", f"xfb_{i}"
-                    filters.append(f"{v_prev}settb=1/{target_fps:.3f},setpts=N[{vp_tb}]")
-                    filters.append(f"[{v_nxt}]settb=1/{target_fps:.3f},setpts=N[{vn_tb}]")
+                    filters.append(f"{v_prev}settb={1 / frame_rate(target_fps)},setpts=N[{vp_tb}]")
+                    filters.append(f"[{v_nxt}]settb={1 / frame_rate(target_fps)},setpts=N[{vn_tb}]")
                     filters.append(
                         f"[{vp_tb}][{vn_tb}]xfade=transition={xf_name}:duration={d:.6f}:offset={offset:.6f}[{out_v}]"
                     )
@@ -2006,7 +2044,7 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
         pad_frames = _frame_at(max_overlay_end, target_fps) - _frame_at(total_v1_dur, target_fps)
         if not is_audio_only and pad_frames > 0:
             filters.append(
-                f"color=c=black:s={w}x{h}:r={target_fps:.3f},trim=end_frame={pad_frames},format={clip_pix_fmt}[vpad_tail]"
+                f"color=c=black:s={w}x{h}:r={frame_rate(target_fps)},trim=end_frame={pad_frames},format={clip_pix_fmt}[vpad_tail]"
             )
             filters.append(f"{v_cur}[vpad_tail]concat=n=2:v=1:a=0[v_main_ext]")
             v_cur = "[v_main_ext]"
@@ -2021,7 +2059,7 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
     if not is_audio_only:
         # concat uses a microsecond time base. Restore the frame clock before
         # compositing so a one-frame overlay at a cut cannot disappear.
-        filters.append(f"{v_cur}settb=1/{target_fps:.3f},setpts=N[v_clock]")
+        filters.append(f"{v_cur}settb={1 / frame_rate(target_fps)},setpts=N[v_clock]")
         v_cur = "[v_clock]"
 
     # Multi-track Video Overlays V2..V8 (composited bottom-to-top with FULL keyframes, speed curve, mask angle, animations & stems!)
@@ -2078,13 +2116,20 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
             video_filter = _clip_video_filter(bclip, b_asset, b_seek, target_fps, overlay=True)
             filters.append(f"[{bi}:v]{video_filter}[{b_raw_lbl}]")
 
+            # Match object-fit on every overlay, including alpha-packed sources.
+            # Cover crops before upscaling so a portrait edit of a wide video
+            # doesn't allocate the two offscreen edges of the scaled picture.
+            b_fit = f"scale={bw}:{bh}:force_original_aspect_ratio=decrease"
+            if bclip.transform.fit_mode == "cover":
+                b_fit = (f"crop=w='min(iw,ih*{bw}/{bh})':h='min(ih,iw*{bh}/{bw})',"
+                         f"scale={bw}:{bh},setsar=1")
             if getattr(b_asset, "alpha_packed", False):
                 filters.append(f"[{b_raw_lbl}]{hflip_op}split=2[btop{b_idx}][bbot{b_idx}]")
                 filters.append(
-                    f"[btop{b_idx}]crop=iw:ih/2:0:0,{crop_op}scale={bw}:{bh}:force_original_aspect_ratio=decrease[{b_trim}]"
+                    f"[btop{b_idx}]crop=iw:ih/2:0:0,{crop_op}{b_fit}[{b_trim}]"
                 )
                 filters.append(
-                    f"[bbot{b_idx}]crop=iw:ih/2:0:ih/2,{crop_op}scale={bw}:{bh}:force_original_aspect_ratio=decrease,format=gray[bmask{b_idx}]"
+                    f"[bbot{b_idx}]crop=iw:ih/2:0:ih/2,{crop_op}{b_fit},format=gray[bmask{b_idx}]"
                 )
                 filters.append(
                     _build_color_filter(
@@ -2096,12 +2141,6 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
                 filters.append(f"[brgb{b_idx}][bmask{b_idx}]alphamerge[bap{b_idx}]")
                 b_src_lbl = f"[bap{b_idx}]"
             else:
-                # A camera cut fills the canvas in the live preview, including across
-                # different camera orientations. Crop before scaling to limit memory.
-                b_fit = f"scale={bw}:{bh}:force_original_aspect_ratio=decrease"
-                if bclip.sync_master_id and bclip.transform.fit_mode == "cover":
-                    b_fit = (f"crop=w='min(iw,ih*{bw}/{bh})':h='min(ih,iw*{bh}/{bw})',"
-                             f"scale={bw}:{bh},setsar=1")
                 filters.append(
                     f"[{b_raw_lbl}]{crop_op}{hflip_op}{b_fit}[{b_trim}]"
                 )
@@ -2217,7 +2256,7 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
             ox = f"'{ox_inner}'"
             oy = f"'{oy_inner}'"
 
-            if bclip.mask.type == "pen":
+            if bclip.mask.type in ("pen", "text"):
                 filters.append(f"{v_cur}split=2[penbase{b_idx}][penlayer{b_idx}]")
                 v_cur = f"[penlayer{b_idx}]"
 
@@ -2235,7 +2274,7 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
                 blend_pix = "gbrp10le" if use_10bit else "gbrp"
                 filters.append(f"{v_cur}split=2[{v_bg1}][{v_bg2}]")
                 filters.append(
-                    f"color=c={neutral_col}:s={w}x{h}:r={target_fps:.3f}:d={max(tl_e + 0.2, total_v1_dur + 0.2):.3f}[{b_canv}]"
+                    f"color=c={neutral_col}:s={w}x{h}:r={frame_rate(target_fps)}:d={max(tl_e + 0.2, total_v1_dur + 0.2):.3f}[{b_canv}]"
                 )
                 filters.append(
                     f"[{b_canv}]{b_src_lbl}overlay=x={ox}:y={oy}:eof_action=pass,format={blend_pix}[{b_placed}]"
@@ -2252,7 +2291,7 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
                 filters.append(
                     f"{v_cur}{b_src_lbl}overlay=x={ox}:y={oy}:enable='{active_frames}':eof_action=pass{ov_fmt}[{b_out}]"
                 )
-            if bclip.mask.type == "pen":
+            if bclip.mask.type in ("pen", "text"):
                 b_out = pen_merge(bclip.mask, f"penb{b_idx}", f"[{b_out}]", f"[penbase{b_idx}]", tl_dur, tl_s)
             v_cur = f"[{b_out}]"
 
@@ -2348,45 +2387,7 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
             key=lambda x: (int(getattr(x, "track_index", 0) or 0), x.timeline_start),
         )
         for ef_idx, ef in enumerate(effs):
-            es = max(0.0, float(ef.timeline_start))
-            ee = es + max(0.1, float(ef.duration))
-            inten = max(0.05, min(1.0, float(ef.intensity)))
-            ef_out = f"v_ef_{ef_idx}"
-            if ef.effect_type == "cinema_bars":
-                bar_h = max(8, int(h * 0.13 * inten))
-                filters.append(
-                    f"{v_cur}drawbox=x=0:y=0:w=iw:h={bar_h}:color=black:t=fill:enable='between(t,{es:.3f},{ee:.3f})',"
-                    f"drawbox=x=0:y=ih-{bar_h}:w=iw:h={bar_h}:color=black:t=fill:enable='between(t,{es:.3f},{ee:.3f})'[{ef_out}]"
-                )
-            else:
-                eb, ec, eff = f"efb_{ef_idx}", f"efc_{ef_idx}", f"eff_{ef_idx}"
-                filters.append(f"{v_cur}split=2[{eb}][{ec}]")
-                if ef.effect_type == "blur":
-                    rad = max(2, int(round(inten * 18)))
-                    filters.append(f"[{ec}]boxblur={rad}:2[{eff}]")
-                elif ef.effect_type == "shake":
-                    amp = max(4, int(round(inten * 24)))
-                    filters.append(
-                        f"[{ec}]scale={w + amp * 2}:{h + amp * 2},"
-                        f"crop={w}:{h}:'{amp}+{amp}*sin(t*28)':'{amp}+{amp}*cos(t*23)'[{eff}]"
-                    )
-                elif ef.effect_type == "film_grain":
-                    alls = max(6, int(round(inten * 35)))
-                    filters.append(f"[{ec}]noise=alls={alls}:allf=t+u[{eff}]")
-                elif ef.effect_type == "rgb_split":
-                    sh = max(2, int(round(inten * 14)))
-                    rgb_fmt = "gbrp10le" if use_10bit else "gbrp"
-                    filters.append(f"[{ec}]format={rgb_fmt},rgbashift=rh={sh}:bh=-{sh},format={clip_pix_fmt}[{eff}]")
-                elif ef.effect_type == "flash":
-                    br = round(0.15 + inten * 0.35, 3)
-                    filters.append(f"[{ec}]eq=brightness='{br}*abs(sin(t*12))':eval=frame,format={clip_pix_fmt}[{eff}]")
-                else:
-                    ang = round(0.4 + inten * 0.8, 2)
-                    filters.append(f"[{ec}]vignette=angle={ang},colorbalance=rs=0.06:bs=-0.06,format={clip_pix_fmt}[{eff}]")
-                filters.append(
-                    f"[{eb}][{eff}]overlay=x=0:y=0:enable='between(t,{es:.3f},{ee:.3f})':eof_action=pass{ov_fmt}[{ef_out}]"
-                )
-            v_cur = f"[{ef_out}]"
+            v_cur = build_effect(filters, v_cur, ef, ef_idx, w, h, clip_pix_fmt, ov_fmt, _build_pwl_expr)
 
         # Stickers
         for stk_idx, stk in enumerate(getattr(project, "sticker_clips", None) or []):
@@ -2489,7 +2490,7 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
             try:
                 offset = write_subtitle_stream(
                     sub_path, mapped_subs, project.subtitle_style, project.subtitle_track_styles,
-                    w, h, int(target_fps), float(rng_s) if has_range else 0.0,
+                    w, h, target_fps, float(rng_s) if has_range else 0.0,
                     min(total_v1_dur, float(rng_e)) if has_range else total_v1_dur,
                     cancel_check, progress_cb,
                 )
@@ -2647,9 +2648,15 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
         loop_str = ""
         eff_mdur = mdur
         if getattr(bgm, "loop", False) and bgm.timeline_start + mdur < total_v1_dur:
-            rem_dur = max(0.2, total_v1_dur - bgm.timeline_start)
-            n_loops = min(30, int(math.ceil(rem_dur / max(0.2, mdur))))
-            loop_str = f",aloop=loop={n_loops}:size=2147483647,atrim=0:{rem_dur:.3f},asetpts=PTS-STARTPTS"
+            rem_dur = total_v1_dur - bgm.timeline_start
+            # atempo may end a few samples early or late. Anchor each period to the
+            # cut, so even a short loop at 2x stays aligned with beat markers.
+            period = max(1, round(mdur * 48000))
+            samples = max(period, round(rem_dur * 48000))
+            loop_str = (
+                f",aresample=48000,apad=whole_len={period},atrim=end_sample={period},asetpts=N/SR/TB"
+                f",aloop=loop=-1:size={period},atrim=end_sample={samples},asetpts=N/SR/TB"
+            )
             eff_mdur = rem_dur
 
         fade_m = []
@@ -2748,7 +2755,7 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
     cmd: List[str] = [FFMPEG_BIN, "-n"]
     for inf, is_img, ss_opt, t_opt, _ in input_specs:
         if is_img:
-            cmd += ["-loop", "1", "-framerate", f"{target_fps:.3f}", "-i", inf]
+            cmd += ["-loop", "1", "-framerate", f"{frame_rate(target_fps)}", "-i", inf]
         else:
             if ss_opt is not None:
                 cmd += ["-ss", f"{ss_opt:.4f}"]
@@ -2756,50 +2763,26 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
                 cmd += ["-t", f"{t_opt:.4f}"]
             cmd += ["-i", inf]
 
-    a_bitrate = getattr(req, "audio_bitrate", "192k") or "192k"
-
-    if export_fmt in ("mp3", "wav"):
-        a_codec = (
-            ["-c:a", "libmp3lame", "-b:a", "320k"]
-            if export_fmt == "mp3"
-            else ["-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"]
-        )
-        cmd += [fc_flag, str(fc_script_path), "-map", a_cur, "-vn", *a_codec, str(out_mp4)]
+    cmd += [fc_flag, str(fc_script_path)]
+    encoder = None
+    software_retry = False
+    if is_audio_only:
+        cmd += ["-map", a_cur, "-vn", *audio_args(req)]
     elif export_fmt == "gif":
-        cmd += [fc_flag, str(fc_script_path), "-map", "[v_gif]", "-an", str(out_mp4)]
+        cmd += ["-map", "[v_gif]", "-an"]
     else:
-        cq_default = {"high": "17", "medium": "21", "low": "26"}.get(req.quality, "19")
-        cq_val = str(req.custom_crf) if getattr(req, "custom_crf", None) is not None else cq_default
-        if req_codec == "prores":
-            v_enc = ["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"]
-        elif req_codec == "hevc" or (req_codec == "auto" and use_10bit):
-            if use_10bit:
-                v_enc = (
-                    ["-c:v", "hevc_nvenc", "-profile:v", "main10", "-preset", "p4", "-cq", cq_val, "-pix_fmt", "p010le"]
-                    if nvenc.get("hevc_nvenc")
-                    else ["-c:v", "libx265", "-crf", cq_val, "-preset", "medium", "-pix_fmt", "yuv420p10le"]
-                )
-            else:
-                v_enc = (
-                    ["-c:v", "hevc_nvenc", "-preset", "p4", "-cq", cq_val, "-pix_fmt", "yuv420p"]
-                    if nvenc.get("hevc_nvenc")
-                    else ["-c:v", "libx265", "-crf", cq_val, "-preset", "medium", "-pix_fmt", "yuv420p"]
-                )
-        else:
-            v_enc = (
-                ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", cq_val, "-pix_fmt", "yuv420p"]
-                if nvenc.get("h264_nvenc")
-                else ["-c:v", "libx264", "-crf", cq_val, "-preset", "medium", "-pix_fmt", "yuv420p"]
-            )
+        encoding = video_args(req, nvenc)
+        encoder = encoding[1]
+        cmd += ["-map", v_cur, "-map", a_cur]
+        encoding_start = len(cmd)
         cmd += [
-            fc_flag, str(fc_script_path),
-            "-map", v_cur, "-map", a_cur,
-            *v_enc,
+            *encoding, "-r", str(frame_rate(target_fps)),
             "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
-            "-c:a", "aac", "-b:a", a_bitrate,
-            "-movflags", "+faststart",
-            str(out_mp4),
+            *audio_args(req),
         ]
+    if req.fast_start and export_fmt in ("mp4", "mov", "m4a"):
+        cmd += ["-movflags", "+faststart"]
+    cmd.append(str(out_mp4))
 
     if progress_cb:
         progress_cb(28, f"FFmpeg 正在渲染导出 {out_mp4.name} ({w}x{h})...")
@@ -2807,54 +2790,31 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
     # Render to a private file beside the destination. A cancellation must never unlink a user's file.
     pending = out_mp4.with_name(f".render-{uuid.uuid4().hex}{out_mp4.suffix}")
     cmd[-1] = str(pending)
-    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=creationflags,
-    )
-    if proc_cb:
-        proc_cb(proc)
-    from collections import deque
-    stderr_lines = deque(maxlen=30)
-    time_pat = re.compile(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)")
-    assert proc.stderr is not None
     try:
-        for line in proc.stderr:
+        code, log = _run_delivery_command(cmd, total_v1_dur, progress_cb, proc_cb, cancel_check)
+        if code and encoder in ("h264_nvenc", "hevc_nvenc") and _hardware_encode_error(log):
             if cancel_check and cancel_check():
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-                break
-            stderr_lines.append(line)
-            m = time_pat.search(line)
-            if m and total_v1_dur > 0 and progress_cb:
-                cur_s = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
-                pct = 28.0 + min(68.0, (cur_s / total_v1_dur) * 68.0)
-                progress_cb(pct, f"渲染中 {cur_s:.1f}s / {total_v1_dur:.1f}s")
-    finally:
-        proc.wait()
-        proc.stderr.close()
-        if proc.stdout:
-            proc.stdout.close()
-        import shutil
-
-        shutil.rmtree(work_tmp_dir, ignore_errors=True)
-
-    try:
+                raise RuntimeError("任务已取消")
+            pending.unlink(missing_ok=True)
+            cpu = video_args(req, {})
+            encoder = cpu[1]
+            software_retry = True
+            cmd[encoding_start:encoding_start + len(encoding)] = cpu
+            if progress_cb:
+                progress_cb(28, "显卡编码暂不可用，正在使用 CPU 重试，保留当前画质与尺寸…")
+            code, log = _run_delivery_command(cmd, total_v1_dur, progress_cb, proc_cb, cancel_check)
         if cancel_check and cancel_check():
             raise RuntimeError("任务已取消")
-        if proc.returncode != 0:
-            raise RuntimeError("FFmpeg 渲染失败:\n" + "".join(stderr_lines))
+        if code:
+            raise RuntimeError(("显卡和 CPU 编码均失败" if software_retry else "FFmpeg 渲染失败") + "\n" + log)
         from services.publish_check import verify_file
         if progress_cb:
             progress_cb(97, "正在核对编码、分辨率和音视频时长…")
         verified, stream_warnings = verify_file(pending, req, check["duration"], w, h)
+        if encoder:
+            verified["encoder"] = encoder
+        if software_retry:
+            stream_warnings.append("显卡编码未能完成，已切换为 CPU 编码，导出参数不变。")
         if cancel_check and cancel_check():
             raise RuntimeError("任务已取消")
         while True:

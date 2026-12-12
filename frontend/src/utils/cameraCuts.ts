@@ -11,7 +11,7 @@ export interface CameraAlignment {
   last: number
 }
 
-export type CameraResult = { id: string; sync: CameraAlignment } | { id: string; error: string }
+export type CameraResult = { id: string; sync: CameraAlignment; cached?: boolean } | { id: string; error: string }
 
 function validTiming(fit: CameraAlignment) {
   return [fit.rate, fit.offset, fit.first, fit.last].every(Number.isFinite) &&
@@ -42,7 +42,7 @@ export async function* cameraResults(body: ReadableStream<Uint8Array>, ids: stri
         else if (fit && validTiming(fit) && Number.isInteger(fit.anchors) && fit.anchors >= 2 &&
           Number.isFinite(fit.residual_ms) && fit.residual_ms >= 0 && fit.residual_ms <= 15 &&
           Number.isFinite(fit.correlation) && fit.correlation >= 0.16 && fit.correlation <= 1) {
-          yield { id: row.id, sync: fit }
+          yield { id: row.id, sync: fit, ...(row.cached === true ? { cached: true } : {}) }
         } else yield { id: row.id, error: '同步结果无效或时钟漂移过大，请检查录像' }
       }
       if (done) break
@@ -56,11 +56,33 @@ export async function* cameraResults(body: ReadableStream<Uint8Array>, ids: stri
 
 // Map the recording clock, even when the source on V1 is trimmed or retimed.
 export function alignedBounds(main: TimelineClip, alignment: CameraAlignment) {
-  const start = main.timeline_start - main.source_start / main.speed
   return {
-    start: start + Math.max(main.source_start, alignment.first) / main.speed,
-    end: start + Math.min(main.source_end, alignment.last) / main.speed,
+    start: main.timeline_start + Math.max(0, alignment.first - main.source_start) / main.speed,
+    end: main.timeline_start + (Math.min(main.source_end, alignment.last) - main.source_start) / main.speed,
   }
+}
+
+// Proxy previews and inserted V2 cuts must use exactly the same source clock.
+function sourceTime(main: TimelineClip, sync: CameraAlignment | null, time: number) {
+  const master = main.source_start + (time - main.timeline_start) * main.speed
+  return sync ? sync.offset + sync.rate * master : master
+}
+
+export function cameraSample(main: TimelineClip, sync: CameraAlignment | null, time: number, duration: number) {
+  if (!Number.isFinite(time) || !Number.isFinite(duration) || duration <= 0 || main.speed <= 0 ||
+      (sync && !validTiming(sync))) return null
+  const range = sync ? alignedBounds(main, sync)
+    : { start: main.timeline_start, end: main.timeline_start + clipDuration(main) }
+  if (time < range.start || time >= range.end) return null
+  const t = sourceTime(main, sync, time)
+  // Audio fit is rounded to microseconds. Don't mask an out-of-range camera
+  // by freezing the first or last frame for a whole non-overlapping interval.
+  return Number.isFinite(t) && t >= -0.00001 && t < duration ? Math.max(0, t) : null
+}
+
+export function cameraOverlay(project: ProjectState, main: TimelineClip, time: number) {
+  return project.clips.find(c => c.track === 'V2' && !c.disabled && c.sync_master_id === main.id &&
+    c.timeline_start <= time && c.timeline_start + clipDuration(c) > time + 1e-7)
 }
 
 function activeOverlay(project: ProjectState, main: TimelineClip, time: number) {
@@ -114,8 +136,7 @@ export function cameraCut(project: ProjectState, main: TimelineClip, secondary: 
   if (end - time < 0.1) throw new Error('可插入的区间短于 0.1 秒')
   const speed = main.speed * sync.rate
   if (speed < 0.25 || speed > 8) throw new Error('主机位速度超出可同步范围')
-  const at = (t: number) => Math.max(0, Math.min(secondary.duration, sync.offset + sync.rate *
-    (main.source_start + (t - main.timeline_start) * main.speed)))
+  const at = (t: number) => Math.max(0, Math.min(secondary.duration, sourceTime(main, sync, t)))
   if (at(end) - at(time) < 0.06) throw new Error('副机位没有足够的可见画面')
   const lut = secondary.default_lut_id ?? project.device_lut_rules[secondary.device_type] ?? null
   const cut: TimelineClip = {

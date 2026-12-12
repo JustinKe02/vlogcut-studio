@@ -1,0 +1,13 @@
+.vc-effect-box {position:absolute; transform:translate(-50%,-50%); border:1px solid var(--vc-mint); box-shadow:0 0 0 1px #0008; z-index:32; cursor:move; touch-action:none}
+.vc-effect-box i {position:absolute; width:12px; height:12px; right:-6px; bottom:-6px; background:var(--vc-mint); border:2px solid #152127; border-radius:3px; cursor:nwse-resize}
+.vc-region-options {display:grid; min-width:0; gap:8px; font-size:12px; color:var(--vc-text)}
+.vc-region-options fieldset {min-width:0}
+.vc-region-range {display:grid; grid-template-columns:56px minmax(0,1fr) 38px; align-items:center; gap:6px; padding:4px 0}
+.vc-region-range input {width:100%; accent-color:var(--vc-mint)}
+.vc-region-range output {text-align:right; font:11px Consolas,monospace}
+.vc-region-heading, .vc-region-keys {display:flex; justify-content:space-between; align-items:center; gap:4px}
+.vc-region-options button {display:flex; align-items:center; justify-content:center; gap:4px; border-radius:5px; padding:5px 6px; font-size:11px; background:var(--vc-control)}
+.vc-region-options button[aria-pressed=true],.vc-region-options button:not(:disabled):hover {color:var(--vc-mint)}
+.vc-region-options :disabled {opacity:.45}
+.vc-region-keys button:nth-child(2) {flex:1}
+.vc-region-options p {color:var(--vc-dim); font-size:11px; line-height:1.6}

@@ -4,7 +4,8 @@ import { useEditorStore } from '../store/editorStore'
 import type { MediaAsset, ProjectState, TimelineClip } from '../types'
 import { parseVoicePreset, tuningFromAudio, voicePatch, type VoiceTuning } from '../utils/voiceTuning'
 import { clipDuration, clipHasSpeedCurve, formatTimecode, timelineOffsetToSourceInfo } from '../utils/timeline'
-import { alignedBounds, cameraCut, cameraResults, cutBackToMaster, type CameraResult } from '../utils/cameraCuts'
+import { alignedBounds, cameraCut, cameraOverlay, cameraResults, cutBackToMaster, type CameraResult } from '../utils/cameraCuts'
+import { CameraMonitor } from './CameraMonitor'
 import { resolveApiUrl } from '../utils/nativeBridge'
 
 const button = 'rounded border border-[#343944] bg-[#242830] px-2 py-1.5 text-zinc-200 hover:border-[#00D4DA] disabled:opacity-40'
@@ -172,11 +173,29 @@ function VoiceEditor({ clip, project }: { clip: TimelineClip; project: ProjectSt
 
 const angleNames = 'BCDEFGHI'
 
+// Remember the last set of local IDs only. Revalidate sources with the engine
+// before reusing an alignment, even when the selection is unchanged.
+function cameraKey(project: ProjectState, master?: TimelineClip) {
+  return 'vlogcut.angles.' + JSON.stringify([project.id, project.active_sequence_id, master?.id])
+}
+
+function previousAngles(key: string, available: { id: string }[]) {
+  try {
+    const ids = JSON.parse(localStorage.getItem(key) || 'null')
+    if (Array.isArray(ids)) return [...new Set<string>(ids.filter(id => available.some(a => a.id === id)))].slice(0, 8)
+  } catch { /* Browser storage is optional. */ }
+  return available.slice(0, 1).map(a => a.id)
+}
+
+function remember(key: string, ids: string[]) {
+  try { localStorage.setItem(key, JSON.stringify(ids)) } catch { /* optional */ }
+}
+
 function CameraEditor({ project }: { project: ProjectState }) {
-  const recordings = project.assets.filter(a => a.has_audio && a.media_type !== 'image' && !a.source_missing)
+  const recordings = project.assets.filter(a => a.has_audio && a.media_type !== 'image' && !a.source_missing && !a.alpha_packed)
   const masters = project.clips.filter(c => c.track === 'V1' && !c.is_compound && !c.disabled &&
     !clipHasSpeedCurve(c) && recordings.some(a => a.id === c.asset_id))
-  const [masterId, setMasterId] = useState('')
+  const [masterId, setMasterId] = useState(() => previousAngles(cameraKey(project), masters)[0] || '')
   const master = masters.find(c => c.id === masterId) ?? masters[0]
   if (!master) return (
     <p className="text-zinc-400">导入两段以上有共同声音的录像，把主机位放在 V1。请选择普通片段，暂不支持曲线变速和复合片段。</p>
@@ -186,7 +205,10 @@ function CameraEditor({ project }: { project: ProjectState }) {
   return <div className="space-y-2">
     <p className="text-zinc-400">A 保留主轨声音，B–I 只切画面。请用有共同声音的录像，起点差在 120 秒内，每段 2 秒至 60 分钟。</p>
     <label className="flex gap-2 items-center">主机位 A
-      <select value={master.id} className={field} onChange={e => setMasterId(e.target.value)}>
+      <select value={master.id} className={field} onChange={e => {
+        setMasterId(e.target.value)
+        remember(cameraKey(project), [e.target.value])
+      }}>
         {masters.map(c => <option key={c.id} value={c.id}>{formatTimecode(c.timeline_start)} · {recordings.find(a => a.id === c.asset_id)?.name}</option>)}
       </select>
     </label>
@@ -198,7 +220,11 @@ function CameraEditor({ project }: { project: ProjectState }) {
 function CameraSelection({ project, master, candidates }: {
   project: ProjectState; master: TimelineClip; candidates: MediaAsset[]
 }) {
-  const [chosen, setChosen] = useState(() => candidates.slice(0, 1).map(a => a.id))
+  const [chosen, setSelected] = useState(() => previousAngles(cameraKey(project, master), candidates))
+  const setChosen = (ids: string[]) => {
+    setSelected(ids)
+    remember(cameraKey(project, master), ids)
+  }
   const angles = chosen.map(id => candidates.find(a => a.id === id)).filter((a): a is MediaAsset => !!a)
   const selected = angles.map(a => a.id)
   return <>
@@ -232,12 +258,13 @@ function CameraSwitches({ project, master, angles }: {
   project: ProjectState; master: TimelineClip; angles: MediaAsset[]
 }) {
   const [results, setResults] = useState<Map<string, CameraResult>>(() => new Map())
+  const [monitor, setMonitor] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const request = useRef<AbortController | null>(null)
   const playhead = useEditorStore(s => s.playhead)
-  const active = project.clips.find(c => c.track === 'V2' && !c.disabled && c.sync_master_id === master.id &&
-    c.timeline_start <= playhead && c.timeline_start + clipDuration(c) > playhead + 1e-7)
+  const active = cameraOverlay(project, master, playhead)
+  const aligned = [...results.values()].filter(result => 'sync' in result)
   // Keyed by project, sequence, master and chosen media. Moving the playhead
   // or adding a cut keeps valid fits, changing recordings discards them.
   useEffect(() => () => request.current?.abort(), [])
@@ -252,7 +279,7 @@ function CameraSwitches({ project, master, angles }: {
     try {
       const response = await fetch(resolveApiUrl('/api/projects/' + encodeURIComponent(project.id) + '/sound/sync-group'), {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
-        body: JSON.stringify({ master_id: master.asset_id, secondary_ids: ids }),
+        body: JSON.stringify({ master_id: master.asset_id, secondary_ids: ids, reuse: !results.size }),
       })
       if (!response.ok || !response.body) {
         const detail = (await response.json().catch(() => null))?.detail
@@ -273,24 +300,31 @@ function CameraSwitches({ project, master, angles }: {
       }
     }
   }
-  const cut = (angle?: MediaAsset) => {
+  const cut = (angle?: MediaAsset): string | null => {
     const live = useEditorStore.getState()
-    if (live.project !== project) return
+    if (live.project !== project) return '工程已变化，请重试'
     const result = angle && results.get(angle.id)
     try {
       const clips = angle && result && 'sync' in result
         ? cameraCut(project, master, angle, result.sync, live.playhead)
         : !angle ? cutBackToMaster(project, master, live.playhead) : null
-      if (!clips) return
+      if (!clips) return '该机位尚未同步'
       live.mutateProject(p => ({ ...p, clips, video_track_count: Math.max(2, p.video_track_count || 2) }))
-      live.setPreviewMode('timeline')
-      live.showToast(angle ? '画面已切到 ' + angle.name + '，保留主机声音' : '已切回主机位画面', 'success')
-    } catch (e) { live.showToast(e instanceof Error ? e.message : String(e), 'error') }
+      if (useEditorStore.getState().project === project) return '切镜未写入，请检查轨道锁定状态'
+      if (live.previewMode !== 'timeline') live.setPreviewMode('timeline')
+      return null
+    } catch (e) { return e instanceof Error ? e.message : String(e) }
+  }
+  const cutHere = (angle?: MediaAsset) => {
+    const error = cut(angle)
+    useEditorStore.getState().showToast(error || (angle
+      ? '画面已切到 ' + angle.name + '，保留主机声音' : '已切回主机位画面'), error ? 'error' : 'success')
   }
   const locate = (start: number) => {
     const live = useEditorStore.getState()
     if (live.project !== project) return
     live.setIsPlaying(false)
+    live.setSkimmerTime(null)
     live.setPreviewMode('timeline')
     live.setPlayhead(start)
   }
@@ -305,9 +339,18 @@ function CameraSwitches({ project, master, angles }: {
         {results.size ? '重新分析' : '分析'}共同波形与时钟漂移
       </button>}
     {error && <div role="alert" className="text-amber-300">{error}</div>}
+    {!busy && aligned.length > 0 && <>
+      <button className="vc-primary w-full" onClick={() => {
+        const start = master.timeline_start
+        locate(playhead >= start && playhead < start + clipDuration(master) ? playhead : start)
+        setMonitor(true)
+      }}>打开多机位监看 · {aligned.length + 1} 路已同步</button>
+      {monitor && <CameraMonitor project={project} master={master} angles={angles} results={results}
+        onCut={cut} onExit={() => setMonitor(false)} />}
+    </>}
     {(active || results.size > 0) && <>
       <div className="flex gap-1 items-center">
-        <button className={button} disabled={!active} onClick={() => cut()}>切回主机 A</button>
+        <button className={button} disabled={!active} onClick={() => cutHere()}>切回主机 A</button>
         <span className="truncate flex-1 text-[#00D4DA]">{active
           ? '副机 · ' + (project.assets.find(a => a.id === active.asset_id)?.name ?? '已保存切镜')
           : '播放头 ' + formatTimecode(playhead)}</span>
@@ -319,7 +362,7 @@ function CameraSwitches({ project, master, angles }: {
           const current = active?.asset_id === a.id
           return <button key={a.id} className={current ? action : button} title={a.name}
             disabled={current || !range || playhead < range.start || playhead >= range.end - 0.1}
-            onClick={() => cut(a)}>{current ? '当前 ' : '切到 '}{angleNames[i]}</button>
+            onClick={() => cutHere(a)}>{current ? '当前 ' : '切到 '}{angleNames[i]}</button>
         })}
       </div>
       <p className="text-zinc-400">点时间范围定位，在重合区间切换画面。切镜会停在下一个 V2 片段、原切点或重合区间末尾。可撤销。</p>
@@ -339,7 +382,8 @@ function CameraSwitches({ project, master, angles }: {
               定位 {formatTimecode(range.start)} – {formatTimecode(range.end)}
             </button>
             <div className="text-zinc-400">偏移 {sync.offset.toFixed(3)} 秒 · 补偿 {sync.rate.toFixed(6)}×</div>
-            <div className="text-zinc-400">{sync.anchors} 个匹配点 · 最大残差 {sync.residual_ms} ms</div>
+            <div className="text-zinc-400">{sync.anchors} 个匹配点 · 最大残差 {sync.residual_ms} ms
+              {'cached' in result && result.cached ? ' · 已复用' : ''}</div>
           </>)}
       </div>
     })}

@@ -19,6 +19,19 @@ test('LRC 支持元数据、重复时间、偏移、按时间排序及空行结�
   assert.throws(() => parseLyrics('[ar:示例]'), /没有找到/)
 })
 
+test('增强 LRC 重复句、全局偏移、裁切和变速后仍保留逐词节奏', () => {
+  const rows = parseLyrics('[offset:100]\n[00:01.000][00:05.000]<00:01.00>出<00:01.85>发<00:02.5>')
+  assert.deepEqual(rows.map(l=>[l.start,l.end,l.text]),[[1.1,2.6,'出发'],[5.1,6.6,'出发']])
+  const music={source_start:1.5,source_end:6.5,duration:7,timeline_start:2,speed:2}
+  const aligned = lyricsForMusic(rows,music)
+  const cues=addLyrics({subtitles:[]},aligned,6,true).subtitles
+  assert.deepEqual(cues.map(c=>c.words.map(w=>[w.word,w.start,w.end])),[
+    [['出',2,2.225],['发',2.225,2.55]],
+    [['出',3.8,4.225],['发',4.225,4.5]]])
+  assert.equal(cues[0].style_override.animation,'karaoke')
+  assert.throws(()=>parseLyrics('[00:02]<00:02.1>出<00:02.05>发'),/先后/)
+})
+
 test('按原声转写对齐跨句、复唱和逐词时间，保留手动点和未识别句', () => {
   const lyrics = parseLyrics('一起 看海！\n没有匹配\n[00:04]已打点\n一起看海')
   const speech = [
@@ -32,6 +45,16 @@ test('按原声转写对齐跨句、复唱和逐词时间，保留手动点和�
   assert.equal(lyrics[0].start, null)
   const separated = alignLyrics(parseLyrics('一起看海'), [{...speech[0]}, { ...speech[1], start: 8, end: 9 }])
   assert.equal(separated[0].start, null)
+})
+
+test('音乐循环重复逐词打点，最后一句截在片尾',()=>{
+  const lines = parseLyrics('[00:00]<00:00>甲<00:00.3>乙<00:01.0>')
+  const song = {source_start:0,source_end:1,duration:1,timeline_start:.5,speed:2,loop:true}
+  const rows = lyricsForMusic(lines,song,1.85)
+  const cues=addLyrics({subtitles:[]},rows,1.85,true).subtitles
+  assert.deepEqual(cues.map(c=>[c.timeline_start,c.words[1].start,c.timeline_end]),
+    [[.5,.65,1],[1,1.15,1.5],[1.5,1.65,1.85]])
+  assert.throws(()=>lyricsForMusic(lines,song,1200),/1500/)
 })
 
 test('剪裁和变速的 BGM 只写入有效歌词区间', () => {

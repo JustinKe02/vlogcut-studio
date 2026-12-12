@@ -1,0 +1,38 @@
+.vc-effects {min-height:0; display:flex; flex-direction:column; gap:10px; padding:10px; color:var(--vc-text); font-size:12px}
+.vc-effects button {font:inherit}
+.vc-effects p {color:var(--vc-dim); font-size:11px; line-height:1.5}
+.vc-effects-tabs, .vc-effects-filter, .vc-tr-tools > div, .vc-effects label, .vc-effects-filter > button, .vc-tr-tools button {
+  display:flex; align-items:center; gap:6px
+}
+.vc-effects-tabs {border-bottom:1px solid var(--vc-line)}
+.vc-effects-tabs button {padding:1px 6px 9px; font-weight:600; border-bottom:2px solid transparent}
+.vc-effects-tabs button[aria-pressed=true] {color:var(--vc-mint); border-bottom-color:currentColor}
+.vc-effects small {margin-left:5px; font-size:10px; color:var(--vc-dim); font-weight:400}
+.vc-effects-filter label {padding:0 8px; border:1px solid var(--vc-line); background:#11151a; color:var(--vc-dim); height:29px; border-radius:6px; flex:1; min-width:0}
+.vc-effects-filter label:focus-within {border-color:var(--vc-mint)}
+.vc-effects-filter input {flex:1; background:none; min-width:0; outline:none; color:var(--vc-text)}
+.vc-effects-filter button, .vc-tr-tools button {padding:5px 6px; border-radius:5px; background:#262c34}
+.vc-effects button[aria-pressed=true]:has(svg), .vc-effects button.vc-fav:hover {color:#f2c672}
+.vc-tr-tools {display:grid; gap:6px}
+.vc-tr-tools > div {justify-content:space-between; flex-wrap:wrap}
+.vc-tr-tools button:hover {color:var(--vc-mint)}
+.vc-tr-tools input {min-width:0; flex:1; accent-color:var(--vc-mint)}
+.vc-tr-tools output {font-variant-numeric:tabular-nums}
+.vc-tr-tools select {padding:4px; background:var(--vc-panel); border:1px solid var(--vc-line); border-radius:5px}
+.vc-effect-list {display:grid; grid-template-columns:minmax(0,1fr); grid-auto-rows:max-content; flex:1; gap:7px; overflow:auto; min-height:110px; padding-right:3px; align-content:start}
+.vc-effect-list article {position:relative; border-radius:7px; background:#1f242b; border:1px solid var(--vc-line); overflow:hidden}
+.vc-effect-list article:is(:hover,:focus-within) {background:#263238; border-color:#5ce5cb90}
+.vc-effect-list article > button:first-child {display:block; width:100%; padding:9px 32px 9px 9px; text-align:left}
+.vc-effect-list b {font-weight:500}
+.vc-effect-list article p {margin-top:4px}
+.vc-effect-list article button > svg.lucide-plus {position:absolute; right:9px; bottom:8px; color:var(--vc-mint)}
+.vc-effect-list .vc-fav {position:absolute; right:4px; top:4px; background:#11151a99; padding:4px; border-radius:5px; color:#ccc}
+.vc-tr-grid {grid-template-columns:repeat(auto-fill,minmax(min(100%,96px),1fr))}
+.vc-tr-grid article > button:first-child {padding:0 0 6px; text-align:center}
+.vc-tr-example {display:block; position:relative; overflow:hidden; aspect-ratio:16 / 9; margin-bottom:5px; background:#14191d}
+.vc-tr-example > * {position:absolute; inset:0; pointer-events:none}
+.vc-tr-example span:first-child {background:radial-gradient(circle at 28% 35%,#fff1cc 9%,transparent 10%),linear-gradient(160deg,#df8171,#ffd58a)}
+.vc-tr-example span:nth-child(2) {background:radial-gradient(circle at 71% 31%,#d2fbf9 8%,transparent 9%),linear-gradient(155deg,#247186,#88e0cd)}
+.vc-tr-example span::after {content:""; position:absolute; inset:0; background:#732e47; clip-path:polygon(0 56%,14% 39%,35% 68%,54% 59%,75% 80%,100% 61%,100% 100%,0 100%)}
+.vc-tr-example span:nth-child(2)::after {background:#114954; clip-path:polygon(0 73%,27% 43%,48% 77%,80% 57%,100% 70%,100% 100%,0 100%)}
+.vc-tr-pixels {background:repeating-conic-gradient(#2630389e 0 25%,#64c4be90 0 50%) 0 0 / 14px 14px}

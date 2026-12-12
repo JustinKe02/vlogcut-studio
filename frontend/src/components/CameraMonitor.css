@@ -1,0 +1,49 @@
+.vc-cameras {
+  margin:auto; padding:0; width:calc(100vw - 52px); height:calc(100vh - 48px);
+  max-width:1920px; max-height:1280px; overflow:hidden; color:var(--vc-text);
+  font-size:13px; border:1px solid #363b46; background:#13161b; border-radius:14px;
+  box-shadow:0 16px 60px #000b; user-select:none;
+}
+.vc-cameras[open] {display:flex; flex-direction:column}
+.vc-cameras::backdrop {background:#030509d9}
+.vc-cameras header,.vc-camera-transport,.vc-camera-help {display:flex; align-items:center; gap:10px}
+.vc-cameras header,.vc-cameras footer {background:#191d24; flex:none; padding:10px 16px; color:#a4afbe}
+.vc-cameras header strong {font-size:15px; color:#f1f4f8; font-weight:600}
+.vc-cameras header button {background:#2b313c; margin-left:8px}
+.vc-camera-current {color:var(--vc-mint); margin-left:auto; border-right:1px solid #353a44; padding-right:12px}
+.vc-camera-grid {display:grid; min-height:0; flex:1; padding:10px; gap:8px}
+.vc-camera-tile {
+  position:relative; min-width:0; min-height:0; background:#090b0f; border-radius:8px;
+  border:2px solid transparent; overflow:hidden;
+}
+.vc-camera-tile[data-current=true] {border-color:var(--vc-mint)}
+.vc-camera-tile:has(.vc-camera-pick:hover:enabled) {border-color:#9ab8bb}
+.vc-camera-tile video,.vc-camera-pick,.vc-camera-gap {position:absolute; inset:0; width:100%; height:100%; object-fit:contain}
+.vc-camera-pick {color:#f5f7fb; border-radius:6px}
+.vc-camera-pick:disabled {cursor:default; opacity:1}
+.vc-camera-label,.vc-camera-live {
+  position:absolute; top:8px; left:8px; display:flex; background:#080b10cc; border-radius:5px;
+  align-items:center; gap:8px; max-width:calc(100% - 80px); padding:4px 9px 4px 4px;
+}
+.vc-camera-label kbd {font:600 13px/21px ui-monospace,monospace; background:#ffffff25; border-radius:3px; min-width:21px}
+.vc-camera-label b {color:#dcf5f0; font-size:14px}
+.vc-camera-live {left:auto; right:8px; color:#0c241f; background:var(--vc-mint); padding:4px 9px; font-size:12px; font-weight:650}
+.vc-camera-gap {display:flex; flex-direction:column; justify-content:center; align-items:center; gap:8px;
+  color:#b1bbca; text-align:center; padding:34px 14px 6px; font-size:12px; pointer-events:none}
+.vc-camera-gap button.vc-btn {pointer-events:auto; background:var(--vc-tint); color:var(--vc-mint)}
+.vc-camera-transport button {width:32px; height:32px; border-radius:6px; display:grid; place-items:center; color:#e2e8f0}
+.vc-camera-transport button:hover:enabled {background:#343a46}
+.vc-camera-transport .vc-camera-play {border-radius:50%; background:#f3f5fa; color:#0b1213}
+.vc-camera-transport .vc-camera-play:hover:enabled {background:var(--vc-mint)}
+.vc-camera-transport button:disabled {opacity:.3}
+.vc-camera-transport time {font:600 13px ui-monospace,monospace; font-variant-numeric:tabular-nums}
+.vc-camera-transport time:first-of-type {color:var(--vc-mint)}
+.vc-camera-seek {position:relative; flex:1; margin:0 6px; padding:0 6px; overflow:hidden; height:30px}
+.vc-camera-seek input {width:100%; height:26px; cursor:pointer; margin:0; display:block}
+.vc-camera-seek i {position:absolute; bottom:2px; height:4px; background:#39c1aa; border-right:1px solid #162529; pointer-events:none}
+.vc-camera-help {justify-content:space-between; margin-top:7px; padding:0 6px; font-size:12px; line-height:19px}
+@media (max-height:760px) {
+  .vc-cameras {height:calc(100vh - 18px); width:calc(100vw - 22px)}
+  .vc-camera-grid {padding:6px; gap:5px}
+  .vc-cameras header,.vc-cameras footer {padding-block:7px}
+}

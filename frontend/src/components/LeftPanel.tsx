@@ -1,3 +1,6 @@
+import { readCaptionFile } from '../utils/captionFiles'
+import { MediaName } from './MediaName'
+import { resolveSubtitleStyle, subtitleTrackStyle } from '../utils/subtitleStyle'
 import { ensureTimelineSaved } from '../store/editorStore'
 import React, { useEffect, useRef, useState } from 'react'
 import {
@@ -44,12 +47,7 @@ import {
   Zap,
 } from 'lucide-react'
 import { api } from '../api/client'
-import { AiAgentBridgePanel } from './AiAgentBridgePanel'
-import { VlogPackagePanel } from './VlogPackagePanel'
-import { SubtitleReview } from './SubtitleReview'
-import { LyricsPanel, SubtitleKeywords } from './LyricsPanel'
 import { useSpeakerReview } from './SpeakerReview'
-import { SoundTools } from './SoundTools'
 import { useEditorStore, type LeftTab } from '../store/editorStore'
 import type {
   ChaptersResult,
@@ -63,7 +61,6 @@ import type {
 import { isTauriDesktop, pickNativeFiles, resolveApiUrl } from '../utils/nativeBridge'
 import {
   applySubtitlePreset,
-  EFFECT_CATALOG,
   EMOJI_STICKER_PACK,
   formatShortDur,
   formatTimecode,
@@ -71,8 +68,16 @@ import {
   getSubtitleTrackCount,
   mapSubtitlesToTimeline,
   sourceTimeToTimeline,
-  TRANSITION_OPTIONS,
+  transcriptEditDuration,
 } from '../utils/timeline'
+
+const EffectLibrary = React.lazy(() => import('./EffectLibrary').then(m => ({default:m.EffectLibrary})))
+const VlogPackagePanel = React.lazy(() => import('./VlogPackagePanel').then(m=>({default:m.VlogPackagePanel})))
+const SubtitleReview = React.lazy(() => import('./SubtitleReview').then(m=>({default:m.SubtitleReview})))
+const SubtitleKeywords = React.lazy(() => import('./LyricsPanel').then(m=>({default:m.SubtitleKeywords})))
+const LyricsPanel = React.lazy(() => import('./LyricsPanel').then(m=>({default:m.LyricsPanel})))
+const SoundTools = React.lazy(() => import('./SoundTools').then(m=>({default:m.SoundTools})))
+const AiAgentBridgePanel = React.lazy(() => import('./AiAgentBridgePanel').then(m => ({default:m.AiAgentBridgePanel})))
 
 function MediaThumbnail({ asset, index }: { asset: MediaAsset; index: number }) {
   const image = asset.thumbnail_url || asset.image_url
@@ -88,6 +93,14 @@ function MediaThumbnail({ asset, index }: { asset: MediaAsset; index: number }) 
   return <span className="grid place-items-center text-zinc-500 w-full h-full">
     {asset.proxy_status === 'running' ? <Loader2 className="animate-spin" size={17}/> : <Film size={21}/>}
   </span>
+}
+
+function mediaInfo(asset:MediaAsset) {
+  return [asset.name, [
+    asset.width && asset.height ? asset.width+'×'+asset.height : '',
+    asset.media_type!=='image' && asset.fps ? Number(asset.fps.toFixed(2))+' fps' : '',
+    asset.device_label,
+  ].filter(Boolean).join(' · '), asset.source_path].filter(Boolean).join('\n')
 }
 
 export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElement>}> = ({importButton}) => {
@@ -162,12 +175,10 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
     updateTextOverlay,
     deleteTextOverlay,
     updateClipColor,
-    updateClipTransition,
     updateDeviceLutRule,
     applyAudioModeToAll,
     updateBgm,
     deleteBgm,
-    addEffectClip,
     addEmojiSticker,
     uploadImageSticker,
     addBuiltinSfx,
@@ -181,6 +192,7 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
   const lutInputRef = useRef<HTMLInputElement>(null)
   const bgmInputRef = useRef<HTMLInputElement>(null)
   const srtInputRef = useRef<HTMLInputElement>(null)
+  const [secondLineTranslation,setSecondLineTranslation] = useState(true)
   const stickerInputRef = useRef<HTMLInputElement>(null)
 
   const [localPathInput, setLocalPathInput] = useState('')
@@ -192,6 +204,30 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
     try { return localStorage.getItem('vc.library') === 'list' ? 'list' : 'grid' } catch { return 'grid' }
   })
   const [tools, setTools] = useState<'filters'|'smart'|null>(null)
+  const [thumbSize, setThumbSize] = useState(() => {
+    try {
+      const v = localStorage.getItem('vc.thumbnail.size')
+      return v==='small' || v==='large' ? v : 'medium'
+    } catch { return 'medium' }
+  })
+  const [transcriptTool,setTranscriptTool] = useState<'speech'|'translation'|'review'|null>(null)
+  const hasText = !!project?.subtitles.some(s => !s.is_silence)
+  useEffect(()=>{setTranscriptTool(hasText ? null : 'speech')},[project?.id,project?.active_sequence_id,hasText])
+  const editDurations = React.useMemo(()=>{
+    const result = new Map<string,number>()
+    if (!project || leftTab!=='transcript') return result
+    const clipsByAsset = new Map<string,typeof project.clips>()
+    for (const c of project.clips) {
+      if (c.track!=='V1') continue
+      const list = clipsByAsset.get(c.asset_id)
+      if (list) list.push(c)
+      else clipsByAsset.set(c.asset_id,[c])
+    }
+    for (const s of project.subtitles) {
+      result.set(s.id,transcriptEditDuration(clipsByAsset.get(s.asset_id) || [],s))
+    }
+    return result
+  },[project?.clips,project?.subtitles,leftTab])
   const [details, setDetails] = useState<string | null>(null)
   useEffect(() => {
     setActiveFolder('__all__')
@@ -680,7 +716,14 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
 
   const filteredSubtitles = speakerReview.rows
 
-  const silenceSegments = project.subtitles.filter((s) => s.is_silence && !s.deleted)
+  const selectedAsset = project.clips.find(c=>c.id===selectedClipId)?.asset_id
+  const protectedAssets = new Set([
+    ...project.assets.filter(a=>a.ambient_protected).map(a=>a.id),
+    ...project.clips.filter(c=>c.ambient_protected).map(c=>c.asset_id),
+  ])
+  const silenceSegments = project.subtitles.filter(s => s.is_silence && !s.deleted &&
+    !protectedAssets.has(s.asset_id) && s.source_end-s.source_start-2*silencePad>=.15 &&
+    (silenceScope==='all_speech' || s.asset_id===selectedAsset))
   const silenceCount = silenceSegments.length
   const silenceSavableSec = silenceSegments.reduce((acc, s) => {
     const segDur = Math.max(0, s.source_end - s.source_start)
@@ -702,7 +745,14 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
   const compact = view === 'grid'
   const currentAsset = previewMode === 'source' ? sourcePreviewAssetId : project.clips.find(c=>c.id===selectedClipId)?.asset_id
   const filtered = mediaFilter !== 'all' || activeFolder !== '__all__'
-  const used = new Set(project.clips.map(c=>c.asset_id))
+  const used = new Map<string,number>()
+  for (const c of project.clips) if (!c.disabled) used.set(c.asset_id,(used.get(c.asset_id) || 0)+1)
+  const folders = new Map<string,number>()
+  for (const asset of project.assets) {
+    const type = asset.media_type==='image' ? '__image__' : '__video__'
+    folders.set(type,(folders.get(type) || 0)+1)
+    if (asset.folder) folders.set(asset.folder,(folders.get(asset.folder) || 0)+1)
+  }
 
   return (
     <aside className="vc-bin">
@@ -724,11 +774,11 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
             <div className="vc-bin-head">
               <h2>素材库</h2><span className="vc-count">{project.assets.length}</span>
               <div className="flex-1"/>
-              {!hasMedia && <button className="vc-btn" title="管理素材分类文件夹" aria-label="管理素材分类文件夹"
+                <button className="vc-btn" title="管理素材分类文件夹" aria-label="管理素材分类文件夹"
                 aria-pressed={tools==='filters'} onClick={() => {
                   setTools(tools==='filters' ? null : 'filters')
-                  setShowNewFolder(tools!=='filters')
-                }}><FolderPlus size={16}/></button>}
+                  setShowNewFolder(!hasMedia && tools!=='filters')
+                }}><FolderPlus size={16}/></button>
               {hasMedia && <>
                 <button className="vc-btn" title="智能搜索与精彩片段" aria-label="智能搜索与精彩片段"
                   aria-pressed={tools==='smart'} onClick={()=>setTools(tools==='smart'?null:'smart')}><Sparkles size={16}/></button>
@@ -835,6 +885,17 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                     aria-pressed={tools==='filters'||filtered} onClick={()=>setTools(tools==='filters'?null:'filters')}><ListFilter size={17}/></button>
                 </div>}
                 {tools==='filters' && <div className="vc-bin-tools">
+              {compact && hasMedia && <label className="vc-thumb-controls">
+                缩略图
+                <input type="range" min={0} max={2} step={1} aria-label="缩略图大小"
+                  value={['small','medium','large'].indexOf(thumbSize)}
+                  onChange={e=>{
+                    const next = ['small','medium','large'][Number(e.target.value)]
+                    setThumbSize(next)
+                    try { localStorage.setItem('vc.thumbnail.size',next) } catch { /* optional preference */ }
+                  }}/>
+                <span>{thumbSize==='large'?'大':thumbSize==='small'?'小':'中'}</span>
+              </label>}
               {/* Quick Screening Filter Bar: 全部 / 保留 / 待定 / 跳过 */}
               <div className="grid grid-cols-4 gap-1">
                 {(
@@ -859,8 +920,7 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                 ))}
               </div>
 
-              {/* Jianying-Style Media Folders (log视频 / pics / Custom Folders) */}
-              <div className="flex items-center gap-1 flex-wrap pt-0.5">
+              <div className="grid grid-cols-1 gap-0.5" role="group" aria-label="素材分类文件夹">
                 {[
                   { id: '__all__', label: '全部素材' },
                   { id: '__video__', label: '视频' },
@@ -870,13 +930,10 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                   <button
                     key={f.id}
                     onClick={() => setActiveFolder(f.id)}
-                    className={`px-1.5 py-0.5 rounded text-[9px] border transition ${
-                      activeFolder === f.id
-                        ? 'bg-[#00D4DA]/20 border-[#00D4DA]/60 text-[#00D4DA]'
-                        : 'bg-[#121318] border-[#242731] text-zinc-400 hover:text-zinc-200'
-                    }`}
+                    className="vc-folder" aria-pressed={activeFolder===f.id} title={f.label}
                   >
-                    {f.label}
+                    <FolderOpen size={14}/><span>{f.label}</span>
+                    <small>{f.id==='__all__'?project.assets.length:folders.get(f.id) || 0}</small>
                   </button>
                 ))}
                 <button
@@ -1130,27 +1187,34 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                     <button className="vc-btn" onClick={()=>setShowPathBox(true)}>从本机路径添加</button>
                   </>}
                 </div>
-              ) : <div className={compact ? 'vc-thumbs' : 'vc-detail-list'}>
+              ) : <div className={compact ? 'vc-thumbs' : 'vc-detail-list'} data-size={thumbSize}>
                 {filteredAssets.map((asset, assetIndex) => compact && details !== asset.id && !asset.source_missing ? (
                   <article key={asset.id} draggable className="vc-asset"
                     data-selected={batchSelectMode ? selectedAssetIds.includes(asset.id) : asset.id===currentAsset}
                     onDragStart={e=>{e.dataTransfer.setData('application/x-vlogcut-asset-id',asset.id); e.dataTransfer.effectAllowed='copy'}}>
-                    <button className="vc-thumb" title={'预剪 '+asset.name}
+                    <div className="relative">
+                    <button className="vc-thumb" title={mediaInfo(asset)}
+                      aria-label={(batchSelectMode?'选择 ':'预剪 ')+asset.name}
+                      aria-pressed={batchSelectMode ? selectedAssetIds.includes(asset.id) : asset.id===currentAsset}
                       onClick={()=>batchSelectMode ? toggleAssetBatchSelect(asset.id) : openSourcePreview(asset.id)}>
                       <MediaThumbnail asset={asset} index={assetIndex}/>
                       <span className="vc-thumb-time">{asset.media_type==='image'?'图片':formatShortDur(asset.duration)}</span>
                       {batchSelectMode ? <span className="vc-thumb-tag">{selectedAssetIds.includes(asset.id)?'已选择':'选择'}</span>
-                        : asset.tag==='highlight' ? <span className="vc-thumb-tag">保留</span>
-                        : asset.tag==='reject' ? <span className="vc-thumb-tag">跳过</span>
-                        : asset.tag==='maybe' ? <span className="vc-thumb-tag">待定</span>
-                        : used.has(asset.id) && <span className="vc-thumb-tag">已使用</span>}
+                        : asset.tag && asset.tag!=='none' && <span className="vc-thumb-tag" data-tag={asset.tag}>
+                          {{highlight:'保留',reject:'跳过',maybe:'待定'}[asset.tag]}
+                        </span>}
+                      {!batchSelectMode && used.has(asset.id) && <span className="vc-used" title={'当前时间线已使用 '+used.get(asset.id)+' 次'}>
+                        <Check size={12}/>{used.get(asset.id)}
+                      </span>}
                     </button>
                     {!batchSelectMode && <button className="vc-asset-add" onClick={()=>addAssetToTimeline(asset.id,'V1')}
                       aria-label={'添加到主轨 '+asset.name} title="添加到主轨"><Plus size={14}/></button>}
+                    </div>
                     <div className="vc-file-name">
-                      <button title={asset.name} onClick={()=>openSourcePreview(asset.id)}>{asset.name}</button>
+                      <button title={mediaInfo(asset)} aria-label={asset.name} onClick={()=>batchSelectMode ? toggleAssetBatchSelect(asset.id) : openSourcePreview(asset.id)}><MediaName name={asset.name}/></button>
                       <button title="更多操作与素材信息" aria-label="更多素材操作" onClick={()=>setDetails(asset.id)}><MoreHorizontal size={15}/></button>
                     </div>
+                    <span className="vc-media-hint">{mediaInfo(asset)}</span>
                   </article>
                 ) : (
                   <div
@@ -1261,7 +1325,7 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                                 className="flex-1 min-w-0 text-left text-xs font-medium text-zinc-100 hover:text-[#00D4DA] truncate"
                                 title={`${asset.name}（点击重命名）`}
                               >
-                                {asset.name}
+                                <MediaName name={asset.name}/>
                               </button>
                             )}
                             <button
@@ -1437,10 +1501,17 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
         )}
         {/* === TAB 2: TEXT-BASED ROUGH CUT (TRANSCRIPT) === */}
         {leftTab === 'transcript' && (
-          <div className="flex flex-col h-full min-h-0">
+          <div className="vc-script flex flex-col h-full min-h-0">
             <div className="px-3 py-2.5 border-b border-[#24272E] space-y-2 max-h-[60%] overflow-y-auto shrink-0">
+              <div className="vc-script-tabs" role="group" aria-label="文本粗剪工具">
+                {([['speech','转写与停顿'],['translation','翻译与词库'],['review','重录与章节']] as const).map(([key,label])=>(
+                  <button key={key} aria-expanded={transcriptTool===key}
+                    onClick={()=>setTranscriptTool(transcriptTool===key ? null : key)}>{label}</button>
+                ))}
+              </div>
+              <div hidden={transcriptTool!=='speech'} className="space-y-2">
               <div className="flex items-center justify-between gap-1">
-                <span className="text-xs font-semibold text-zinc-100 truncate">文本粗剪 · 删字即删画面</span>
+                <span className="text-xs font-semibold text-zinc-100">语音识别</span>
                 <div className="flex items-center gap-1 shrink-0">
                   <select
                     value={whisperLang}
@@ -1453,7 +1524,7 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                     <option value="auto">自动</option>
                   </select>
                   <select
-                    value={whisperModel}
+                    aria-label="识别模型" value={whisperModel}
                     onChange={(e) => setWhisperModel(e.target.value as 'small' | 'medium' | 'large-v3-turbo')}
                     className="bg-[#1E2025] border border-[#2E323C] rounded px-1.5 py-0.5 text-[10px] text-zinc-200 outline-none"
                   >
@@ -1469,19 +1540,13 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                 className="w-full py-1.5 rounded-md bg-[#00D4DA] hover:bg-[#22E5EA] text-[#090B0E] font-semibold text-xs flex items-center justify-center gap-1.5 transition"
               >
                 <Sparkles className="w-3.5 h-3.5" />
-                <span>一键提取音频文字 & 识别静音</span>
+                <span>识别台词和停顿</span>
               </button>
-
-              {/* Clear Operation Distinction Banner (Section III & Delivery Standard #4) */}
-              <div className="px-2 py-1 rounded bg-[#121318] border border-[#242834] text-[10px] text-zinc-400 flex items-center justify-between">
-                <span>改输入框 = <b className="text-zinc-200">仅改字幕</b></span>
-                <span>点「剪除此段」= <b className="text-rose-300">删对应音视频</b></span>
-              </div>
 
               {/* One-Click Silence Cleanup Box (Respects Ambient Protection & Selected Scope!) */}
               <div className="bg-[#1B1D22] border border-[#2A2D35] rounded-md p-2 space-y-1.5">
                 <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-zinc-300">口播停顿清理（留白 {silencePad.toFixed(2)}s）</span>
+                  <span className="text-zinc-300">停顿留白 {silencePad.toFixed(2)}s</span>
                   <span className="text-amber-400 font-mono">
                     {silenceCount} 处{silenceSavableSec > 0.1 ? ` · 约省 ${silenceSavableSec.toFixed(1)}s` : ''}
                   </span>
@@ -1493,13 +1558,15 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                     className="bg-[#121316] border border-[#2E323C] rounded px-1.5 py-0.5 text-[10px] text-zinc-300"
                     title="自动跳过标记了「护原声」的风景/空镜片段"
                   >
-                    <option value="all_speech">全部口播段（跳护原声）</option>
-                    <option value="selected_asset">仅当前选中片段</option>
+                    <option value="all_speech">全部口播（跳过保护）</option>
+                    <option value="selected_asset">仅所选素材</option>
                   </select>
                   <button
+                    disabled={!silenceCount || (silenceScope==='selected_asset' && !selectedAsset)}
+                    title={silenceScope==='selected_asset' && !selectedAsset ? '请先在时间线选择片段' : '剪除检测到的停顿，保留两端留白'}
                     onClick={() => {
-                      const selClip = project.clips.find((c) => c.id === selectedClipId)
-                      removeAllSilences(silencePad, silenceScope === 'selected_asset' ? selClip?.asset_id ?? null : null)
+                      if (silenceScope==='selected_asset' && !selectedAsset) return
+                      removeAllSilences(silencePad, silenceScope === 'selected_asset' ? selectedAsset : null)
                     }}
                     className="flex-1 px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[11px] font-medium flex items-center justify-center gap-1 transition shrink-0"
                   >
@@ -1526,7 +1593,7 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                   </button>
                 </div>
                 <div className="flex items-center justify-between gap-2 text-[10px] text-zinc-400 pt-0.5 border-t border-[#242731]">
-                  <span>检测停顿阈值: ≥ {minSilence.toFixed(2)}s</span>
+                  <span>停顿 ≥ {minSilence.toFixed(2)}s</span>
                   <input
                     type="range"
                     min={0.3}
@@ -1546,7 +1613,8 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                 </div>
               </div>
 
-              {/* 100% Local Offline Bilingual Translation + Glossary / Smart Resegment */}
+              </div>
+              <div hidden={transcriptTool!=='translation'} className="space-y-2">
               <div className="flex items-center gap-1.5">
                 <select
                   value={translateLang}
@@ -1560,11 +1628,11 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                 </select>
                 <button
                   onClick={handleTranslateBilingual}
-                  className="flex-1 py-1 px-2 rounded bg-violet-500/20 hover:bg-violet-500/30 border border-violet-500/40 text-violet-200 text-[11px] font-medium flex items-center justify-center gap-1"
+                  className="vc-script-action flex-1"
                   title="使用本地离线模型翻译，绝不上传字幕到云端"
                 >
                   <Languages className="w-3 h-3" />
-                  <span>本地离线翻译</span>
+                  <span>离线翻译</span>
                 </button>
                 <button
                   onClick={() => setShowGlossary((v) => !v)}
@@ -1645,21 +1713,22 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                 </div>
               )}
 
-              {/* SVIP Wave-2: Smart NG Retake Cleaner & Auto Bilibili/YouTube Chapters */}
+              </div>
+              <div hidden={transcriptTool!=='review'} className="space-y-2">
               <div className="grid grid-cols-2 gap-1.5">
                 <button
                   onClick={handleDetectNg}
                   disabled={ngLoading}
-                  className="py-1.5 px-2 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-200 text-[11px] font-medium flex items-center justify-center gap-1 transition"
+                  className="vc-script-action"
                   title="自动识别重录废片、开头卡壳与重复台词并一键删除"
                 >
                   <Wand2 className="w-3 h-3" />
-                  <span>{ngLoading ? '分析中...' : '智能查 NG 重录'}</span>
+                  <span>{ngLoading ? '分析中…' : '检查重录'}</span>
                 </button>
                 <button
                   onClick={handleGenerateChapters}
                   disabled={chaptersLoading}
-                  className="py-1.5 px-2 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-200 text-[11px] font-medium flex items-center justify-center gap-1 transition"
+                  className="vc-script-action"
                   title="一键生成 B站 / YouTube 时间戳章节目录、标题灵感与时间轴标记"
                 >
                   <ListOrdered className="w-3 h-3" />
@@ -1837,7 +1906,9 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                 </div>
               )}
 
-              {/* Search Transcript + Batch Find & Replace */}
+              </div>
+              {project.subtitles.length>0 && <>
+              {hasText && <p className="vc-script-tip">编辑文字只改字幕。{project.subtitles.some(s=>s.asset_id) && '「剪除音画」会同步剪掉主轨片段，可按 Ctrl+Z 撤销。'}</p>}
               {speakerReview.panel}
               <div className="flex gap-1.5">
                 <div className="relative flex-1">
@@ -1845,7 +1916,7 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                   <input
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="搜索台词秒定位..."
+                    placeholder="搜索台词" aria-label="搜索台词"
                     className="w-full bg-[#121316] border border-[#2A2D35] focus:border-[#00D4DA] rounded-md pl-8 pr-2 py-1.5 text-xs text-zinc-200 outline-none"
                   />
                 </div>
@@ -1883,10 +1954,11 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                     onClick={() => batchReplaceSubtitles(findTxt, replaceTxt)}
                     className="w-full py-1 rounded bg-[#00D4DA] hover:bg-[#22E5EA] text-[#090B0E] font-semibold text-[11px]"
                   >
-                    全部批量替换（支持 Ctrl+Z 撤销）
+                    全部替换（Ctrl+Z 撤销）
                   </button>
                 </div>
               )}
+              </>}
             </div>
 
             <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
@@ -1894,13 +1966,15 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                 <div className="text-center py-10 text-xs text-zinc-500 space-y-1 px-4">
                   <p>{project.subtitles.length ? '没有匹配的台词，请检查筛选条件。' : '暂无转写文稿'}</p>
                   {!project.subtitles.length && <p className="text-[11px]">
-                    建议先在「人声」页分离人声，再点击上方一键提取文字，户外 Vlog 识别率更高！
+                    在「转写与停顿」中识别台词。环境嘈杂时，可先在人声页分离人声。
                   </p>}
                 </div>
               ) : (
                 filteredSubtitles.map((sub) => {
-                  const tlTime = sourceTimeToTimeline(project.clips, sub.asset_id, sub.source_start)
-                  const tlEnd = sourceTimeToTimeline(project.clips, sub.asset_id, sub.source_end)
+                  const duration = editDurations.get(sub.id) ?? 0
+                  const action = duration ? sub.deleted ? '恢复音画' : '剪除音画' : sub.deleted ? '恢复字幕' : '隐藏字幕'
+                  const tlTime = sub.timeline_start ?? sourceTimeToTimeline(project.clips, sub.asset_id, sub.source_start)
+                  const tlEnd = sub.timeline_end ?? sourceTimeToTimeline(project.clips, sub.asset_id, sub.source_end)
                   const isActiveNow =
                     !sub.deleted &&
                     tlTime !== null &&
@@ -1919,15 +1993,16 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                               : 'bg-[#1C1E24] border-[#2A2D35] hover:border-[#3A404D]'
                       }`}
                     >
-                      <div className="flex items-center justify-between mb-1">
+                      <div className="flex flex-wrap items-center justify-between gap-1 mb-1">
                         <button
                           onClick={() => {
                             if (tlTime !== null) setPlayhead(tlTime)
                           }}
+                          disabled={tlTime===null}
                           className="text-[10px] font-mono text-[#00D4DA] hover:underline"
                           title="点击跳转到该句画面"
                         >
-                          {formatTimecode(sub.source_start)} → {formatTimecode(sub.source_end)}
+                          {formatTimecode(tlTime ?? sub.source_start)} → {formatTimecode(tlEnd ?? sub.source_end)}
                         </button>
 
                         <div className="flex items-center gap-1">
@@ -1942,6 +2017,8 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                             </button>
                           )}
                           <button
+                            title={duration ? '同步处理主轨中对应的音画 · Ctrl+Z 撤销' : '仅影响该条字幕'}
+                            aria-label={action}
                             onClick={() => toggleSubtitleDeleted(sub.id)}
                             className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition ${
                               sub.deleted
@@ -1949,7 +2026,7 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                                 : 'bg-red-500/15 text-red-300 hover:bg-red-500/25'
                             }`}
                           >
-                            {sub.deleted ? '恢复画面' : '剪除此段'}
+                            {action}{duration>0 && ' ≈'+duration.toFixed(1)+'s'}
                           </button>
                         </div>
                       </div>
@@ -1966,7 +2043,7 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                             value={sub.text}
                             onChange={(e) => updateSubtitleText(sub.id, e.target.value)}
                             onKeyDown={(e) => {
-                              if (e.key === 'Enter' && !e.shiftKey) {
+                              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                                 e.preventDefault()
                                 const pos = e.currentTarget.selectionStart ?? 0
                                 splitSubtitleAtCursor(sub.id, pos)
@@ -2041,7 +2118,9 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
         {/* === TAB 3: VOCAL & BACKGROUND SEPARATION === */}
         {leftTab === 'audio' && (
           <div className="h-full overflow-y-auto">
-            <SoundTools key={project.id + '/' + project.active_sequence_id} project={project} />
+            <React.Suspense fallback={<p className="p-2">加载声音工具…</p>}>
+              <SoundTools key={project.id + '/' + project.active_sequence_id} project={project} />
+            </React.Suspense>
             <div className="px-3 py-2.5 border-b border-[#24272E] space-y-2.5">
               <div className="text-xs font-semibold text-zinc-100">
                 AI 人声 / 背景音分离 ({systemInfo?.gpu_name || (systemInfo?.cuda_available ? 'CUDA GPU' : '本地推理')})
@@ -2286,23 +2365,28 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
             <input
               ref={srtInputRef}
               type="file"
-              accept=".srt"
+              accept=".srt,.vtt"
               className="hidden"
               onChange={async (e) => {
                 const file = e.target.files?.[0]
                 if (!file) return
-                const txt = await file.text()
-                importSrtToTrack(txt, safeTargetTrack)
                 e.target.value = ''
+                try {
+                  const text = await readCaptionFile(file)
+                  const current = useEditorStore.getState().project
+                  if (current?.id !== project.id || current.active_sequence_id !== project.active_sequence_id)
+                    return showToast('时间线已切换，请重新选择字幕文件', 'info')
+                  importSrtToTrack(text, safeTargetTrack, secondLineTranslation)
+                } catch (error) { showToast('读取字幕失败，'+String(error),'error') }
               }}
             />
 
-            <div className="p-2 border-b border-[#24272E] grid grid-cols-5 gap-1">
+            <div className="vc-sub-tabs">
               <button
                 onClick={() => setSubTab('tracks')}
                 className={`py-1.5 rounded text-[11px] font-medium transition ${
                   subTab === 'tracks'
-                    ? 'bg-[#252830] text-amber-300'
+                    ? 'bg-[#252830] text-[#5ce5cb]'
                     : 'text-zinc-400 hover:text-zinc-200'
                 }`}
               >
@@ -2322,7 +2406,7 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                 onClick={() => setSubTab('overlay')}
                 className={`py-1.5 rounded text-[11px] font-medium flex items-center justify-center gap-0.5 transition ${
                   subTab === 'overlay'
-                    ? 'bg-[#252830] text-fuchsia-300'
+                    ? 'bg-[#252830] text-[#5ce5cb]'
                     : 'text-zinc-400 hover:text-zinc-200'
                 }`}
               >
@@ -2340,26 +2424,27 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
             </div>
 
             <div className={subTab === 'lyrics' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
-              <LyricsPanel key={project.id + '/' + project.active_sequence_id} project={project} mapped={mappedSubsAll} />
+              <React.Suspense fallback={<p className="p-2">加载歌词…</p>}>
+                <LyricsPanel key={project.id + '/' + project.active_sequence_id} project={project} mapped={mappedSubsAll} />
+              </React.Suspense>
             </div>
             {subTab === 'lyrics' ? null : subTab === 'review' ? (
-              <SubtitleReview
+              <React.Suspense fallback={<p className="p-2">加载字幕质检…</p>}><SubtitleReview
                 key={project.id + '/' + project.active_sequence_id}
                 subs={mappedSubsAll}
                 portrait={project.aspect_ratio === '9:16'}
-                onExport={handleExportSrtOnly}
                 onJump={sub => {
                   setIsPlaying(false)
                   selectSubtitle(sub.id)
                   setPlayhead(sub.start)
                 }}
-              />
+              /></React.Suspense>
             ) : subTab === 'tracks' ? (
               <div className="flex-1 flex flex-col min-h-0">
                 {/* Direct Add to Independent Subtitle Track Box */}
                 <div className="p-2.5 border-b border-[#24272E] space-y-2 bg-[#16181D]">
                   <div className="flex items-center justify-between text-[11px]">
-                    <span className="font-semibold text-amber-300">直接添加字幕到独立轨道</span>
+                    <span className="font-semibold text-zinc-100">添加独立字幕</span>
                     <span className="font-mono text-[10px] text-zinc-400">位置 {formatTimecode(playhead)}</span>
                   </div>
                   <textarea
@@ -2387,7 +2472,7 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                         addStandaloneSubtitle(newSubText.trim() || '双击或右侧输入字幕内容', playhead, 3.0, safeTargetTrack)
                         setNewSubText('')
                       }}
-                      className="flex-1 py-1 px-2 rounded bg-amber-500 hover:bg-amber-400 text-[#090B0E] font-semibold text-xs flex items-center justify-center gap-1 transition"
+                      className="vc-btn vc-sub-add"
                     >
                       <Plus className="w-3.5 h-3.5" />
                       <span>添加到轨道 (T)</span>
@@ -2402,16 +2487,20 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                       className="py-1 rounded bg-[#21242D] hover:bg-[#2B2F3C] border border-[#303542] text-amber-200 text-[10px] flex items-center justify-center gap-1"
                     >
                       <Plus className="w-3 h-3" />
-                      <span>新建独立字幕轨 (T{subTrackCount + 1})</span>
+                      <span>新建字幕轨 T{subTrackCount + 1}</span>
                     </button>
                     <button
                       onClick={() => srtInputRef.current?.click()}
                       className="py-1 rounded bg-[#21242D] hover:bg-[#2B2F3C] border border-[#303542] text-zinc-200 text-[10px] flex items-center justify-center gap-1"
                     >
                       <Upload className="w-3 h-3 text-[#00D4DA]" />
-                      <span>导入 .srt 到 T{safeTargetTrack + 1}</span>
+                      <span>导入 SRT / VTT</span>
                     </button>
                   </div>
+                  <label className="flex items-center gap-1.5 text-zinc-400 text-[11px]">
+                    <input type="checkbox" checked={secondLineTranslation} onChange={e => setSecondLineTranslation(e.target.checked)}/>
+                    导入时把第二行作为译文
+                  </label>
                 </div>
 
                 {/* All Subtitles on Independent Tracks List */}
@@ -2434,7 +2523,7 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                           }}
                           className={`rounded-lg p-2 border space-y-1.5 cursor-pointer transition ${
                             isSel
-                              ? 'bg-amber-500/15 border-amber-400/70'
+                              ? 'bg-[#203b3b] border-[#5ce5cb]/70'
                               : 'bg-[#1C1E24] border-[#2A2D35] hover:border-[#3D4250]'
                           }`}
                         >
@@ -2493,7 +2582,7 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                               className="w-full bg-[#121316] border border-[#2B2F3A] focus:border-amber-400 rounded px-2 py-1 text-xs text-zinc-100 outline-none"
                             />
                           )}
-                          {isSel && raw && <SubtitleKeywords key={raw.style_override?.highlight_terms?.join(',')} sub={raw} />}
+                          {isSel && raw && <React.Suspense fallback={null}><SubtitleKeywords key={raw.style_override?.highlight_terms?.join(',')} sub={raw} /></React.Suspense>}
                         </div>
                       )
                     })
@@ -2502,10 +2591,9 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
               </div>
             ) : subTab === 'style' ? (() => {
               const isTrackScope = typeof activeStyleTrack === 'number'
-              const trackKey = isTrackScope ? String(activeStyleTrack) : ''
-              const trackOv = isTrackScope ? project.subtitle_track_styles?.[trackKey] : undefined
+              const trackOv = isTrackScope ? subtitleTrackStyle(project,activeStyleTrack) : undefined
               const effStyle: SubtitleStyle = isTrackScope
-                ? { ...project.subtitle_style, ...(trackOv || {}) }
+                ? resolveSubtitleStyle(project,activeStyleTrack)
                 : project.subtitle_style
               const applyStylePatch = (patch: Partial<SubtitleStyle>) => {
                 if (isTrackScope) {
@@ -2550,7 +2638,7 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                       全局默认
                     </button>
                     {Array.from({ length: subTrackCount }, (_, ti) => {
-                      const hasOv = Boolean(project.subtitle_track_styles?.[String(ti)])
+                      const hasOv = Boolean(subtitleTrackStyle(project,ti))
                       return (
                         <button
                           key={ti}
@@ -3085,7 +3173,9 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
             </div>
 
             {bgmTab === 'package' ? (
-              <VlogPackagePanel project={project} key={project.id + '/' + project.active_sequence_id}/>
+              <React.Suspense fallback={<p className="p-2">加载模板…</p>}>
+                <VlogPackagePanel project={project} key={project.id + '/' + project.active_sequence_id}/>
+              </React.Suspense>
             ) : bgmTab === 'bgm' ? (
               <>
                 <div className="p-3 border-b border-[#24272E] space-y-2">
@@ -3373,66 +3463,7 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
         )}
 
         {/* === TAB 7: DEDICATED EFFECTS TRACK + 12 TRANSITIONS LIBRARY === */}
-        {leftTab === 'effects' && (
-          <div className="flex flex-col h-full min-h-0">
-            <div className="px-3 py-2.5 border-b border-[#24272E]">
-              <div className="text-xs font-semibold text-indigo-300 flex items-center gap-1.5">
-                <Wand2 className="w-3.5 h-3.5" />
-                <span>画面特效轨 & 12 种转场库</span>
-              </div>
-              <p className="text-[10px] text-zinc-400 mt-0.5">
-                所有特效均支持实时预览 + FFmpeg 导出 100% 同步一致
-              </p>
-            </div>
-            <div className="flex-1 overflow-y-auto p-3 space-y-4">
-              <div className="space-y-1.5">
-                <div className="text-[11px] font-semibold text-zinc-200">独立特效轨（点击添加到播放头）</div>
-                <div className="grid grid-cols-1 gap-1.5">
-                  {EFFECT_CATALOG.map((ef) => (
-                    <button
-                      key={ef.type}
-                      onClick={() => addEffectClip(ef.type, playhead, 4.0)}
-                      className="text-left p-2 rounded-lg bg-[#1C1E26] hover:bg-indigo-500/20 border border-[#2B2F3D] hover:border-indigo-400/60 transition flex items-center justify-between gap-2"
-                    >
-                      <div className="min-w-0">
-                        <div className="text-xs font-medium text-zinc-100 flex items-center gap-1.5">
-                          <span>{ef.name}</span>
-                          <span className="text-[9px] px-1 rounded bg-indigo-500/20 text-indigo-300">{ef.category}</span>
-                        </div>
-                        <div className="text-[10px] text-zinc-400 truncate mt-0.5">{ef.desc}</div>
-                      </div>
-                      <Plus className="w-4 h-4 text-indigo-300 shrink-0" />
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="space-y-1.5 pt-2 border-t border-[#24272E]">
-                <div className="text-[11px] font-semibold text-zinc-200">
-                  12 种剪映级转场（一键套用到当前选中片段）
-                </div>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {TRANSITION_OPTIONS.filter((t) => t.value !== 'none').map((tr) => (
-                    <button
-                      key={tr.value}
-                      onClick={() => {
-                        if (!selectedClipId) {
-                          showToast('请先在 V1 主轨选中一个片段（第 2 段起生效）', 'info')
-                          return
-                        }
-                        updateClipTransition(selectedClipId, { type: tr.value, duration: 0.5 })
-                        showToast(`已给选中片段应用转场「${tr.label}」`, 'success')
-                      }}
-                      className="px-2 py-1.5 rounded bg-[#1B1D24] hover:bg-[#00D4DA]/20 border border-[#2B2F3B] hover:border-[#00D4DA]/60 text-[11px] text-zinc-200 text-left transition truncate"
-                    >
-                      ⋈ {tr.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
+        {leftTab === 'effects' && <React.Suspense fallback={<p className="p-3">加载特效库…</p>}><EffectLibrary /></React.Suspense>}
 
         {/* === TAB 8: LOCAL STICKER LIBRARY (EMOJI + PNG/GIF UPLOAD) === */}
         {leftTab === 'stickers' && (
@@ -3481,7 +3512,7 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
         )}
 
         {/* === TAB 9: LOCAL AI AGENT CONTROL BRIDGE (MCP / CLI / HTTP LIVE CONTROL) === */}
-        {leftTab === 'ai' && <AiAgentBridgePanel />}
+        {leftTab === 'ai' && <React.Suspense fallback={<p className="p-3">加载 AI 接口…</p>}><AiAgentBridgePanel /></React.Suspense>}
       </div>
     </aside>
   )

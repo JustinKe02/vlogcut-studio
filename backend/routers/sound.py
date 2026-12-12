@@ -23,6 +23,7 @@ class CameraSyncRequest(BaseModel):
 class CameraGroupRequest(BaseModel):
     master_id: str
     secondary_ids: list[str] = Field(min_length=1, max_length=8)
+    reuse: bool = False
 
 
 class VoiceReviewRequest(BaseModel):
@@ -82,7 +83,7 @@ def align_group(project_id: str, req: CameraGroupRequest):
         cameras.append((aid, path))
 
     def stream():
-        for result in align_camera_group(Path(master.source_path), cameras):
+        for result in align_camera_group(Path(master.source_path), cameras, reuse=req.reuse):
             yield json.dumps(result, ensure_ascii=False, allow_nan=False) + "\n"
 
     return StreamingResponse(stream(), media_type="application/x-ndjson")

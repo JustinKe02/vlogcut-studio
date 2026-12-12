@@ -1,9 +1,11 @@
 import { starterPen } from './PenMask'
+import { BeatTools } from './BeatTools'
 import { ensureTimelineSaved } from '../store/editorStore'
 import React, { useState } from 'react'
 import {
   AudioWaveform,
   Bookmark,
+  Captions,
   ChevronRight,
   ClipboardPaste,
   Copy,
@@ -14,6 +16,7 @@ import {
   EyeOff,
   Headphones,
   Image as ImageIcon,
+  Layers,
   MousePointer2,
   Palette,
   Plus,
@@ -21,6 +24,9 @@ import {
   RotateCcw,
   RotateCw,
   Sliders,
+  SlidersHorizontal,
+  Sparkles,
+  Sticker,
   Smartphone,
   Subtitles,
   Trash2,
@@ -34,6 +40,7 @@ import type {
   BlendMode,
   ClipAnimInType,
   ClipAnimOutType,
+  ColorSettings,
   CropSettings,
   FilterPreset,
   FitMode,
@@ -46,7 +53,7 @@ import type {
 import {
   ANIM_IN_OPTIONS,
   ANIM_OUT_OPTIONS,
-  applySubtitlePreset,
+  audioDuration,
   AUDIO_EQ_OPTIONS,
   BLEND_MODE_OPTIONS,
   clipDuration,
@@ -59,9 +66,14 @@ import {
 import { ColorScopesCanvas, ThreeWayColorWheels } from './ColorScopesCanvas'
 import { SpeedCurveEditor } from './SpeedCurveEditor'
 import { ToneCurveEditor } from './ToneCurveEditor'
+import { EffectControls } from './EffectRegionEditor'
+import { SelectiveCurves } from './SelectiveCurves'
+import { FRAME_RATES, closestRate } from '../utils/exportSettings'
 import { evaluateMaskAtLocalTime } from '../utils/maskKeyframes'
 import { VOICE_FX_CATALOG } from '../utils/voiceFxAudio'
 import { VisualRestorePanel } from './VisualRestorePanel'
+import { MediaName } from './MediaName'
+import { SubtitleInspector } from './SubtitleInspector'
 import './InspectorPanel.css'
 
 const FILTER_PRESETS: Array<{ id: FilterPreset; label: string; swatch: string }> = [
@@ -90,29 +102,72 @@ const AUDIO_MODES: Array<{ id: AudioMode; label: string }> = [
   { id: 'custom', label: '自定义' },
 ]
 
-function InspectorSection({ title, action, expanded = false, children }: {
+const BASIC_COLOR = {
+  brightness: 0, contrast: 1, saturation: 1, temperature: 0, tint: 0,
+  highlights: 0, shadows: 0, sharpness: 0, vignette: 0,
+}
+const BASIC_SLIDERS: { key: keyof typeof BASIC_COLOR; label: string; min: number; max: number; percent?: boolean }[] = [
+  { key: 'brightness', label: '亮度', min: -0.5, max: 0.5 },
+  { key: 'contrast', label: '对比度', min: 0.5, max: 2, percent: true },
+  { key: 'saturation', label: '饱和度', min: 0, max: 2, percent: true },
+  { key: 'temperature', label: '色温', min: -1, max: 1 },
+  { key: 'tint', label: '色调', min: -1, max: 1 },
+  { key: 'highlights', label: '高光', min: -1, max: 1 },
+  { key: 'shadows', label: '阴影', min: -1, max: 1 },
+  { key: 'sharpness', label: '锐化', min: 0, max: 1, percent: true },
+  { key: 'vignette', label: '暗角', min: 0, max: 1, percent: true },
+]
+
+function neutralColor(): ColorSettings {
+  return {
+    ...BASIC_COLOR, lut_id: null, lut_enabled: false, lut_intensity: 1, hdr_tone_map: 'none',
+    filter_preset: 'none', enhance_quality: false, video_denoise: 0, hsl: {}, selective_curves: {},
+    tone_curve: [], tone_curve_r: [], tone_curve_g: [], tone_curve_b: [],
+    wheel_shadows_r: 0, wheel_shadows_g: 0, wheel_shadows_b: 0, wheel_shadows_y: 0,
+    wheel_mids_r: 0, wheel_mids_g: 0, wheel_mids_b: 0, wheel_mids_y: 0,
+    wheel_highs_r: 0, wheel_highs_g: 0, wheel_highs_b: 0, wheel_highs_y: 0,
+    beauty_smooth: 0, beauty_whiten: 0, beauty_rosy: 0,
+    relight_intensity: 0, relight_warmth: 0.15, relight_mode: 'portrait',
+  }
+}
+
+function InspectorSection({ title, action, expanded = false, remember, children }: {
   title: string
   action?: React.ReactNode
   expanded?: boolean
+  remember?: string
   children: React.ReactNode
 }) {
-  const [open, setOpen] = useState(expanded)
+  const [open, setOpen] = useState(() => {
+    if (remember) {
+      try {
+        const value = localStorage.getItem(remember)
+        if (value !== null) return value === 'true'
+      } catch { /* optional preference */ }
+    }
+    return expanded
+  })
   const panelId = React.useId()
   return (
     <section className="inspector-section">
       <div className="inspector-section-heading">
-        <button className="inspector-disclosure" aria-expanded={open} aria-controls={panelId} onClick={() => setOpen(!open)}>
+        <button className="inspector-disclosure" aria-expanded={open} aria-controls={panelId} onClick={() => {
+          if (remember) {
+            try { localStorage.setItem(remember, JSON.stringify(!open)) } catch { /* optional preference */ }
+          }
+          setOpen(!open)
+        }}>
           <ChevronRight size={14} />
           {title}
         </button>
         {action}
       </div>
-      <div id={panelId} hidden={!open} className="inspector-section-body">{children}</div>
+      <div id={panelId} hidden={!open} className="inspector-section-body">{(!remember || open) && children}</div>
     </section>
   )
 }
 
-function AudioSlider({ label, value, min = 0, max, step, seconds = false, semitones = false, onBegin, onChange }: {
+function InspectorSlider({ label, value, min = 0, max, step, seconds = false, semitones = false, displayValue, onBegin, onChange }: {
   label: string
   value: number
   min?: number
@@ -120,12 +175,13 @@ function AudioSlider({ label, value, min = 0, max, step, seconds = false, semito
   step: number
   seconds?: boolean
   semitones?: boolean
+  displayValue?: string
   onBegin: () => void
   onChange: (value: number, drag: boolean) => void
 }) {
   const dragging = React.useRef(false)
-  const display = semitones ? (value > 0 ? '+' : '') + value
-    : seconds ? `${value.toFixed(1)} s` : `${Math.round(value * 100)}%`
+  const display = displayValue ?? (semitones ? (value > 0 ? '+' : '') + value + ' 半音'
+    : seconds ? `${value.toFixed(1)} s` : `${Math.round(value * 100)}%`)
   return (
     <label className="inspector-level">
       <span>{label}</span>
@@ -164,7 +220,7 @@ export const InspectorPanel: React.FC = () => {
     selectedEffectId,
     selectedStickerId,
     selectedOverlayId,
-    inspectorTab,
+    inspectorTab: requestedTab,
     playhead,
     audioAbBypass,
     stabilizeCropPreview,
@@ -173,6 +229,7 @@ export const InspectorPanel: React.FC = () => {
     removalBoxPickMode,
     pickedRemovalBox,
     showMaskGizmo,
+    localFonts,
     copiedAttributes,
     setProjectName,
     setAspectRatio,
@@ -252,15 +309,8 @@ export const InspectorPanel: React.FC = () => {
     toggleClipDisabled,
     deleteClip,
     setNormalizeLoudness,
-    addStandaloneSubtitle,
-    addSubtitleTrack,
-    moveSubtitleOnTimeline,
-    duplicateSubtitle,
-    deleteSubtitleOnly,
-    updateSubtitleText,
-    updateSubtitleSecondaryText,
-    updateSubtitleStyleOverride,
-    updateSubtitleStyle,
+    selectSubtitle,
+    clearAllSelections,
     pushTaskUpdate,
     showToast,
   } = useEditorStore()
@@ -295,29 +345,35 @@ export const InspectorPanel: React.FC = () => {
   const selectedOverlay = (project.text_overlays || []).find((o) => o.id === selectedOverlayId) ?? null
   const videoTrackCount = getVideoTrackCount(project)
   const audioTrackCount = getAudioTrackCount(project)
-  const mappedSubs = mapSubtitlesToTimeline(project)
   const subTrackCount = getSubtitleTrackCount(project)
-  const activeSubRaw =
-    (selectedSubtitleId
-      ? project.subtitles.find((s) => s.id === selectedSubtitleId && !s.deleted && !s.is_silence) ?? null
-      : null) ??
-    (() => {
-      const m = mappedSubs.find((s) => playhead >= s.start && playhead <= s.end)
-      return m ? project.subtitles.find((s) => s.id === m.id) ?? null : null
-    })()
-  const activeSubMapped = activeSubRaw
-    ? mappedSubs.find((s) => s.id === activeSubRaw.id) ?? {
-        id: activeSubRaw.id,
-        asset_id: activeSubRaw.asset_id,
-        text: activeSubRaw.text,
-        secondary_text: activeSubRaw.secondary_text || '',
-        start: activeSubRaw.timeline_start ?? activeSubRaw.source_start ?? 0,
-        end: activeSubRaw.timeline_end ?? activeSubRaw.source_end ?? 3,
-        clip_id: '',
-        track_index: activeSubRaw.track_index ?? 0,
-        is_standalone: !activeSubRaw.asset_id || activeSubRaw.timeline_start != null,
-      }
+  const line = selectedSubtitleId
+    ? project.subtitles.find(s => s.id === selectedSubtitleId && !s.deleted && !s.is_silence) ?? null
     : null
+  // Always route by the selected object. A previous tab must never substitute a different
+  // object at the playhead for the one selected on the canvas or timeline.
+  const object = selectedAdj ? {
+    icon: Layers, type: '调节层', name: selectedAdj.name, remove: () => deleteAdjustmentClip(selectedAdj.id),
+  } : selectedEffect ? {
+    icon: Sparkles, type: '特效', name: selectedEffect.name, remove: () => deleteEffectClip(selectedEffect.id),
+  } : selectedSticker ? {
+    icon: Sticker, type: '贴纸', name: selectedSticker.name || selectedSticker.content, remove: () => deleteStickerClip(selectedSticker.id),
+  } : selectedOverlay ? {
+    icon: Captions, type: '标题贴片', name: selectedOverlay.text, remove: () => deleteTextOverlay(selectedOverlay.id),
+  } : selectedBgm || selectedVo ? {
+    icon: AudioWaveform, type: selectedBgm ? '音频片段' : '旁白', name: (selectedBgm || selectedVo!).name, remove: null,
+  } : null
+  const inspectorTab = object ? 'object'
+    : line ? 'subtitle'
+    : clip ? (requestedTab === 'subtitle' || !asset ? 'video' : requestedTab)
+    : requestedTab === 'subtitle' ? 'subtitle' : 'project'
+  const openSubtitles = () => {
+    const current = mapSubtitlesToTimeline(project).find(s => s.start <= playhead && playhead < s.end)
+    if (current) selectSubtitle(current.id)
+    else {
+      clearAllSelections()
+      setInspectorTab('subtitle')
+    }
+  }
 
   const tabs: Array<{ id: InspectorTab; label: string; icon: React.ReactNode }> = [
     { id: 'audio', label: '音频', icon: <Volume2 className="w-3.5 h-3.5" /> },
@@ -509,18 +565,39 @@ export const InspectorPanel: React.FC = () => {
 
   return (
     <aside className="vc-inspector w-full min-w-0 h-full flex flex-col select-none" aria-label="属性面板">
-      <nav className="inspector-tabs" aria-label="属性类别">
-        {tabs.map(t => (
-          <button key={t.id} aria-pressed={inspectorTab === t.id} onClick={() => setInspectorTab(t.id)}>
-            {t.icon}
-            {t.label}
-          </button>
-        ))}
-      </nav>
+      {object ? (
+        <header className="inspector-object">
+          <object.icon size={16} aria-hidden="true"/>
+          <h2>{object.type}</h2>
+          <MediaName name={object.name}/>
+          {object.remove && <button onClick={object.remove} aria-label={'删除' + object.type} title={'删除' + object.type}>
+            <Trash2 size={15}/>
+          </button>}
+        </header>
+      ) : clip ? (
+        <nav className="inspector-tabs" aria-label="属性类别">
+          {tabs.map(t => (
+            <button key={t.id} aria-pressed={inspectorTab === t.id}
+              onClick={() => t.id === 'subtitle' ? openSubtitles() : setInspectorTab(t.id)}>
+              {t.icon}{t.label}
+            </button>
+          ))}
+        </nav>
+      ) : (
+        <nav className="inspector-tabs inspector-general" aria-label="属性类别">
+          <button aria-pressed={inspectorTab === 'project'} onClick={() => {
+            clearAllSelections()
+            setInspectorTab('video')
+          }}><SlidersHorizontal />工程设置</button>
+          <button aria-pressed={inspectorTab === 'subtitle'} onClick={() => {
+            if (inspectorTab !== 'subtitle') openSubtitles()
+          }}><Subtitles />字幕</button>
+        </nav>
+      )}
 
-      {clip && inspectorTab !== 'subtitle' && (
+      {clip && !object && inspectorTab !== 'subtitle' && (
         <div className="inspector-clip">
-          <span className="truncate" title={asset?.name}>{asset?.name || '片段'}</span>
+          <MediaName name={asset?.name || '片段'} />
           <span className="inspector-duration">{clipDuration(clip).toFixed(1)} s</span>
           <div className="inspector-actions">
             <button
@@ -542,23 +619,14 @@ export const InspectorPanel: React.FC = () => {
         </div>
       )}
 
-      <div className="inspector-body flex-1 min-h-0 overflow-y-auto" key={inspectorTab}>
+      <div className="inspector-body flex-1 min-h-0 overflow-y-auto" key={object?.type ?? inspectorTab}>
         {/* === SELECTED ADJUSTMENT LAYER (调节层统一调色面板) === */}
-        {selectedAdj && inspectorTab !== 'subtitle' && (
+        {selectedAdj && (
           <div className="space-y-3">
             <div className="inspector-block space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-zinc-200">调节层</span>
-                <button
-                  onClick={() => deleteAdjustmentClip(selectedAdj.id)}
-                  className="text-zinc-400 hover:text-red-400"
-                  title="删除调节层"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
+              <label className="ip-control-label" htmlFor="ip-adjustment-name">调节层名称</label>
               <input
-                value={selectedAdj.name}
+                id="ip-adjustment-name" value={selectedAdj.name}
                 onChange={(e) => updateAdjustmentClip(selectedAdj.id, { name: e.target.value })}
                 className="w-full bg-[#121316] border border-[#2E323C] rounded px-2 py-1 text-xs text-zinc-100 outline-none focus:border-[#30353f]"
               />
@@ -689,6 +757,8 @@ export const InspectorPanel: React.FC = () => {
               }}
             />
 
+            <SelectiveCurves key={selectedAdj.id} color={selectedAdj.color} snapshot={pushUndoSnapshot}
+              change={(patch, skip) => updateAdjustmentColor(selectedAdj.id, patch, skip)} />
             <ThreeWayColorWheels
               color={selectedAdj.color}
               onCommitSnapshot={pushUndoSnapshot}
@@ -698,30 +768,10 @@ export const InspectorPanel: React.FC = () => {
         )}
 
         {/* === SELECTED EFFECT CLIP INSPECTOR === */}
-        {!selectedAdj && selectedEffect && inspectorTab !== 'subtitle' && (
+        {!selectedAdj && selectedEffect && (
           <div className="space-y-3">
             <div className="inspector-block space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-zinc-200">特效轨 · {selectedEffect.name}</span>
-                <button onClick={() => deleteEffectClip(selectedEffect.id)} className="text-zinc-400 hover:text-red-400" title="删除特效">
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-              <div>
-                <div className="flex justify-between text-[11px] text-zinc-400 mb-0.5">
-                  <span>特效强度</span>
-                  <span className="font-mono text-zinc-200">{Math.round(selectedEffect.intensity * 100)}%</span>
-                </div>
-                <input
-                  type="range"
-                  min={0.05}
-                  max={1}
-                  step={0.05}
-                  value={selectedEffect.intensity}
-                  onChange={(e) => updateEffectClip(selectedEffect.id, { intensity: parseFloat(e.target.value) })}
-                  className="w-full"
-                />
-              </div>
+              <EffectControls key={selectedEffect.id} effect={selectedEffect} time={playhead} />
               <div className="grid grid-cols-2 gap-1.5 text-[10px]">
                 <div>
                   <label className="text-zinc-400">起始时间 (秒)</label>
@@ -751,17 +801,9 @@ export const InspectorPanel: React.FC = () => {
         )}
 
         {/* === SELECTED STICKER INSPECTOR === */}
-        {!selectedAdj && !selectedEffect && selectedSticker && inspectorTab !== 'subtitle' && (
+        {!selectedAdj && !selectedEffect && selectedSticker && (
           <div className="space-y-3">
             <div className="inspector-block space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-zinc-200">
-                  贴纸 · {selectedSticker.kind === 'emoji' ? selectedSticker.content : '🖼️'} {selectedSticker.name}
-                </span>
-                <button onClick={() => deleteStickerClip(selectedSticker.id)} className="text-zinc-400 hover:text-red-400" title="删除贴纸">
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
               <div>
                 <div className="flex justify-between text-[11px] text-zinc-400"><span>缩放比例</span><span className="font-mono">{Math.round(selectedSticker.scale * 100)}%</span></div>
                 <input type="range" min={0.2} max={3.5} step={0.05} value={selectedSticker.scale} onChange={(e) => updateStickerClip(selectedSticker.id, { scale: parseFloat(e.target.value) })} className="w-full" />
@@ -791,22 +833,18 @@ export const InspectorPanel: React.FC = () => {
         )}
 
         {/* === SELECTED TEXT OVERLAY (花字/标题贴片) INSPECTOR === */}
-        {!selectedAdj && !selectedEffect && !selectedSticker && selectedOverlay && inspectorTab !== 'subtitle' && (
+        {!selectedAdj && !selectedEffect && !selectedSticker && selectedOverlay && (
           <div className="space-y-3">
             <div className="inspector-block space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-zinc-200">花字与标题</span>
-                <button onClick={() => deleteTextOverlay(selectedOverlay.id)} className="text-zinc-400 hover:text-red-400" title="删除贴片">
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-              <input
+              <label className="ip-control-label" htmlFor="ip-overlay-text">主标题</label>
+              <input id="ip-overlay-text"
                 value={selectedOverlay.text}
                 onChange={(e) => updateTextOverlay(selectedOverlay.id, { text: e.target.value })}
                 className="w-full bg-[#121316] border border-[#2E323C] rounded px-2 py-1 text-xs text-white outline-none focus:border-[#30353f]"
                 placeholder="主标题"
               />
-              <input
+              <label className="ip-control-label" htmlFor="ip-overlay-subtext">副标题</label>
+              <input id="ip-overlay-subtext"
                 value={selectedOverlay.subtext}
                 onChange={(e) => updateTextOverlay(selectedOverlay.id, { subtext: e.target.value })}
                 className="w-full bg-[#121316] border border-[#2E323C] rounded px-2 py-1 text-[11px] text-zinc-300 outline-none"
@@ -824,7 +862,7 @@ export const InspectorPanel: React.FC = () => {
                   ] as Array<{ id: TextFontPreset; label: string }>
                 ).map((fp) => (
                   <button
-                    key={fp.id}
+                    key={fp.id} aria-pressed={(selectedOverlay.font_preset || 'default') === fp.id}
                     onClick={() => updateTextOverlay(selectedOverlay.id, { font_preset: fp.id })}
                     className={`py-1 rounded text-[10px] border ${
                       (selectedOverlay.font_preset || 'default') === fp.id
@@ -879,7 +917,7 @@ export const InspectorPanel: React.FC = () => {
                     min={18}
                     max={110}
                     step={2}
-                    value={selectedOverlay.font_size ?? 44}
+                    aria-label="标题字号" value={selectedOverlay.font_size ?? 44}
                     onMouseDown={pushUndoSnapshot}
                     onChange={(e) =>
                       updateTextOverlay(selectedOverlay.id, { font_size: parseInt(e.target.value, 10) }, true)
@@ -965,25 +1003,23 @@ export const InspectorPanel: React.FC = () => {
         )}
 
         {/* === SELECTED INDEPENDENT AUDIO CLIP (A1..A8 BGM / SFX / Extracted / Voiceover) === */}
-        {!selectedAdj && !selectedEffect && !selectedSticker && !selectedOverlay && (selectedBgm || selectedVo) && inspectorTab !== 'subtitle' && (() => {
+        {!selectedAdj && !selectedEffect && !selectedSticker && !selectedOverlay && (selectedBgm || selectedVo) && (() => {
           const isBgm = Boolean(selectedBgm)
           const item = selectedBgm || selectedVo!
           const curTrack = isBgm ? (selectedBgm!.track_index ?? 0) : (selectedVo!.track_index ?? 1)
-          const s0 = item.source_start ?? 0
-          const s1 = item.source_end && item.source_end > s0 ? item.source_end : item.duration
-          const effDur = Math.max(0.2, s1 - s0)
+          const effDur = audioDuration(item)
           return (
             <div className="space-y-3">
               <div className="inspector-block space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-zinc-200 truncate">{item.name}</span>
-                  <span className="text-[10px] font-mono text-zinc-400 shrink-0">A{curTrack + 1} · {effDur.toFixed(1)}s</span>
+                <div className="ip-sub-row">
+                  <span>音频轨 A{curTrack + 1}</span>
+                  <span className="inspector-note">时长 {effDur.toFixed(1)} 秒</span>
                 </div>
                 <div className="grid grid-cols-2 gap-1.5 text-[10px]">
                   <div>
                     <label className="text-zinc-400">所属音频轨</label>
                     <select
-                      value={curTrack}
+                      aria-label="所属音频轨" value={curTrack}
                       onChange={(e) => {
                         const ti = parseInt(e.target.value, 10)
                         if (isBgm) moveBgmClip(selectedBgm!.id, selectedBgm!.timeline_start, ti)
@@ -1002,7 +1038,7 @@ export const InspectorPanel: React.FC = () => {
                       type="number"
                       step={0.1}
                       min={0}
-                      value={Number(item.timeline_start.toFixed(2))}
+                      aria-label="音频起点（秒）" value={Number(item.timeline_start.toFixed(2))}
                       onChange={(e) => {
                         const ns = Math.max(0, parseFloat(e.target.value) || 0)
                         if (isBgm) moveBgmClip(selectedBgm!.id, ns)
@@ -1015,65 +1051,18 @@ export const InspectorPanel: React.FC = () => {
               </div>
 
               <div className="space-y-2.5">
-                <div>
-                  <div className="flex justify-between text-[11px] text-zinc-400 mb-0.5">
-                    <span>音频音量</span>
-                    <span className="font-mono text-zinc-200">{Math.round(item.volume * 100)}%</span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={isBgm ? 1.5 : 2.0}
-                    step={0.02}
-                    value={item.volume}
-                    onChange={(e) => {
-                      const v = parseFloat(e.target.value)
-                      if (isBgm) updateBgm(selectedBgm!.id, { volume: v })
-                      else updateVoiceover(selectedVo!.id, { volume: v })
-                    }}
-                    className="w-full"
-                  />
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <div className="flex justify-between text-[10px] text-zinc-400 mb-0.5">
-                      <span>淡入</span>
-                      <span className="font-mono">{(item.fade_in ?? 0).toFixed(1)}s</span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={5}
-                      step={0.1}
-                      value={item.fade_in ?? 0}
-                      onChange={(e) => {
-                        const v = parseFloat(e.target.value)
-                        if (isBgm) updateBgm(selectedBgm!.id, { fade_in: v })
-                        else updateVoiceover(selectedVo!.id, { fade_in: v })
-                      }}
-                      className="w-full"
-                    />
-                  </div>
-                  <div>
-                    <div className="flex justify-between text-[10px] text-zinc-400 mb-0.5">
-                      <span>淡出</span>
-                      <span className="font-mono">{(item.fade_out ?? 0).toFixed(1)}s</span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={5}
-                      step={0.1}
-                      value={item.fade_out ?? 0}
-                      onChange={(e) => {
-                        const v = parseFloat(e.target.value)
-                        if (isBgm) updateBgm(selectedBgm!.id, { fade_out: v })
-                        else updateVoiceover(selectedVo!.id, { fade_out: v })
-                      }}
-                      className="w-full"
-                    />
-                  </div>
-                </div>
+                <InspectorSlider label="音量" value={item.volume} max={isBgm ? 1.5 : 2} step={0.02}
+                  onBegin={pushUndoSnapshot}
+                  onChange={(volume, drag) => isBgm
+                    ? updateBgm(item.id, { volume }, drag)
+                    : updateVoiceover(item.id, { volume }, drag)}/>
+                {(['fade_in', 'fade_out'] as const).map(key => (
+                  <InspectorSlider key={key} label={key === 'fade_in' ? '淡入' : '淡出'}
+                    value={item[key] ?? 0} max={5} step={0.1} seconds onBegin={pushUndoSnapshot}
+                    onChange={(value, drag) => isBgm
+                      ? updateBgm(item.id, { [key]:value }, drag)
+                      : updateVoiceover(item.id, { [key]:value }, drag)}/>
+                ))}
                 {isBgm && (
                   <div className="space-y-2 pt-1 border-t border-[#24272E]">
                     <label className="flex items-center justify-between text-[11px] text-zinc-300 cursor-pointer">
@@ -1121,30 +1110,15 @@ export const InspectorPanel: React.FC = () => {
 
                 {/* Audio Speed + Audio EQ / Voice FX */}
                 <div className="space-y-2 pt-1.5 border-t border-[#24272E]">
+                  <InspectorSlider label="音频变速" value={item.speed ?? 1} min={0.5} max={2.5} step={0.05}
+                    displayValue={(item.speed ?? 1).toFixed(2) + '×'} onBegin={pushUndoSnapshot}
+                    onChange={(speed, drag) => isBgm
+                      ? updateBgm(item.id, { speed }, drag)
+                      : updateVoiceover(item.id, { speed }, drag)}/>
                   <div>
-                    <div className="flex justify-between text-[10px] text-zinc-400 mb-0.5">
-                      <span>音频变速 (Speed)</span>
-                      <span className="font-mono text-zinc-200">{(item.speed ?? 1).toFixed(2)}x</span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0.5}
-                      max={2.5}
-                      step={0.05}
-                      value={item.speed ?? 1}
-                      onMouseDown={pushUndoSnapshot}
-                      onChange={(e) => {
-                        const sp = parseFloat(e.target.value)
-                        if (isBgm) updateBgm(selectedBgm!.id, { speed: sp }, true)
-                        else updateVoiceover(selectedVo!.id, { speed: sp })
-                      }}
-                      className="w-full"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[10px] text-zinc-400 mb-0.5">变声 / 均衡器音效 (EQ FX)</label>
+                    <label className="block text-[10px] text-zinc-400 mb-0.5">变声与均衡器</label>
                     <select
-                      value={item.eq_preset || 'none'}
+                      aria-label="变声与均衡器" value={item.eq_preset || 'none'}
                       onChange={(e) => {
                         const eq = e.target.value as AudioEqPreset
                         if (isBgm) updateBgm(selectedBgm!.id, { eq_preset: eq })
@@ -1164,8 +1138,7 @@ export const InspectorPanel: React.FC = () => {
                   <div className={isBgm ? 'grid grid-cols-2 gap-1.5' : 'grid grid-cols-1 gap-1.5'}>
                     <button
                       onClick={() => {
-                        const sp = Math.max(0.25, item.speed ?? 1)
-                        const local = Math.max(0, Math.min(effDur / sp, playhead - item.timeline_start))
+                        const local = Math.max(0, Math.min(effDur, playhead - item.timeline_start))
                         if (isBgm) addBgmVolumeKeyframe(selectedBgm!.id, local, selectedBgm!.volume)
                         else addVoiceoverVolumeKeyframe(selectedVo!.id, local, selectedVo!.volume)
                       }}
@@ -1182,6 +1155,7 @@ export const InspectorPanel: React.FC = () => {
                       </button>
                     )}
                   </div>
+                  {isBgm && <BeatTools key={selectedBgm!.id} item={selectedBgm!}/>}
                   {isBgm && (selectedBgm!.beat_markers?.length || 0) >= 2 && (
                     <div className="bg-[#121318] border border-[#30353f] rounded p-2 space-y-1.5">
                       <div className="text-[10px] text-zinc-200 font-medium flex items-center justify-between">
@@ -1256,7 +1230,7 @@ export const InspectorPanel: React.FC = () => {
         })()}
 
         {/* === JIANYING-STYLE DRAFT PARAMETERS PANEL (when nothing is selected!) === */}
-        {inspectorTab !== 'subtitle' && !clip && !selectedAdj && !selectedBgm && !selectedVo && !selectedEffect && !selectedSticker && !selectedOverlay ? (
+        {inspectorTab === 'project' ? (
           <div className="inspector-project">
             <div className="inspector-empty">
               <MousePointer2 size={16} />
@@ -1277,13 +1251,12 @@ export const InspectorPanel: React.FC = () => {
               </div>
               <div className="inspector-form-row">
                 <span>帧率</span>
-                <div className="inspector-choice">
-                  {[24, 30, 60].map(fps => (
-                    <button key={fps} onClick={() => setProjectFps(fps)} aria-pressed={Math.round(project.fps) === fps}>
-                      {fps} fps
-                    </button>
-                  ))}
-                </div>
+                <select aria-label="工程帧率" value={closestRate(project.fps)} onChange={e => {
+                  const fps = Number(e.target.value)
+                  setProjectFps(fps === 29.97 ? 30000 / 1001 : fps === 59.94 ? 60000 / 1001 : fps)
+                }}>
+                  {FRAME_RATES.map(fps => <option key={fps} value={fps}>{fps} fps</option>)}
+                </select>
               </div>
               <label className="inspector-toggle">
                 <span>导出时统一响度至 -14 LUFS</span>
@@ -1348,7 +1321,7 @@ export const InspectorPanel: React.FC = () => {
                 {asset.separation_status !== 'done' && clip.audio.mode !== 'original' && (
                   <p className="inspector-note">先分离人声，才能单独调节人声与背景音。</p>
                 )}
-                <AudioSlider
+                <InspectorSlider
                   label={asset.separation_status === 'done' ? '人声音量' : '片段音量'}
                   value={clip.audio.vocals_volume} max={2} step={0.05}
                   onBegin={pushUndoSnapshot}
@@ -1358,7 +1331,7 @@ export const InspectorPanel: React.FC = () => {
                   }, drag)}
                 />
                 {asset.separation_status === 'done' && (
-                  <AudioSlider
+                  <InspectorSlider
                     label="背景音量"
                     value={clip.audio.background_volume} max={2} step={0.05}
                     onBegin={pushUndoSnapshot}
@@ -1366,7 +1339,7 @@ export const InspectorPanel: React.FC = () => {
                   />
                 )}
                 {(['fade_in', 'fade_out'] as const).map(key => (
-                  <AudioSlider
+                  <InspectorSlider
                     key={key} label={key === 'fade_in' ? '淡入' : '淡出'}
                     value={clip.audio[key]} max={3} step={0.1} seconds
                     onBegin={pushUndoSnapshot}
@@ -1392,7 +1365,7 @@ export const InspectorPanel: React.FC = () => {
                     onChange={e => updateClipAudio(clip.id, { denoise_enabled: e.target.checked })} />
                 </label>
                 {clip.audio.denoise_enabled && (
-                  <AudioSlider
+                  <InspectorSlider
                     label="降噪强度"
                     value={clip.audio.denoise_strength ?? 0.6} min={0.1} max={1} step={0.05}
                     onBegin={pushUndoSnapshot}
@@ -1404,13 +1377,13 @@ export const InspectorPanel: React.FC = () => {
                   <input type="checkbox" checked={Boolean(clip.audio.voice_enhance)}
                     onChange={e => updateClipAudio(clip.id, { voice_enhance: e.target.checked })} />
                 </label>
-                <AudioSlider
+                <InspectorSlider
                   label="齿音抑制" value={clip.audio.deess_strength ?? 0} max={1} step={0.01}
                   onBegin={pushUndoSnapshot}
                   onChange={(deess_strength, drag) => updateClipAudio(clip.id, { deess_strength }, drag)}
                 />
-                <AudioSlider
-                  label="音高（半音）" value={clip.audio.pitch_semitones ?? 0} min={-12} max={12} step={1} semitones
+                <InspectorSlider
+                  label="音高" value={clip.audio.pitch_semitones ?? 0} min={-12} max={12} step={1} semitones
                   onBegin={pushUndoSnapshot}
                   onChange={(pitch_semitones, drag) => updateClipAudio(clip.id, { pitch_semitones }, drag)}
                 />
@@ -1447,7 +1420,7 @@ export const InspectorPanel: React.FC = () => {
 
               <InspectorSection title="声音衔接与响度">
                 {(['audio_lead_in', 'audio_trail_out'] as const).map(key => (
-                  <AudioSlider
+                  <InspectorSlider
                     key={key} label={key === 'audio_lead_in' ? '提前入声' : '延后出声'}
                     value={clip.audio[key] ?? 0} max={3} step={0.1} seconds
                     onBegin={pushUndoSnapshot}
@@ -1475,18 +1448,35 @@ export const InspectorPanel: React.FC = () => {
         {/* === TAB 2: SVIP PRO COLOR (SCOPES + LUT + 3-WAY WHEELS + FILTERS + HSL + TONE CURVE) === */}
         {inspectorTab === 'color' && clip && asset && (
           <div className="inspector-color">
-            {/* Live RGB Histogram & Luma Scope */}
-            <ColorScopesCanvas />
+            <InspectorSection title="基础调色" expanded action={
+              <button onClick={() => updateClipColor(clip.id, BASIC_COLOR)}
+                title="仅恢复基础调色的九项参数，保留 LUT、曲线和其他调色">
+                <RotateCcw size={13}/>重置本组
+              </button>
+            }>
+              {BASIC_SLIDERS.map(({ key, label, min, max, percent }) => {
+                const value = clip.color[key] ?? BASIC_COLOR[key]
+                return <InspectorSlider key={key} label={label} value={value} min={min} max={max} step={0.01}
+                  displayValue={Math.round(value * 100) + (percent ? '%' : '')}
+                  onBegin={pushUndoSnapshot}
+                  onChange={(v, dragging) => updateClipColor(clip.id, { [key]: v }, dragging)}/>
+              })}
+            </InspectorSection>
+
+            <InspectorSection title="专业示波器" remember="vlogcut.inspector.scopes.v1">
+              <div className="ip-scopes"><ColorScopesCanvas /></div>
+            </InspectorSection>
 
             {/* 3D LUT & HDR Tone Mapping */}
             <InspectorSection title="LUT 与 HDR" expanded action={
               <label className="flex items-center gap-1.5 cursor-pointer">
                 <span>启用 LUT</span>
-                <input type="checkbox" checked={clip.color.lut_enabled} onChange={e => updateClipColor(clip.id, { lut_enabled: e.target.checked })} />
+                <input type="checkbox" disabled={!clip.color.lut_id} checked={Boolean(clip.color.lut_id && clip.color.lut_enabled)}
+                  onChange={e => updateClipColor(clip.id, { lut_enabled: e.target.checked })} />
               </label>
             }>
               <select
-                value={clip.color.lut_id || ''}
+                aria-label="片段 LUT" value={clip.color.lut_id || ''}
                 onChange={(e) => updateClipColor(clip.id, { lut_id: e.target.value || null, lut_enabled: Boolean(e.target.value) })}
                 className="w-full bg-[#121316] border border-[#2E323C] rounded px-2 py-1.5 text-xs text-zinc-100 outline-none focus:border-[#5ce5cb]"
               >
@@ -1506,6 +1496,8 @@ export const InspectorPanel: React.FC = () => {
                   max={1}
                   step={0.02}
                   value={clip.color.lut_intensity}
+                  aria-label="LUT 强度"
+                  disabled={!clip.color.lut_id || !clip.color.lut_enabled}
                   onMouseDown={pushUndoSnapshot}
                   onChange={(e) => updateClipColor(clip.id, { lut_intensity: parseFloat(e.target.value) }, true)}
                   className="w-full"
@@ -1732,92 +1724,6 @@ export const InspectorPanel: React.FC = () => {
               </div>
             </InspectorSection>
 
-            {/* Pro Tone & Detail Sliders */}
-            <InspectorSection title="基础调色" expanded action={
-                <button
-                  onClick={() => {
-                    const idCurve = [
-                      { x: 0, y: 0 },
-                      { x: 0.33, y: 0.33 },
-                      { x: 0.67, y: 0.67 },
-                      { x: 1, y: 1 },
-                    ]
-                    updateClipColor(clip.id, {
-                      brightness: 0,
-                      contrast: 1,
-                      saturation: 1,
-                      temperature: 0,
-                      tint: 0,
-                      hdr_tone_map: 'none',
-                      highlights: 0,
-                      shadows: 0,
-                      sharpness: 0,
-                      vignette: 0,
-                      video_denoise: 0,
-                      filter_preset: 'none',
-                      enhance_quality: false,
-                      hsl: {},
-                      tone_curve: idCurve,
-                      tone_curve_r: idCurve,
-                      tone_curve_g: idCurve,
-                      tone_curve_b: idCurve,
-                      wheel_shadows_r: 0,
-                      wheel_shadows_g: 0,
-                      wheel_shadows_b: 0,
-                      wheel_shadows_y: 0,
-                      wheel_mids_r: 0,
-                      wheel_mids_g: 0,
-                      wheel_mids_b: 0,
-                      wheel_mids_y: 0,
-                      wheel_highs_r: 0,
-                      wheel_highs_g: 0,
-                      wheel_highs_b: 0,
-                      wheel_highs_y: 0,
-                      beauty_smooth: 0,
-                      beauty_whiten: 0,
-                      beauty_rosy: 0,
-                      relight_intensity: 0,
-                      relight_warmth: 0.15,
-                      relight_mode: 'portrait',
-                    })
-                  }}
-                  className="text-[11px] text-zinc-400 hover:text-zinc-100 flex items-center gap-1"
-                >
-                  <RotateCcw className="w-3 h-3" />
-                  <span>全部重置</span>
-                </button>
-            }>
-
-              {[
-                { key: 'brightness', label: '亮度', min: -0.4, max: 0.4, step: 0.01, val: clip.color.brightness, fmt: (v: number) => `${Math.round(v * 100)}` },
-                { key: 'contrast', label: '对比度', min: 0.5, max: 1.8, step: 0.02, val: clip.color.contrast, fmt: (v: number) => `${Math.round(v * 100)}%` },
-                { key: 'saturation', label: '饱和度', min: 0, max: 2, step: 0.02, val: clip.color.saturation, fmt: (v: number) => `${Math.round(v * 100)}%` },
-                { key: 'temperature', label: '色温 (冷/暖)', min: -1, max: 1, step: 0.02, val: clip.color.temperature, fmt: (v: number) => `${Math.round(v * 100)}` },
-                { key: 'tint', label: '色调 Tint (绿/品红)', min: -1, max: 1, step: 0.02, val: clip.color.tint ?? 0, fmt: (v: number) => `${Math.round(v * 100)}` },
-                { key: 'highlights', label: '高光恢复', min: -1, max: 1, step: 0.02, val: clip.color.highlights ?? 0, fmt: (v: number) => `${Math.round(v * 100)}` },
-                { key: 'shadows', label: '阴影提亮', min: -1, max: 1, step: 0.02, val: clip.color.shadows ?? 0, fmt: (v: number) => `${Math.round(v * 100)}` },
-                { key: 'sharpness', label: '清晰度锐化', min: 0, max: 1, step: 0.02, val: clip.color.sharpness ?? 0, fmt: (v: number) => `${Math.round(v * 100)}%` },
-                { key: 'vignette', label: '电影暗角', min: 0, max: 1, step: 0.02, val: clip.color.vignette ?? 0, fmt: (v: number) => `${Math.round(v * 100)}%` },
-              ].map((s) => (
-                <div key={s.key}>
-                  <div className="flex justify-between text-[10px] text-zinc-400 mb-0.5">
-                    <span>{s.label}</span>
-                    <span className="font-mono text-zinc-200">{s.fmt(s.val)}</span>
-                  </div>
-                  <input
-                    type="range"
-                    min={s.min}
-                    max={s.max}
-                    step={s.step}
-                    value={s.val}
-                    onMouseDown={pushUndoSnapshot}
-                    onChange={(e) => updateClipColor(clip.id, { [s.key]: parseFloat(e.target.value) }, true)}
-                    className="w-full"
-                  />
-                </div>
-              ))}
-            </InspectorSection>
-
             {/* Interactive Master + R/G/B Tone Curves (WebGL + 10-bit 3D LUT Export Synced) */}
             <ToneCurveEditor
               points={clip.color.tone_curve}
@@ -1828,6 +1734,9 @@ export const InspectorPanel: React.FC = () => {
                 updateClipToneCurveChannel(clip.id, ch, pts, skipHistory)
               }
             />
+
+            <SelectiveCurves key={clip.id} color={clip.color} snapshot={pushUndoSnapshot}
+              change={(patch, skip) => updateClipColor(clip.id, patch, skip)} />
 
             {/* SVIP 6-Channel HSL Selective Color Grading */}
             <InspectorSection title="HSL 分色">
@@ -1961,6 +1870,14 @@ export const InspectorPanel: React.FC = () => {
             >
               <Copy className="w-3.5 h-3.5" />
               <span>应用到全部同设备片段</span>
+            </button>
+            <button className="inspector-sync"
+              onClick={() => {
+                if (window.confirm('重置当前片段的全部调色？LUT、滤镜、基础调色、曲线、色轮、人像与降噪设置都会恢复。可按 Ctrl+Z 撤销。')) {
+                  updateClipColor(clip.id, neutralColor())
+                }
+              }}>
+              <RotateCcw size={14}/>重置全部调色
             </button>
           </div>
         )}
@@ -2434,7 +2351,7 @@ export const InspectorPanel: React.FC = () => {
                 </button>
               )
             }>
-              <div className="grid grid-cols-6 gap-1">
+              <div className="grid grid-cols-4 gap-1">
                 {(
                   [
                     { id: 'none', label: '无' },
@@ -2443,11 +2360,18 @@ export const InspectorPanel: React.FC = () => {
                     { id: 'rect', label: '矩形' },
                     { id: 'mirror', label: '镜面' },
                     { id: 'pen', label: '钢笔' },
+                    { id: 'text', label: '文字' },
                   ] as Array<{ id: MaskType; label: string }>
                 ).map((m) => (
                   <button
                     key={m.id}
                     onClick={() => {
+                      if (m.id === 'text' && curMask.type !== 'text') {
+                        setShowMaskGizmo(true)
+                        updateClipMask(clip.id, { type:'text', text:curMask.text || '旅行',
+                          feather:curMask.keyframes?.length ? curMask.feather : 0 })
+                        return
+                      }
                       if (m.id === 'pen') {
                         setShowMaskGizmo(true)
                         if (!curMask.points || curMask.points.length < 3) {
@@ -2467,6 +2391,22 @@ export const InspectorPanel: React.FC = () => {
                   </button>
                 ))}
               </div>
+              {curMask.type === 'text' && <div className="space-y-2 py-2 text-xs">
+                <textarea aria-label="文字蒙版内容" rows={2} maxLength={80} placeholder="输入 1 至 3 行文字"
+                  value={curMask.text ?? '旅行'} className="w-full rounded p-2 bg-[#101317] border border-[#30353f]"
+                  onChange={e => updateClipMask(clip.id, { text:e.target.value })} />
+                <div className="flex items-center justify-between gap-2">
+                  <select aria-label="文字蒙版字体" className="min-w-0 flex-1 rounded p-1.5 bg-[#101317]"
+                    value={curMask.text_font || 'Microsoft YaHei'} onChange={e => updateClipMask(clip.id, {text_font:e.target.value})}>
+                    {!localFonts.some(f => f.family === 'Microsoft YaHei') && <option value="Microsoft YaHei">微软雅黑</option>}
+                    {localFonts.map(f => <option key={f.family} value={f.family}>{f.label}</option>)}
+                  </select>
+                  <label><input type="checkbox" checked={curMask.text_bold ?? true}
+                    onChange={e => updateClipMask(clip.id, {text_bold:e.target.checked})} /> 粗体</label>
+                </div>
+                {(!(curMask.text ?? '旅行').trim() || (curMask.text ?? '').trim().split('\n').length > 3) &&
+                  <p className="text-amber-300">请输入 1 至 3 行可见文字。</p>}
+              </div>}
               {curMask.type !== 'none' && (
                 <div className="space-y-1.5 pt-1">
                   <div className="flex items-center justify-between gap-1.5">
@@ -3049,221 +2989,9 @@ export const InspectorPanel: React.FC = () => {
           </div>
         )}
 
-        {/* === TAB 4: SUBTITLE QUICK INSPECTOR === */}
         {inspectorTab === 'subtitle' && (
-          <div className="space-y-4">
-            {/* Direct Independent Subtitle Creation */}
-            <div className="flex gap-1.5">
-              <button
-                onClick={() => addStandaloneSubtitle()}
-                className="inspector-primary flex-1 flex items-center justify-center gap-1"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>添加字幕 (T)</span>
-              </button>
-              <button
-                onClick={() => addSubtitleTrack()}
-                className="px-2 py-1.5 rounded-md bg-[#22252D] hover:bg-[#303641] border border-[#303542] text-zinc-200 text-[11px] shrink-0 transition"
-                title="新增一条独立字幕轨道"
-              >
-                + 字幕轨
-              </button>
-            </div>
-
-            <div className="bg-[#1C1E24] rounded-lg p-2.5 border border-[#2A2D35] space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-zinc-200">
-                  {activeSubMapped ? `字幕编辑（独立轨 T${(activeSubMapped.track_index ?? 0) + 1}）` : '当前时间点字幕编辑'}
-                </span>
-                {activeSubRaw && (
-                  <div className="flex items-center gap-1">
-                    <button
-                      onClick={() => duplicateSubtitle(activeSubRaw.id)}
-                      className="p-1 rounded bg-[#252933] hover:bg-[#313644] text-zinc-300 hover:text-zinc-200"
-                      title="复制此条字幕"
-                    >
-                      <Copy className="w-3 h-3" />
-                    </button>
-                    <button
-                      onClick={() => deleteSubtitleOnly(activeSubRaw.id)}
-                      className="p-1 rounded bg-red-500/15 hover:bg-red-500/30 text-red-300"
-                      title="仅删除此条字幕（保留画面）"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              {activeSubRaw && activeSubMapped ? (
-                <>
-                  <textarea
-                    rows={3}
-                    value={activeSubRaw.text}
-                    onChange={(e) => updateSubtitleText(activeSubRaw.id, e.target.value)}
-                    placeholder="输入字幕内容..."
-                    className="w-full bg-[#121316] border border-[#2E323C] focus:border-[#5ce5cb] rounded p-2 text-xs text-zinc-100 outline-none"
-                  />
-                  <input
-                    value={activeSubRaw.secondary_text || ''}
-                    onChange={(e) => updateSubtitleSecondaryText(activeSubRaw.id, e.target.value)}
-                    placeholder="双语/第二行副字幕（可选）"
-                    className="w-full bg-[#121316] border border-[#2E323C] focus:border-[#5ce5cb] rounded px-2 py-1 text-[11px] text-zinc-200 outline-none"
-                  />
-
-                  {/* Independent Track Selector & Exact Timing Controls */}
-                  <div className="grid grid-cols-3 gap-1.5 pt-1 border-t border-[#262934] text-[10px]">
-                    <div>
-                      <label className="block text-zinc-400 mb-0.5">所属轨道</label>
-                      <select
-                        value={activeSubMapped.track_index ?? 0}
-                        onChange={(e) =>
-                          moveSubtitleOnTimeline(
-                            activeSubRaw.id,
-                            activeSubMapped.start,
-                            activeSubMapped.end,
-                            parseInt(e.target.value, 10),
-                          )
-                        }
-                        className="w-full bg-[#121316] border border-[#2E323C] rounded px-1.5 py-1 text-[11px] text-zinc-200"
-                      >
-                        {Array.from({ length: subTrackCount }, (_, i) => (
-                          <option key={i} value={i}>
-                            T{i + 1} 字幕
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-zinc-400 mb-0.5">开始 (秒)</label>
-                      <input
-                        type="number"
-                        step={0.1}
-                        min={0}
-                        value={Number(activeSubMapped.start.toFixed(2))}
-                        onChange={(e) => {
-                          const ns = Math.max(0, parseFloat(e.target.value) || 0)
-                          const dur = Math.max(0.2, activeSubMapped.end - activeSubMapped.start)
-                          moveSubtitleOnTimeline(activeSubRaw.id, ns, ns + dur)
-                        }}
-                        className="w-full bg-[#121316] border border-[#2E323C] rounded px-1.5 py-1 text-[11px] font-mono text-zinc-100"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-zinc-400 mb-0.5">时长 (秒)</label>
-                      <input
-                        type="number"
-                        step={0.1}
-                        min={0.2}
-                        value={Number(Math.max(0.2, activeSubMapped.end - activeSubMapped.start).toFixed(2))}
-                        onChange={(e) => {
-                          const dur = Math.max(0.2, parseFloat(e.target.value) || 0.2)
-                          moveSubtitleOnTimeline(activeSubRaw.id, activeSubMapped.start, activeSubMapped.start + dur)
-                        }}
-                        className="w-full bg-[#121316] border border-[#2E323C] rounded px-1.5 py-1 text-[11px] font-mono text-zinc-100"
-                      />
-                    </div>
-                  </div>
-
-                  {/* Per-Subtitle Individual Style Override */}
-                  <div className="pt-2 border-t border-[#262934] space-y-1.5 text-[10px]">
-                    <div className="flex items-center justify-between">
-                      <span className="text-zinc-200 font-medium">单独设置本条样式</span>
-                      {activeSubRaw.style_override && (
-                        <button
-                          onClick={() => updateSubtitleStyleOverride(activeSubRaw.id, null)}
-                          className="text-zinc-400 hover:text-zinc-100"
-                        >
-                          清除覆盖
-                        </button>
-                      )}
-                    </div>
-                    <div className="grid grid-cols-3 gap-1.5">
-                      <label className="flex items-center justify-between bg-[#121316] border border-[#2A2D35] rounded px-1.5 py-1">
-                        <span className="text-zinc-400">字色</span>
-                        <input
-                          type="color"
-                          value={activeSubRaw.style_override?.color || project.subtitle_style.color}
-                          onChange={(e) =>
-                            updateSubtitleStyleOverride(activeSubRaw.id, { color: e.target.value })
-                          }
-                          className="w-5 h-4 bg-transparent cursor-pointer"
-                        />
-                      </label>
-                      <div className="flex items-center justify-between bg-[#121316] border border-[#2A2D35] rounded px-1.5 py-1 gap-1">
-                        <span className="text-zinc-400">字号</span>
-                        <input
-                          type="number"
-                          min={16}
-                          max={96}
-                          value={activeSubRaw.style_override?.font_size ?? project.subtitle_style.font_size}
-                          onChange={(e) =>
-                            updateSubtitleStyleOverride(activeSubRaw.id, {
-                              font_size: Math.max(16, Math.min(96, parseInt(e.target.value, 10) || 40)),
-                            })
-                          }
-                          className="w-10 bg-transparent text-right font-mono text-zinc-100 outline-none"
-                        />
-                      </div>
-                      <div className="flex items-center justify-between bg-[#121316] border border-[#2A2D35] rounded px-1.5 py-1 gap-1">
-                        <span className="text-zinc-400">Y%</span>
-                        <input
-                          type="number"
-                          min={5}
-                          max={96}
-                          value={Math.round((activeSubRaw.style_override?.pos_y ?? project.subtitle_style.pos_y) * 100)}
-                          onChange={(e) =>
-                            updateSubtitleStyleOverride(activeSubRaw.id, {
-                              pos_y: Math.max(0.05, Math.min(0.96, (parseFloat(e.target.value) || 88) / 100)),
-                            })
-                          }
-                          className="w-10 bg-transparent text-right font-mono text-zinc-100 outline-none"
-                        />
-                      </div>
-                    </div>
-                  </div>
-                </>
-              ) : (
-                <div className="text-[11px] text-zinc-400 py-2 space-y-2">
-                  <div>此处没有字幕。双击字幕轨道即可添加。</div>
-                </div>
-              )}
-            </div>
-
-            <div className="space-y-2">
-              <div className="text-xs font-semibold text-zinc-200">快速样式切换</div>
-              <div className="grid grid-cols-2 gap-1.5">
-                {(
-                  [
-                    { id: 'classic', label: '经典白字黑边' },
-                    { id: 'box', label: '黑底半透明框' },
-                    { id: 'yellow', label: 'Vlog 黄字' },
-                    { id: 'minimal', label: '极简轻量' },
-                  ] as const
-                ).map((p) => (
-                  <button
-                    key={p.id}
-                    onClick={() => updateSubtitleStyle(applySubtitlePreset(p.id, project.subtitle_style))}
-                    className={`py-1.5 rounded text-xs border ${
-                      project.subtitle_style.preset === p.id
-                        ? 'inspector-picked'
-                        : 'bg-[#1C1E24] border-[#2A2D35] text-zinc-300'
-                    }`}
-                  >
-                    {p.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div>
-              <div className="flex justify-between text-[11px] text-zinc-400 mb-1">
-                <span>全局字号</span>
-                <span className="font-mono text-zinc-200">{project.subtitle_style.font_size}px</span>
-              </div>
-              <input type="range" min={24} max={72} value={project.subtitle_style.font_size} onChange={(e) => updateSubtitleStyle({ font_size: parseInt(e.target.value, 10) })} className="w-full" />
-            </div>
-          </div>
+          <SubtitleInspector key={line ? line.id + ':' + (line.track_index ?? 0) : 'default'}
+            project={project} line={line} mapped={mapSubtitlesToTimeline(project)} playhead={playhead}/>
         )}
       </div>
     </aside>

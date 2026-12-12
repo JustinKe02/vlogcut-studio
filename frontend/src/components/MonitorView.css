@@ -1,0 +1,57 @@
+.vc-view-menu {position:relative}
+.vc-view-card {position:absolute; z-index:60; right:-37px; top:35px; width:min(258px,92cqw); padding:9px; background:#1d2229; color:var(--vc-text); border:1px solid #383f49; border-radius:9px; box-shadow:0 14px 35px #0009}
+.vc-monitor-bar .vc-view-menu .vc-view-card button[role=menuitemcheckbox] {display:grid; grid-template-columns:17px 1fr auto; width:100%; margin:0; text-align:left}
+.vc-monitor-bar .vc-view-menu .vc-view-card button[role=menuitemcheckbox] span {display:inline}
+.vc-view-card button[aria-checked=true] svg {color:var(--vc-mint)}
+.vc-view-card kbd {font-size:11px; color:var(--vc-dim); background:none}
+.vc-view-card p {color:var(--vc-muted); font-size:11px; white-space:normal; padding:4px 7px}
+.vc-view-card output {width:39px; text-align:center; font-variant-numeric:tabular-nums}
+.vc-view-zoom,.vc-view-actions {display:flex; align-items:center; gap:3px; justify-content:space-between}
+.vc-view-menu .vc-view-zoom {border-bottom:1px solid var(--vc-line); padding-bottom:6px; margin-bottom:4px}
+.vc-view-menu .vc-view-actions {border-top:1px solid var(--vc-line); margin-top:4px; padding-top:4px}
+.vc-view-card button:disabled {opacity:.4}
+.vc-view {position:absolute; inset:0; --rule:0px}
+.vc-view[data-rulers=true] {--rule:17px}
+.vc-view-crop {position:absolute; inset:var(--rule) 0 0 var(--rule); display:flex; align-items:center; justify-content:center; overflow:hidden; container:picture / size}
+.vc-view-crop > .vc-picture {transform:translate(var(--vc-pan-x),var(--vc-pan-y)) scale(var(--vc-zoom))}
+.vc-view-crop[data-pan=true],.vc-view-crop[data-pan=true] * {cursor:grab!important}
+.vc-view[data-drag=pan] .vc-view-crop, .vc-view[data-drag=pan] .vc-view-crop * {cursor:grabbing!important}
+.vc-view-overlay {pointer-events:none; position:absolute; z-index:3; overflow:hidden}
+.vc-view-overlay > i {position:absolute; opacity:.72; outline:1px solid #0006}
+.vc-safe-picture {inset:5%; border:1px solid white}
+.vc-safe-title {inset:10%; border:1px dashed white}
+.vc-view-overlay .vc-thirds {inset:0; background:
+  linear-gradient(to right,transparent calc(100% - 1px),#ffffffbd 0) 0 0/33.3333% 100%,
+  linear-gradient(to bottom,transparent calc(100% - 1px),#ffffffbd 0) 0 0/100% 33.3333%;
+  filter:drop-shadow(0 0 1px #111)}
+.vc-guide {position:absolute; color:#2cecf1; touch-action:none}
+.vc-guide[data-edit=true] {pointer-events:auto}
+.vc-guide[data-edit=true]:hover {color:#ffe293}
+.vc-guide::after {content:""; position:absolute; background:currentColor; box-shadow:0 0 1px #000a}
+.vc-guide-x {top:0; bottom:0; width:9px; cursor:ew-resize; transform:translateX(-50%)}
+.vc-guide-x::after {top:0; left:4px; bottom:0; width:1px}
+.vc-guide-y {left:0; right:0; height:9px; cursor:ns-resize; transform:translateY(-50%)}
+.vc-guide-y::after {left:0; top:4px; right:0; height:1px}
+.vc-guide span {position:absolute; left:10px; top:10px; padding:2px 6px; background:#12171dbb; font-size:11px}
+.vc-ruler {position:absolute; background:#21262e; color:#a8b5c6; font:9px/10px Consolas,monospace; touch-action:none; overflow:hidden}
+.vc-ruler i {position:absolute; font-style:normal; transform:translateX(-50%); min-width:1px}
+.vc-ruler i::after {content:""; position:absolute; background:#8994a3}
+.vc-ruler i:empty::after {opacity:.5}
+.vc-ruler-x {left:var(--rule); right:0; top:0; height:var(--rule); cursor:ns-resize}
+.vc-ruler-x i {height:100%; padding-top:1px}
+.vc-ruler-x i:first-child {transform:none}
+.vc-ruler-x i:last-child {transform:translateX(-100%)}
+.vc-ruler-x i:first-child::after {left:0}
+.vc-ruler-x i:last-child::after {left:100%}
+.vc-ruler-x i::after {width:1px; bottom:0; left:50%; height:5px}
+.vc-ruler-y {top:var(--rule); bottom:0; left:0; width:var(--rule); cursor:ew-resize}
+.vc-ruler-y i {width:100%; transform:translateY(-50%); writing-mode:vertical-rl; text-align:center; padding-right:6px}
+.vc-ruler-y i::after {height:1px; right:0; top:50%; width:5px}
+@container monitor (max-width:715px) {
+  .vc-monitor-bar > div:last-child > button > span, .vc-monitor-bar .vc-view-menu > button > span {display:none}
+}
+@container monitor (max-width:455px) {
+  .vc-monitor-bar > div:last-child .vc-view-card {right:-26px}
+  .vc-monitor-bar .vc-monitor-tabs {gap:7px}
+  .vc-monitor-bar .vc-monitor-tabs button {font-size:11px}
+}

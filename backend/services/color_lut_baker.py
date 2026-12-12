@@ -156,9 +156,23 @@ def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
     return t * t * (3.0 - 2.0 * t)
 
 
-def _apply_hsl_6ch(rgb: np.ndarray, hsl_map: Dict) -> np.ndarray:
+def _selective_delta(values, points, circular):
+    if not points:
+        return 0.0
+    knots = {}
+    for point in sorted(points, key=lambda p: p.x):
+        knots.setdefault(point.x % 1.0 if circular else point.x, point.y * 2 - 1)
+    xs = np.array(sorted(knots))
+    ys = np.array([knots[x] for x in xs])
+    if circular:
+        xs = np.r_[xs[-1]-1, xs, xs[0]+1]
+        ys = np.r_[ys[-1], ys, ys[0]]
+    return np.interp(values, xs, ys).astype(np.float32)
+
+
+def _apply_hsl_6ch(rgb: np.ndarray, hsl_map: Dict, curves=None) -> np.ndarray:
     """Exact vectorized match of frontend webglLut.ts applyHsl() 6-channel selective HSL."""
-    if not hsl_map:
+    if not hsl_map and not curves:
         return rgb
     keys = ("red", "orange", "yellow", "green", "cyan", "blue")
     centers = (0.0, 30.0, 60.0, 120.0, 180.0, 235.0)
@@ -177,7 +191,7 @@ def _apply_hsl_6ch(rgb: np.ndarray, hsl_map: Dict) -> np.ndarray:
             if abs(dh) > 1e-3 or abs(ds) > 1e-3 or abs(dl) > 1e-3:
                 any_nonzero = True
             deltas.append((dh, ds, dl))
-    if not any_nonzero:
+    if not any_nonzero and not curves:
         return rgb
 
     r, g, b = rgb[:, 0], rgb[:, 1], rgb[:, 2]
@@ -216,6 +230,18 @@ def _apply_hsl_6ch(rgb: np.ndarray, hsl_map: Dict) -> np.ndarray:
     h_out = np.where(active, (h + dh_acc * 0.09) % 1.0, h)
     s_out = np.where(active, np.clip(s * (1.0 + ds_acc), 0.0, 1.0), s)
     l_out = np.where(active, np.clip(l + dl_acc * 0.24 * s_out, 0.0, 1.0), l)
+
+    if curves:
+        # Evaluate all five controls at the same post-HSL coordinates to keep
+        # handles stable when a different channel is edited. Red wraps at 360°.
+        hue = _selective_delta(h_out, curves.get("hue_hue"), True)
+        lum = _selective_delta(h_out, curves.get("hue_lum"), True)
+        sat = ((1 + _selective_delta(h_out, curves.get("hue_sat"), True))
+               * (1 + _selective_delta(l_out, curves.get("lum_sat"), False))
+               * (1 + _selective_delta(s_out, curves.get("sat_sat"), False)))
+        h_out = np.where(active, (h_out + .25 * hue) % 1.0, h_out)
+        l_out = np.where(active, np.clip(l_out + .4 * lum * s_out, 0, 1), l_out)
+        s_out = np.where(active, np.clip(s_out * sat, 0, 1), s_out)
 
     # HSL -> RGB
     q = np.where(l_out < 0.5, l_out * (1.0 + s_out), l_out + s_out - l_out * s_out)
@@ -259,6 +285,8 @@ def needs_baked_color_lut(color: ColorSettings) -> bool:
         pts = getattr(color, curve_attr, None) or []
         if len(pts) >= 2 and any(abs(p.x - p.y) > 0.005 for p in pts):
             return True
+    if any(abs(p.y - .5) > .0001 for pts in color.selective_curves.values() for p in pts):
+        return True
     if color.hsl:
         for ch in color.hsl.values():
             if abs(ch.hue) > 0.005 or abs(ch.sat) > 0.005 or abs(ch.lum) > 0.005:
@@ -380,8 +408,8 @@ def bake_color_settings_to_cube(color: ColorSettings, out_cube: Path, size: int 
     col = np.clip(col, 0.0, 1.0)
 
     # 6. 6-Channel Selective HSL
-    if color.hsl:
-        col = _apply_hsl_6ch(col, color.hsl)
+    if color.hsl or color.selective_curves:
+        col = _apply_hsl_6ch(col, color.hsl, color.selective_curves)
 
     # 7. 3-Way Color Wheels (RGB + Lift/Gamma/Gain luminance y)
     ws = np.array(

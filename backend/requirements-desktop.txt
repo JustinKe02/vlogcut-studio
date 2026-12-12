@@ -1,0 +1,14 @@
+# Core Windows editor, Python 3.11. No GPU runtime or AI weights required.
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+python-multipart>=0.0.12
+pydantic>=2.9.0
+numpy>=1.26.0
+scipy>=1.13.0
+soundfile>=0.12.1
+Pillow>=10.4.0
+opencv-contrib-python-headless>=4.13,<5
+av>=14.0.0
+librosa>=0.10.2
+pyJianYingDraft>=0.2.0
+comtypes>=1.4.0; sys_platform == "win32"

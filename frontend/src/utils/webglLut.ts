@@ -1,3 +1,4 @@
+import { buildCurveTable, CURVE_WIDTH, curveFields } from './curveTable'
 import type { ChromaKeySettings, ColorSettings, CropSettings, MaskSettings } from '../types'
 
 export interface ParsedCubeLut {
@@ -103,6 +104,7 @@ varying vec2 vUv;
 uniform sampler2D uVideoTex;
 uniform sampler2D uLutTex;
 uniform vec2 uTexelSize;
+uniform float uPixelSize;
 
 uniform float uUseLut;
 uniform float uLutSize;
@@ -153,13 +155,10 @@ uniform float uAlphaPacked;
 uniform float uRelightIntensity;
 uniform float uRelightWarmth;
 uniform float uRelightMode;
-// 4-point Master & RGB Tone Curves sampled at x = 0.0, 0.333, 0.667, 1.0
-uniform vec4 uToneCurve;
+uniform sampler2D uCurves;
 uniform float uHasToneCurve;
-uniform vec4 uToneCurveR;
-uniform vec4 uToneCurveG;
-uniform vec4 uToneCurveB;
 uniform float uHasRgbCurves;
+uniform float uSelective;
 // 3-Way Color Wheels (Shadows / Midtones / Highlights RGB + Lift/Gamma/Gain Y)
 uniform vec3 uWheelShadows;
 uniform vec3 uWheelMids;
@@ -170,14 +169,12 @@ uniform vec4 uCropRect;
 uniform float uSplitCompare;
 uniform float uSplitPos;
 
-float evalCurve4(vec4 c, float x) {
-  float cx = clamp(x, 0.0, 1.0);
-  if (cx < 0.3333) {
-    return mix(c.x, c.y, cx * 3.0);
-  } else if (cx < 0.6667) {
-    return mix(c.y, c.z, (cx - 0.3333) * 3.0);
-  }
-  return mix(c.z, c.w, (cx - 0.6667) * 3.0);
+vec4 curveRow(float inputValue, float row) {
+  float x = (clamp(inputValue, 0.0, 1.0) * ${CURVE_WIDTH - 1}.0 + 0.5) / ${CURVE_WIDTH}.0;
+  return texture2D(uCurves, vec2(x, (row + 0.5)/3.0));
+}
+vec4 curveDelta(float value, float row) {
+  return (curveRow(value, row) * 255.0 - 128.0) / 127.0;
 }
 
 vec3 applyHdrToneMap(vec3 rgb) {
@@ -313,6 +310,13 @@ vec3 applyHsl(vec3 rgb) {
   hsl.x = fract(hsl.x + delta.x * 0.09);
   hsl.y = clamp(hsl.y * (1.0 + delta.y), 0.0, 1.0);
   hsl.z = clamp(hsl.z + delta.z * 0.24 * hsl.y, 0.0, 1.0);
+  if (uSelective > 0.5) {
+    vec3 d = curveDelta(hsl.x, 1.0).rgb;
+    float gain = (1.0 + d.g) * (1.0 + curveDelta(hsl.z, 1.0).a) * (1.0 + curveDelta(hsl.y, 2.0).r);
+    hsl.x = fract(hsl.x + 0.25 * d.r);
+    hsl.z = clamp(hsl.z + 0.4 * d.b * hsl.y, 0.0, 1.0);
+    hsl.y = clamp(hsl.y * gain, 0.0, 1.0);
+  }
   return hsl2rgb(hsl);
 }
 
@@ -346,7 +350,12 @@ float computeMaskAlpha(vec2 uv) {
 }
 
 void main() {
-  vec2 sUv = mapSampleUv(vUv);
+  vec2 sampled = vUv;
+  if (uPixelSize > 0.0) {
+    vec2 cell = uPixelSize / uMaskAspect;
+    sampled = min(vec2(1.0), (floor(vUv / cell) + 0.5) * cell);
+  }
+  vec2 sUv = mapSampleUv(sampled);
   vec2 stepUv = uAlphaPacked > 0.5 ? vec2(uTexelSize.x, uTexelSize.y * 0.5) : uTexelSize;
   vec4 tex = texture2D(uVideoTex, sUv);
   vec3 orig = tex.rgb;
@@ -444,10 +453,10 @@ void main() {
 
   // Interactive Master & Per-Channel RGB Tone Curves
   if (uHasToneCurve > 0.5) {
-    col = vec3(evalCurve4(uToneCurve, col.r), evalCurve4(uToneCurve, col.g), evalCurve4(uToneCurve, col.b));
+    col = vec3(curveRow(col.r, 0.0).r, curveRow(col.g, 0.0).r, curveRow(col.b, 0.0).r);
   }
   if (uHasRgbCurves > 0.5) {
-    col = vec3(evalCurve4(uToneCurveR, col.r), evalCurve4(uToneCurveG, col.g), evalCurve4(uToneCurveB, col.b));
+    col = vec3(curveRow(col.r, 0.0).g, curveRow(col.g, 0.0).b, curveRow(col.b, 0.0).a);
   }
 
   // Brightness / Contrast / Saturation / Temperature / Tint
@@ -550,7 +559,7 @@ void main() {
   // Alpha from Packed AI Matting + Mask + Chroma Key
   float alpha = computeMaskAlpha(vUv);
   if (uAlphaPacked > 0.5) {
-    float packedA = texture2D(uVideoTex, mapAlphaUv(vUv)).r;
+    float packedA = texture2D(uVideoTex, mapAlphaUv(sampled)).r;
     alpha *= smoothstep(0.02, 0.98, packedA);
   }
   if (uChromaEnabled > 0.5 && uAlphaPacked < 0.5) {
@@ -613,6 +622,8 @@ export class WebGLLutRenderer {
   private program: WebGLProgram | null = null
   private videoTex: WebGLTexture | null = null
   private lutTex: WebGLTexture | null = null
+  private curveTex: WebGLTexture | null = null
+  private curveKey = ''
   private lutSize = 0
   private lutDomainMin: [number, number, number] = [0, 0, 0]
   private lutDomainMax: [number, number, number] = [1, 1, 1]
@@ -677,12 +688,14 @@ export class WebGLLutRenderer {
     gl.vertexAttribPointer(aUv, 2, gl.FLOAT, false, 16, 8)
 
     this.videoTex = this.createTex(gl)
+    this.curveTex = this.createTex(gl)
     this.lutTex = this.createTex(gl)
+    gl.activeTexture(gl.TEXTURE1)
     gl.bindTexture(gl.TEXTURE_2D, this.lutTex)
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]))
 
     const uNames = [
-      'uVideoTex', 'uLutTex', 'uTexelSize',
+      'uVideoTex', 'uLutTex', 'uTexelSize', 'uPixelSize',
       'uUseLut', 'uLutSize', 'uLutIntensity', 'uLutDomainMin', 'uLutDomainMax', 'uHdrToneMap',
       'uBrightness', 'uContrast', 'uSaturation', 'uTemperature', 'uTint',
       'uHighlights', 'uShadows', 'uSharpness', 'uVignette', 'uFilterPreset',
@@ -691,7 +704,7 @@ export class WebGLLutRenderer {
       'uChromaEnabled', 'uChromaColor', 'uChromaSim', 'uChromaSmooth',
       'uBeautySmooth', 'uBeautyWhiten', 'uBeautyRosy', 'uAlphaPacked',
       'uRelightIntensity', 'uRelightWarmth', 'uRelightMode',
-      'uToneCurve', 'uHasToneCurve', 'uToneCurveR', 'uToneCurveG', 'uToneCurveB', 'uHasRgbCurves',
+      'uCurves', 'uSelective', 'uHasToneCurve', 'uHasRgbCurves',
       'uWheelShadows', 'uWheelMids', 'uWheelHighs', 'uCropRect',
       'uSplitCompare', 'uSplitPos',
     ]
@@ -700,6 +713,7 @@ export class WebGLLutRenderer {
     }
     gl.uniform1i(this.uniforms.uVideoTex, 0)
     gl.uniform1i(this.uniforms.uLutTex, 1)
+    gl.uniform1i(this.uniforms.uCurves, 2)
   }
 
   private createTex(gl: WebGLRenderingContext): WebGLTexture | null {
@@ -741,6 +755,7 @@ export class WebGLLutRenderer {
     chromaKey?: ChromaKeySettings,
     alphaPacked = false,
     crop?: CropSettings,
+    pixelSize = 0,
   ) {
     const gl = this.gl
     if (!gl || !this.program || !this.videoTex) return
@@ -786,6 +801,7 @@ export class WebGLLutRenderer {
 
     const useLut = !globalLutBypass && color.lut_enabled && this.lutSize > 1 ? 1.0 : 0.0
     const hdrMode = color.hdr_tone_map === 'hlg_to_709' ? 1.0 : color.hdr_tone_map === 'pq_to_709' ? 2.0 : 0.0
+    gl.uniform1f(this.uniforms.uPixelSize, pixelSize)
     gl.uniform2f(this.uniforms.uTexelSize, 1.0 / vw, 1.0 / fullVh)
     gl.uniform4f(this.uniforms.uCropRect, cropL, cropT, cropR, cropB)
     gl.uniform1f(this.uniforms.uUseLut, useLut)
@@ -837,51 +853,17 @@ export class WebGLLutRenderer {
     gl.uniform1f(this.uniforms.uRelightWarmth, color.relight_warmth ?? 0.15)
     gl.uniform1f(this.uniforms.uRelightMode, rlMode)
 
-    const sampleCurve4 = (pts: Array<{ x: number; y: number }> | undefined): [number, number, number, number] => {
-      if (!pts || pts.length < 2) return [0, 0.3333, 0.6667, 1]
-      const sorted = [...pts].sort((a, b) => a.x - b.x)
-      const at = (ux: number) => {
-        if (ux <= sorted[0].x) return sorted[0].y
-        if (ux >= sorted[sorted.length - 1].x) return sorted[sorted.length - 1].y
-        for (let i = 0; i < sorted.length - 1; i++) {
-          if (ux >= sorted[i].x && ux <= sorted[i + 1].x) {
-            const t = (ux - sorted[i].x) / Math.max(1e-4, sorted[i + 1].x - sorted[i].x)
-            return sorted[i].y + (sorted[i + 1].y - sorted[i].y) * t
-          }
-        }
-        return ux
-      }
-      return [at(0), at(0.3333), at(0.6667), at(1)]
+    const fields = curveFields(color)
+    const curveKey = JSON.stringify(fields)
+    if (this.curveKey !== curveKey) {
+      gl.activeTexture(gl.TEXTURE2)
+      gl.bindTexture(gl.TEXTURE_2D, this.curveTex)
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, CURVE_WIDTH, 3, 0, gl.RGBA, gl.UNSIGNED_BYTE, buildCurveTable(fields))
+      this.curveKey = curveKey
     }
-
-    const tc = color.tone_curve
-    if (tc && tc.length >= 2) {
-      const [c0, c1, c2, c3] = sampleCurve4(tc)
-      gl.uniform4f(this.uniforms.uToneCurve, c0, c1, c2, c3)
-      gl.uniform1f(this.uniforms.uHasToneCurve, 1.0)
-    } else {
-      gl.uniform4f(this.uniforms.uToneCurve, 0, 0.3333, 0.6667, 1)
-      gl.uniform1f(this.uniforms.uHasToneCurve, 0.0)
-    }
-
-    const hasRgb =
-      (color.tone_curve_r && color.tone_curve_r.length >= 2) ||
-      (color.tone_curve_g && color.tone_curve_g.length >= 2) ||
-      (color.tone_curve_b && color.tone_curve_b.length >= 2)
-    if (hasRgb) {
-      const [r0, r1, r2, r3] = sampleCurve4(color.tone_curve_r)
-      const [g0, g1, g2, g3] = sampleCurve4(color.tone_curve_g)
-      const [b0, b1, b2, b3] = sampleCurve4(color.tone_curve_b)
-      gl.uniform4f(this.uniforms.uToneCurveR, r0, r1, r2, r3)
-      gl.uniform4f(this.uniforms.uToneCurveG, g0, g1, g2, g3)
-      gl.uniform4f(this.uniforms.uToneCurveB, b0, b1, b2, b3)
-      gl.uniform1f(this.uniforms.uHasRgbCurves, 1.0)
-    } else {
-      gl.uniform4f(this.uniforms.uToneCurveR, 0, 0.3333, 0.6667, 1)
-      gl.uniform4f(this.uniforms.uToneCurveG, 0, 0.3333, 0.6667, 1)
-      gl.uniform4f(this.uniforms.uToneCurveB, 0, 0.3333, 0.6667, 1)
-      gl.uniform1f(this.uniforms.uHasRgbCurves, 0.0)
-    }
+    gl.uniform1f(this.uniforms.uHasToneCurve, (fields[0]?.length ?? 0) >= 2 ? 1 : 0)
+    gl.uniform1f(this.uniforms.uHasRgbCurves, fields.slice(1,4).some(p => p && p.length >= 2) ? 1 : 0)
+    gl.uniform1f(this.uniforms.uSelective, fields.slice(4).some(p => p?.length) ? 1 : 0)
 
     const wsy = color.wheel_shadows_y ?? 0
     const wmy = color.wheel_mids_y ?? 0
@@ -909,6 +891,7 @@ export class WebGLLutRenderer {
     gl.uniform1f(this.uniforms.uSplitPos, splitPos)
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+    if (canvas.isConnected && canvas.parentElement) canvas.dispatchEvent(new Event('vc-picture-frame',{bubbles:true}))
   }
 
   clear() {
@@ -922,6 +905,7 @@ export class WebGLLutRenderer {
     if (!this.gl) return
     if (this.videoTex) this.gl.deleteTexture(this.videoTex)
     if (this.lutTex) this.gl.deleteTexture(this.lutTex)
+    if (this.curveTex) this.gl.deleteTexture(this.curveTex)
     if (this.program) this.gl.deleteProgram(this.program)
   }
 }

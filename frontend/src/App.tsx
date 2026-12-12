@@ -1,11 +1,9 @@
-import { EditingWorkspace } from './components/EditingWorkspace'
-import React, { useEffect } from 'react'
+import React, { lazy, Suspense, useEffect } from 'react'
 import { AudioMixerDrawer } from './components/AudioMixerDrawer'
 import { CacheAndOfflineModal } from './components/CacheAndOfflineModal'
 import { CoverMakerModal } from './components/CoverMakerModal'
 import { CropModal } from './components/CropModal'
-import { ExportModal } from './components/ExportModal'
-import { MediaInspectionWorkspace } from './components/MediaInspection/MediaInspectionWorkspace'
+import { StartupScreen } from './components/StartupScreen'
 import { PasteAttributesModal } from './components/PasteAttributesModal'
 import { ProjectModal } from './components/ProjectModal'
 import { ShortcutsModal } from './components/ShortcutsModal'
@@ -13,21 +11,45 @@ import { TopBar } from './components/TopBar'
 import { ProjectCloseGuard } from './components/ProjectCloseGuard'
 import { saveCurrentProject, useEditorStore } from './store/editorStore'
 import { useInspectionStore } from './store/inspectionStore'
+import { useWorkspace } from './store/workspaceStore'
 import type { AgentSyncEvent, TaskInfo } from './types'
 import { getTasksWsUrl } from './utils/nativeBridge'
 import { handleEditorShortcut } from './utils/editorShortcuts'
 
+const EditingWorkspace = lazy(() => import('./components/EditingWorkspace').then(m => ({ default: m.EditingWorkspace })))
+const MediaInspectionWorkspace = lazy(() => import('./components/MediaInspection/MediaInspectionWorkspace')
+  .then(m => ({ default: m.MediaInspectionWorkspace })))
+const ExportModal = lazy(() => import('./components/ExportModal').then(m => ({ default: m.ExportModal })))
+
 export function App() {
   const bootstrap = useEditorStore((s) => s.bootstrap)
+  const ready = useEditorStore(s => s.startup === 'ready')
+  useEffect(() => { void bootstrap() }, [bootstrap])
+  const density = useWorkspace(s => s.density)
+  return <div className="studio-app h-screen w-screen overflow-hidden flex flex-col" data-density={density}
+    onDragOver={e => { if (e.dataTransfer.types.includes('Files')) e.preventDefault() }}
+    onDrop={e => {
+      if (e.defaultPrevented || !e.dataTransfer.types.includes('Files')) return
+      e.preventDefault()
+      useEditorStore.getState().showToast('请在素材库点击“导入素材”，也可以粘贴本机路径。', 'info')
+    }}>
+    <ProjectCloseGuard />
+    {ready ? <Editor /> : <StartupScreen />}
+  </div>
+}
+
+function Editor() {
   const pushTaskUpdate = useEditorStore((s) => s.pushTaskUpdate)
   const handleAgentSyncEvent = useEditorStore((s) => s.handleAgentSyncEvent)
   const toast = useEditorStore((s) => s.toast)
+  const canUndoToast = useEditorStore(s => !!s.toast?.undoTarget && s.toast.undoTarget === s.past[s.past.length-1])
   const projectId = useEditorStore((s) => s.project?.id ?? null)
   const workspaceMode = useInspectionStore((s) => s.workspaceMode)
 
-  useEffect(() => {
-    bootstrap()
-  }, [bootstrap])
+  // Load the exporter on demand and retain its settings across openings.
+  const exporting = useEditorStore(s => s.exportModalOpen)
+  const [exportLoaded, setExportLoaded] = React.useState(false)
+  useEffect(() => { if (exporting) setExportLoaded(true) }, [exporting])
 
   // Clear stale inspection cache when switching to a different project
   useEffect(() => {
@@ -110,7 +132,10 @@ export function App() {
     const onKeyDown = (event: KeyboardEvent) => {
       handleEditorShortcut(event, useEditorStore.getState(), {
         inspecting: useInspectionStore.getState().workspaceMode === 'inspect',
-        importMedia: () => importButton.current?.click(),
+        importMedia: () => {
+          useWorkspace.getState().setPanels({hideLibrary:false})
+          importButton.current?.click()
+        },
         viewportWidth: () => document.querySelector('.tl-scroll')?.clientWidth || 960,
         save: saveCurrentProject,
       })
@@ -120,26 +145,15 @@ export function App() {
   }, [])
 
   return (
-    <div className="studio-app h-screen w-screen overflow-hidden flex flex-col"
-      onDragOver={e => { if (e.dataTransfer.types.includes('Files')) e.preventDefault() }}
-      onDrop={e => {
-        // Keep external files from navigating away from a working project in WebView2.
-        if (e.defaultPrevented || !e.dataTransfer.types.includes('Files')) return
-        e.preventDefault()
-        useEditorStore.getState().showToast('请在素材库点击“导入素材”，也可以粘贴本机路径。', 'info')
-      }}>
-      <ProjectCloseGuard />
+    <>
       <TopBar />
-
-      {workspaceMode === 'inspect' ? (
-        <MediaInspectionWorkspace />
-      ) : (
-        <EditingWorkspace importButton={importButton} />
-      )}
+      <Suspense fallback={<StartupScreen />}>
+        {workspaceMode === 'inspect' ? <MediaInspectionWorkspace /> : <EditingWorkspace importButton={importButton} />}
+      </Suspense>
 
       {/* Modals & Floating Drawers */}
       <AudioMixerDrawer />
-      <ExportModal />
+      {(exporting || exportLoaded) && <Suspense fallback={null}><ExportModal /></Suspense>}
       <ProjectModal />
       <ShortcutsModal />
       <CacheAndOfflineModal />
@@ -148,7 +162,7 @@ export function App() {
       <PasteAttributesModal />
 
       {/* Floating Toast */}
-      {toast && (
+      {toast && (!toast.undoTarget || canUndoToast) && (
         <div
           role="status" className={`studio-toast fixed bottom-6 right-6 z-50 px-3.5 py-2 rounded-lg shadow-xl border text-xs font-medium transition ${
             toast.type === 'error'
@@ -159,9 +173,13 @@ export function App() {
           }`}
         >
           {toast.text}
+          {canUndoToast && <button className="vc-toast-undo" title="撤销刚才的操作 (Ctrl+Z)" onClick={()=>{
+            const state = useEditorStore.getState()
+            if (toast.undoTarget && toast.undoTarget === state.past[state.past.length-1]) state.undo()
+          }}>撤销 <kbd>Ctrl+Z</kbd></button>}
         </div>
       )}
-    </div>
+    </>
   )
 }
 

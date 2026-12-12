@@ -52,6 +52,8 @@ import type {
   WaveformData,
 } from '../types'
 import { resolveApiUrl } from '../utils/nativeBridge'
+import type { CaptionFiles, CaptionOptions } from '../utils/captionFiles'
+import type { ExportOptions } from '../utils/exportSettings'
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(resolveApiUrl(url), init)
@@ -82,8 +84,13 @@ export const api = {
     req<import('../utils/cameraCuts').CameraAlignment>(`/api/projects/${id}/sound/sync`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ master_id, secondary_id }),
     }),
-  getSystemInfo: () => req<SystemInfo>('/api/system/info'),
-  listFonts: () => req<{ fonts: LocalFontInfo[] }>('/api/system/fonts'),
+  getSystemInfo: () => req<SystemInfo>('/api/system/info', { signal: AbortSignal.timeout(60000) }),
+  listFonts: () => req<{ fonts: LocalFontInfo[] }>('/api/system/fonts', { signal: AbortSignal.timeout(30000) }),
+  textMask: (text: string, text_font: string, text_bold: boolean) =>
+    req<{ png: string; width: number; height: number }>('/api/system/text-mask', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'text', text, text_font, text_bold }),
+    }),
   getVramStatus: () => req<VramStatus>('/api/system/vram'),
   unloadVram: () =>
     req<{ ok: boolean; unloaded: string[]; vram: VramStatus }>('/api/system/vram/unload', {
@@ -91,10 +98,11 @@ export const api = {
     }),
 
   // Projects
-  listProjects: () => req<ProjectSummary[]>('/api/projects'),
+  listProjects: () => req<ProjectSummary[]>('/api/projects', { signal: AbortSignal.timeout(30000) }),
   createProject: (name: string, aspect_ratio: AspectRatio = '16:9') =>
     req<ProjectState>('/api/projects', {
       method: 'POST',
+      signal: AbortSignal.timeout(30000),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name, aspect_ratio }),
     }),
@@ -112,7 +120,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ filename: filename || null }),
     }),
-  getProject: (id: string) => req<ProjectState>(`/api/projects/${id}`),
+  getProject: (id: string) => req<ProjectState>(`/api/projects/${id}`, { signal: AbortSignal.timeout(60000) }),
   recoverCopy: (project: ProjectState) =>
     req<ProjectState>(`/api/projects/${project.id}/recover-copy`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(project),
@@ -272,7 +280,7 @@ export const api = {
     }),
 
   // LUTs
-  listLuts: () => req<LutPreset[]>('/api/luts'),
+  listLuts: () => req<LutPreset[]>('/api/luts', { signal: AbortSignal.timeout(30000) }),
   uploadLut: async (file: File) => {
     const fd = new FormData()
     fd.append('file', file)
@@ -295,7 +303,7 @@ export const api = {
     }),
 
   // SVIP AI: Neural TTS, Bilingual Translation & Video Stabilization
-  listTtsVoices: () => req<TtsVoice[]>('/api/tts/voices'),
+  listTtsVoices: () => req<TtsVoice[]>('/api/tts/voices', { signal: AbortSignal.timeout(30000) }),
   generateTts: (
     projectId: string,
     opts: { text: string; voice: string; rate: string; timeline_start: number; name?: string },
@@ -416,7 +424,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(opts),
     }),
-  getPresets: () => req<UserPresets>('/api/presets'),
+  getPresets: () => req<UserPresets>('/api/presets', { signal: AbortSignal.timeout(30000) }),
   updateGlossary: (terms: string[], replacements: Array<{ wrong: string; right: string }>) =>
     req<UserPresets>('/api/presets/glossary', {
       method: 'POST',
@@ -445,6 +453,10 @@ export const api = {
     req<UserPresets>(`/api/presets/${kind}/${presetId}`, { method: 'DELETE' }),
   restoreProjectBackup: (projectId: string) =>
     req<{ project: ProjectState }>(`/api/projects/${projectId}/restore-backup`, { method: 'POST' }),
+  exportCaptions: (projectId: string, options: CaptionOptions) =>
+    req<CaptionFiles>(`/api/projects/${projectId}/export/captions`, {
+      method: 'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(options),
+    }),
   exportSrtOnly: (projectId: string, language: 'display' | 'primary' | 'secondary' | 'both' = 'display', includeHidden = false) =>
     req<{ srt_path: string; srt_url: string; count: number; missing_translations: number }>(`/api/projects/${projectId}/export/srt?language=${language}&include_hidden=${includeHidden}`, {
       method: 'POST',
@@ -500,7 +512,7 @@ export const api = {
     req<TaskInfo>(`/api/tasks/${taskId}/cancel`, { method: 'POST' }),
 
   // Built-in Offline SFX, Beat Detection & Sticker Upload
-  listSfx: () => req<{ items: SfxItem[] }>('/api/sfx'),
+  listSfx: () => req<{ items: SfxItem[] }>('/api/sfx', { signal: AbortSignal.timeout(30000) }),
   listMusic: () => req<import('../types').MusicItem[]>('/api/music'),
   importMusic: (file: File) => {
     const body = new FormData()
@@ -533,32 +545,15 @@ export const api = {
     )
   },
 
-  preflight: (project: ProjectState, options: Record<string, unknown>) =>
-    req<{ duration: number; aspect: string; tracks: string[]; free_gb: number | null; estimated_bytes: number; temp_bytes: number; warnings: string[]; errors: string[] }>(
+  preflight: (project: ProjectState, options: ExportOptions) =>
+    req<{ duration: number; aspect: string; dimensions?: string; video_codec?: string; format?: string; tracks: string[]; free_gb: number | null; estimated_bytes: number; temp_bytes: number; warnings: string[]; errors: string[] }>(
       `/api/projects/${project.id}/export/preflight`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ project, options }),
       }),
   // Export
   exportMp4: (
     projectId: string,
-    opts: {
-      filename?: string
-      output_dir?: string | null
-      resolution: '1080p' | '4k' | '720p'
-      fps?: 24 | 30 | 60
-      quality?: 'high' | 'medium' | 'low'
-      bit_depth: 8 | 10
-      codec?: 'auto' | 'h264' | 'hevc' | 'prores'
-      audio_bitrate?: '128k' | '192k' | '256k' | '320k'
-      custom_crf?: number | null
-      sequence_id?: string | null
-      burn_subtitles: boolean
-      export_srt: boolean
-      use_hw_accel: boolean
-      export_format?: 'mp4' | 'mp3' | 'wav' | 'gif'
-      range_start?: number | null
-      range_end?: number | null
-    },
+    opts: ExportOptions,
   ) =>
     req<TaskInfo>(`/api/projects/${projectId}/export/mp4`, {
       method: 'POST',
@@ -569,20 +564,7 @@ export const api = {
   exportBatchSequences: (
     projectId: string,
     sequenceIds: string[],
-    exportOpts: {
-      filename?: string
-      output_dir?: string | null
-      resolution: '1080p' | '4k' | '720p'
-      fps?: 24 | 30 | 60
-      quality?: 'high' | 'medium' | 'low'
-      bit_depth: 8 | 10
-      codec?: 'auto' | 'h264' | 'hevc' | 'prores'
-      audio_bitrate?: '128k' | '192k' | '256k' | '320k'
-      burn_subtitles: boolean
-      export_srt: boolean
-      use_hw_accel: boolean
-      export_format?: 'mp4' | 'mp3' | 'wav' | 'gif'
-    },
+    exportOpts: ExportOptions,
   ) =>
     req<TaskInfo>(`/api/projects/${projectId}/export/batch-sequences`, {
       method: 'POST',
@@ -665,7 +647,7 @@ export const api = {
     }),
 
   listTasks: (projectId?: string) =>
-    req<TaskInfo[]>(projectId ? `/api/tasks?project_id=${projectId}` : '/api/tasks'),
+    req<TaskInfo[]>(projectId ? `/api/tasks?project_id=${projectId}` : '/api/tasks', { signal: AbortSignal.timeout(30000) }),
   activeTasks: () =>
     req<Pick<TaskInfo, 'id' | 'title' | 'kind' | 'status' | 'project_id'>[]>('/api/tasks?active_only=true', {
       signal: AbortSignal.timeout(5000),

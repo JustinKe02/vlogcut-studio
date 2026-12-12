@@ -6,6 +6,7 @@ export interface Lyric {
   start: number | null
   end: number | null
   terms: string
+  stamps?: {word:string; offset:number}[]
   origin: 'LRC' | '手动' | '匹配' | '待校时'
 }
 
@@ -26,10 +27,29 @@ export function parseLyrics(text: string): Lyric[] {
       line = line.slice(tag[0].length).trim()
     }
     if (/^\[\d+:/.test(line)) throw new Error('时间标签格式有误，请检查 ' + line.slice(0, 30))
-    // Enhanced LRC inline word stamps do not belong in the displayed text.
-    if (starts.length) line = line.replace(/<\d{1,4}:\d{1,2}(?:[.:]\d{1,3})?>/g, '').trim()
+    // Store Enhanced LRC offsets relative to the first line tag. Repeated
+    // chorus tags and manual shifts then preserve the same word rhythm.
+    const tags = starts.length ? Array.from(line.matchAll(/<(\d{1,4}):([0-5]?\d)(?:[.:](\d{1,3}))?>/g)) : []
+    const stamps: NonNullable<Lyric['stamps']> = []
+    let endOffset: number | undefined
+    if (tags.length) {
+      const prefix = line.slice(0,tags[0].index)
+      if (prefix.trim()) stamps.push({word:prefix,offset:0})
+      let previous = 0
+      for (let j=0;j<tags.length;j++) {
+        const tag = tags[j]
+        const at = round(+tag[1]*60 + +tag[2] + Number('0.'+(tag[3]||0)) + offset - starts[0])
+        if (at < previous) throw new Error('逐词时间应按先后排列，请检查 ' + raw.slice(0,28))
+        previous = at
+        const word = line.slice(tag.index!+tag[0].length,tags[j+1]?.index)
+        if (word) stamps.push({word,offset:at})
+        else if (j === tags.length-1) endOffset = at
+      }
+      line = stamps.map(s=>s.word).join('').trim()
+    }
     if (!starts.length) lines.push({ text: line, start: null, end: null, terms: '', origin: '待校时' })
-    for (const start of starts) lines.push({ text: line, start, end: null, terms: '', origin: 'LRC' })
+    for (const start of starts) lines.push({ text:line, start, end:endOffset==null?null:round(start+endOffset),
+      stamps:stamps.length ? stamps : undefined, terms:'', origin:'LRC' })
     if (lines.length > 1500) throw new Error('单次最多导入 1500 句，请分段导入。')
   }
   if (lines.every(l => l.start !== null)) lines.sort((a, b) => a.start! - b.start!)
@@ -115,8 +135,8 @@ export function lyricEnd(lines: Lyric[], i: number, duration: number) {
   return round(duration > line.start ? Math.min(end, duration) : end)
 }
 
-/** LRC time is relative to the original song. Project a single pass onto the cut. */
-export function lyricsForMusic(lines: Lyric[], music: BgmClip): Lyric[] {
+/** LRC time is relative to the source. Trim, retime and repeat only the audible section. */
+export function lyricsForMusic(lines: Lyric[], music: BgmClip, timelineEnd = 0): Lyric[] {
   const speed = music.speed || 1
   const from = music.source_start || 0
   const to = music.source_end > from ? music.source_end : music.duration
@@ -126,10 +146,24 @@ export function lyricsForMusic(lines: Lyric[], music: BgmClip): Lyric[] {
     const s = Math.max(from, line.start!)
     const e = Math.min(to, lyricEnd(lines, i, music.duration)!)
     if (e - s < speed * 0.08) return []
-    return [{ ...line, start: time(s), end: time(e) }]
+    const stamps = line.stamps?.map(stamp => ({...stamp,
+      offset: Math.max(0,round((Math.min(line.start!+stamp.offset,e)-s)/speed))}))
+    return [{ ...line, start: time(s), end: time(e), stamps }]
   })
   if (!result.length) throw new Error('当前音乐剪辑区间没有对应的歌词。')
-  return result
+  const period=(to-from)/speed
+  if (!music.loop || period<=0 || timelineEnd <= music.timeline_start+period) return result
+  const all = [...result]
+  for (let pass=1;music.timeline_start+pass*period < timelineEnd-.079;pass++) {
+    for (const row of result) {
+      const start = round(row.start+pass*period)
+      const end = Math.min(round(timelineEnd), round(row.end+pass*period))
+      if (end-start < .08-1e-6) continue
+      if (all.length >= 1500) throw new Error('循环后的歌词超过 1500 句，请分段校时。')
+      all.push({...row,start,end,stamps:row.stamps?.map(stamp=>({...stamp,offset:Math.min(stamp.offset,round(end-start))}))})
+    }
+  }
+  return all
 }
 
 export function lyricError(lines: Lyric[], duration: number) {
@@ -159,10 +193,16 @@ export function addLyrics(project: ProjectState, lines: Lyric[], duration: numbe
     const start = line.start!
     const end = lyricEnd(lines, i, duration)!
     const terms = keywordList(line.terms)
+    const stamps = line.stamps ?? []
+    const aligned = stamps.map(stamp => stamp.word).join('').trim() === line.text.trim()
+    const words = aligned ? stamps.map((stamp,j) => ({
+      word:stamp.word, start:Math.min(end,round(start+stamp.offset)),
+      end:stamps[j+1] ? Math.min(end,round(start+stamps[j+1].offset)) : end, deleted:false,
+    })) : []
     return {
       id: id + '_' + i, asset_id: '', source_start: start, source_end: end,
       timeline_start: start, timeline_end: end, track_index: track, text: line.text.trim(),
-      is_silence: false, deleted: false, words: [],
+      is_silence: false, deleted: false, words,
       style_override: terms.length ? { animation: 'highlight', highlight_terms: terms }
         : { animation: karaoke ? 'karaoke' : 'none' },
     }

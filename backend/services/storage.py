@@ -237,7 +237,9 @@ def map_subtitles_to_timeline(project: ProjectState) -> List[Dict]:
                     "clip_id": "",
                     "track_index": t_idx,
                     "is_standalone": True,
-                    "words": [],
+                    "words": [{"word": word.word, "start": round(max(tl_s, min(tl_e, word.start)), 3),
+                               "end": round(max(tl_s, min(tl_e, word.end)), 3)}
+                              for word in sub.words if not word.deleted],
                     "style_override": style_override,
                 }
             )

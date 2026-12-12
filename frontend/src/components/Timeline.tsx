@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { LoopTrail } from './BeatTools'
 import {
   AlignHorizontalJustifyStart,
   ArrowLeft,
@@ -55,7 +56,13 @@ import {
 } from 'lucide-react'
 import { api } from '../api/client'
 import { useEditorStore, type MultiTrackDragSnapshot } from '../store/editorStore'
-import { copyItems, linkLabels, linkedDeletion, selectedRanges, selectionRefs, sliceAudio, snapCandidates, snapPlacement, type ItemKind, type ItemRef, type TimelineClipboard } from '../utils/timelineEdits'
+import { copyItems, expandGroups, linkLabels, linkedDeletion, matchingGroups, selectedRanges, selectionRefs, sliceAudio, snapCandidates, snapPlacement, type ItemKind, type ItemRef, type TimelineClipboard } from '../utils/timelineEdits'
+import { sliceRegion } from '../utils/effectRegions'
+import { shortcutLabel } from '../utils/shortcutProfiles'
+import { EditMarker, ReplaceClip } from './TimelineDialogs'
+import { MediaName } from './MediaName'
+import { TimelineTools, TrackOptions, useTimelinePreferences } from './TimelineControls'
+import { fitZoom, MAX_ZOOM, rulerInterval } from '../utils/timelineView'
 import type { TimelineClip, WaveformData } from '../types'
 import { resolveApiUrl } from '../utils/nativeBridge'
 import './Timeline.css'
@@ -65,6 +72,7 @@ import {
   frameTime,
   formatFrameTime,
   timelineOffsetToSourceInfo,
+  computeTransitionOverlap,
   computeSnapTime,
   findActiveV1AtTime,
   formatTimecode,
@@ -76,6 +84,28 @@ import {
   TRANSITION_OPTIONS,
   videoTrackRank,
 } from '../utils/timeline'
+
+function ClipName({ name, width }: { name: string; width: number }) {
+  // Narrow cuts can still show a camera take number when the extension won't fit.
+  const take = width < 98 && name.match(/(\d{3,6})(?:[_-][a-z])?\.[a-z\d]{2,5}$/i)?.[1]
+  return <MediaName className="truncate font-medium" name={take || name} />
+}
+
+function clipTitle(name: string, start: number, duration: number, fps: number, offline = false) {
+  return (offline ? '脱机 · ' : '') + name + ' · ' + formatFrameTime(start, fps) + ' – ' +
+    formatFrameTime(start + duration, fps) + ' · ' + duration.toFixed(2) + ' 秒'
+}
+
+// Clicking without dragging should open the same inspector even under the playhead.
+function selectClickedItem(item: ItemRef) {
+  const state = useEditorStore.getState()
+  if (state.project && matchingGroups(state.project, [item]).length) return state.selectItems([item])
+  const select = {
+    clip: state.selectClip, bgm: state.selectBgm, vo: state.selectVoiceover, sub: state.selectSubtitle,
+    ov: state.selectOverlay, adj: state.selectAdjustment, fx: state.selectEffect, stk: state.selectSticker,
+  }
+  select[item.kind](item.id)
+}
 
 /** Crisp Canvas Waveform renderer for video stems & independent A1..A8 audio clips */
 const ClipWaveformCanvas: React.FC<{
@@ -169,7 +199,7 @@ export const Timeline: React.FC = () => {
     toolMode,
     magnetEnabled,
     linkEnabled, linkOptions, toggleLinkType, selectItems, editAtTime,
-    clipboard, pasteClip, cutSelectedItems, closeGapAt,
+    clipboard, pasteClip, cutSelectedItems, closeGapAt, closeAllGaps, groupSelection, shortcutProfile,
     skimmerEnabled,
     skimmerTime,
     snapEnabled,
@@ -179,6 +209,7 @@ export const Timeline: React.FC = () => {
     timelineIn,
     timelineOut,
     pxPerSec,
+    timelineFitVersion,
     showDisabledClips,
     trackMuted,
     trackLocks,
@@ -293,6 +324,10 @@ export const Timeline: React.FC = () => {
   } = useEditorStore()
 
   const scrollRef = useRef<HTMLDivElement>(null)
+  const view = useTimelinePreferences()
+  React.useLayoutEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollLeft = 0
+  }, [timelineFitVersion, project?.id, project?.active_sequence_id])
   const sequenceStrip = useRef<HTMLDivElement>(null)
   const recorderRef = useRef<MediaRecorder | null>(null)
   const recChunksRef = useRef<Blob[]>([])
@@ -305,7 +340,7 @@ export const Timeline: React.FC = () => {
   } | null>(null)
   const [copyGuide, setCopyGuide] = useState<{ time: number; top: number; height: number } | null>(null)
   const [linkMenu, setLinkMenu] = useState<{ x: number; y: number } | null>(null)
-  const [scrubbing, setScrubbing] = useState(false)
+  const [scrubbing, setScrubbing] = useState<{ startX: number; item?: ItemRef } | null>(null)
   const [razorHoverX, setRazorHoverX] = useState<number | null>(null)
   const [snapGuideX, setSnapGuideX] = useState<number | null>(null)
   const [dropTrackHighlight, setDropTrackHighlight] = useState<string | null>(null)
@@ -315,6 +350,9 @@ export const Timeline: React.FC = () => {
   const [editingSeqId, setEditingSeqId] = useState<string | null>(null)
   const [editingSeqName, setEditingSeqName] = useState('')
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; clipId: string } | null>(null)
+  const [markerEdit, setMarkerEdit] = useState<{ id: string; label: string; color: string } | null>(null)
+  const [replaceId, setReplaceId] = useState<string | null>(null)
+  const keys = (binding: string) => shortcutLabel(shortcutProfile, binding).replace(/ /g, '')
   const [itemContextMenu, setItemContextMenu] = useState<{
     x: number
     y: number
@@ -323,6 +361,7 @@ export const Timeline: React.FC = () => {
     label: string
     locked?: boolean
   } | null>(null)
+  const changingTransition = useRef(false)
   const [transitionPopover, setTransitionPopover] = useState<{ x: number; y: number; clipId: string } | null>(null)
   const [scrollWindow, setScrollWindow] = useState<{ left: number; width: number }>({ left: 0, width: 1200 })
   const additiveSelection = useRef<ItemRef[]>([])
@@ -443,6 +482,7 @@ export const Timeline: React.FC = () => {
 
   const [efDragState, setEfDragState] = useState<{
     efId: string
+    originalRegion?: import('../types').EffectRegion | null
     mode: 'move' | 'left' | 'right'
     startX: number
     origStart: number
@@ -465,11 +505,13 @@ export const Timeline: React.FC = () => {
   } | null>(null)
 
   const totalDur = useMemo(() => (project ? getTimelineDuration(project.clips, project) : 0), [project])
+  const groupIds = useMemo(() => new Map(project?.timeline_groups?.flatMap(g =>
+    g.members.map(r => [r.kind + ':' + r.id, g.id] as const))), [project?.timeline_groups])
   const linkedItems = useMemo(() => {
     const state = useEditorStore.getState()
     return project && linkEnabled && (selectedClipIds.length || selectedClipId)
-      ? linkedDeletion(project, selectionRefs(state), trackLocks, linkOptions) : []
-  }, [project, linkEnabled, linkOptions, trackLocks, selectedClipId, selectedClipIds, selectedBgmIds, selectedVoiceoverIds,
+      ? linkedDeletion(project, selectionRefs(state), trackLocks, linkOptions).filter(i => !groupIds.has(i.kind + ':' + i.id)) : []
+  }, [project, groupIds, linkEnabled, linkOptions, trackLocks, selectedClipId, selectedClipIds, selectedBgmIds, selectedVoiceoverIds,
       selectedSubtitleIds, selectedOverlayIds, selectedEffectIds, selectedAdjustmentIds, selectedStickerIds])
   const linkedIds = useMemo(() => new Set(linkedItems.map(i => i.kind + ':' + i.id)), [linkedItems])
   const mappedSubs = useMemo(() => (project ? mapSubtitlesToTimeline(project) : []), [project])
@@ -663,8 +705,8 @@ export const Timeline: React.FC = () => {
         } else if (v1Rect && e.clientY >= v1Rect.top) {
           targetTrack = 'V1'
         } else if (topOverlayRect && e.clientY < topOverlayRect.top) {
-          const extraSteps = Math.max(0, Math.floor((topOverlayRect.top - e.clientY) / 36))
-          const nextRank = Math.min(8, topOverlayRank + (extraSteps > 0 ? 1 : 0))
+          const above = topOverlayRect.top - e.clientY >= topOverlayRect.height
+          const nextRank = Math.min(8, topOverlayRank + (above ? 1 : 0))
           targetTrack = `V${Math.max(2, nextRank)}`
         } else if (v1Rect && e.clientY < v1Rect.top) {
           targetTrack = 'V2'
@@ -812,8 +854,9 @@ export const Timeline: React.FC = () => {
       }
       const dt = dx / pxPerSec
       if (subTrimState.mode === 'move') {
-        const dTrack = Math.round(dy / 28)
-        const nextTrack = Math.max(0, Math.min(subTrimState.maxTracks - 1, subTrimState.origTrackIdx + dTrack))
+        const first = scrollRef.current?.querySelector('[data-track-key="T1"]')?.getBoundingClientRect()
+        const target = first?.height ? Math.floor((e.clientY - first.top) / first.height) : subTrimState.origTrackIdx
+        const nextTrack = Math.max(0, Math.min(subTrimState.maxTracks - 1, target))
         const dur = subTrimState.origEnd - subTrimState.origStart
         const rawStart = Math.max(0, subTrimState.origStart + dt)
         if (useEditorStore.getState().trackLocks['T' + (nextTrack + 1)]) return
@@ -933,15 +976,7 @@ export const Timeline: React.FC = () => {
     }
     const onUp = () => {
       if (!snappedUndo && groupDragState.clickedFallback) {
-        const fb = groupDragState.clickedFallback
-        if (fb.kind === 'clip') selectClip(fb.id)
-        else if (fb.kind === 'bgm') selectBgm(fb.id)
-        else if (fb.kind === 'vo') selectVoiceover(fb.id)
-        else if (fb.kind === 'sub') selectSubtitle(fb.id)
-        else if (fb.kind === 'ov') selectOverlay(fb.id)
-        else if (fb.kind === 'adj') selectAdjustment(fb.id)
-        else if (fb.kind === 'fx') selectEffect(fb.id)
-        else if (fb.kind === 'stk') selectSticker(fb.id)
+        selectClickedItem(groupDragState.clickedFallback)
       }
       setGroupDragState(null)
       setSnapGuideX(null)
@@ -961,14 +996,6 @@ export const Timeline: React.FC = () => {
     snapEnabled,
     moveSelectedItemsFromSnapshot,
     pushUndoSnapshot,
-    selectClip,
-    selectBgm,
-    selectVoiceover,
-    selectSubtitle,
-    selectOverlay,
-    selectAdjustment,
-    selectEffect,
-    selectSticker,
   ])
 
   // 10. Visual Video Keyframe Diamond horizontal drag
@@ -1026,9 +1053,12 @@ export const Timeline: React.FC = () => {
       } else if (efDragState.mode === 'left') {
         const ns = Math.max(0, Math.min(efDragState.origStart + efDragState.origDur - 0.3, efDragState.origStart + dt))
         const nd = Math.max(0.3, efDragState.origStart + efDragState.origDur - ns)
-        updateEffectClip(efDragState.efId, { timeline_start: Math.round(ns * 100) / 100, duration: Math.round(nd * 100) / 100 }, true)
+        const start = Math.round(ns*100)/100
+        updateEffectClip(efDragState.efId, { timeline_start: start, duration: Math.round(nd * 100) / 100,
+          region:sliceRegion(efDragState.originalRegion,start-efDragState.origStart,efDragState.origDur) }, true)
       } else {
-        updateEffectClip(efDragState.efId, { duration: Math.round(Math.max(0.3, efDragState.origDur + dt) * 100) / 100 }, true)
+        const duration = Math.round(Math.max(0.3, efDragState.origDur+dt)*100)/100
+        updateEffectClip(efDragState.efId, {duration, region:sliceRegion(efDragState.originalRegion,0,duration)}, true)
       }
     }
     const onUp = () => {
@@ -1125,6 +1155,38 @@ export const Timeline: React.FC = () => {
     }
   }, [isMarqueeActive])
 
+  // Keep following the mouse across lanes and outside the timeline until release.
+  useEffect(() => {
+    if (!scrubbing || !project) return
+    let moved = false
+    const stop = () => setScrubbing(null)
+    const onMove = (e: MouseEvent) => {
+      if (!(e.buttons & 1)) return stop()
+      if (!moved && Math.abs(e.clientX - scrubbing.startX) < 2) return
+      moved = true
+      const time = clientXToTime(e.clientX)
+      if (time !== useEditorStore.getState().playhead) setPlayhead(time)
+    }
+    const onUp = (e: MouseEvent) => {
+      if (e.button !== 0) return
+      // A click through the playhead still selects the underlying clip.
+      if (!moved && scrubbing.item) selectClickedItem(scrubbing.item)
+      if (moved) {
+        didDragRef.current = true
+        requestAnimationFrame(() => { didDragRef.current = false })
+      }
+      stop()
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+    window.addEventListener('blur', stop)
+    return () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+      window.removeEventListener('blur', stop)
+    }
+  }, [scrubbing, project?.fps, pxPerSec, setPlayhead])
+
   // Microphone Voiceover Recorder (3-2-1 countdown -> record synced with picture!)
   const handleToggleVoiceover = async (replaceVo?: { id: string; timelineStart: number; name: string }) => {
     if (!project) return
@@ -1207,10 +1269,20 @@ export const Timeline: React.FC = () => {
   const audioTrackIndices = Array.from({ length: audioTrackCount }, (_, i) => i)
   const subTrackIndices = Array.from({ length: subTrackCount }, (_, i) => i)
 
-  const v1Layout: Array<{ clip: TimelineClip; x: number; w: number }> = []
+  const lockButton = (key: string, label = ' ' + key) => {
+    const locked = !!trackLocks[key]
+    return <button onClick={() => toggleTrackLock(key)} aria-pressed={locked}
+      aria-label={'锁定' + label} title={(locked ? '解锁' : '锁定') + label}>
+      {locked ? <Lock /> : <Unlock />}
+    </button>
+  }
+
+  const v1Layout: Array<{ clip: TimelineClip; x: number; w: number; prev?: TimelineClip }> = []
+  let lastEnabledClip: TimelineClip | undefined
   for (const clip of v1Visible) {
     const w = clip.disabled ? 20 : Math.max(2, clipDuration(clip) * pxPerSec)
-    v1Layout.push({ clip, x: clip.timeline_start * pxPerSec, w })
+    v1Layout.push({ clip, x: clip.timeline_start * pxPerSec, w, prev: lastEnabledClip })
+    if (!clip.disabled) lastEnabledClip = clip
   }
 
   const maxSubEnd = mappedSubs.reduce((m, s) => Math.max(m, s.end), 0)
@@ -1219,11 +1291,11 @@ export const Timeline: React.FC = () => {
   const maxEfEnd = effectClips.reduce((m, e) => Math.max(m, e.timeline_start + e.duration), 0)
   const maxStkEnd = stickerClips.reduce((m, s) => Math.max(m, s.timeline_start + s.duration), 0)
 
-  const timelineWidth = Math.max(
-    960,
-    Math.max(totalDur, maxSubEnd, maxOvEnd, maxAdjEnd, maxEfEnd, maxStkEnd) * pxPerSec + 280,
-  )
-  const tickStep = pxPerSec >= 90 ? 1 : pxPerSec >= 35 ? 2 : pxPerSec >= 18 ? 5 : 10
+  const extent = Math.max(totalDur, maxSubEnd, maxOvEnd, maxAdjEnd, maxEfEnd, maxStkEnd)
+  const contentWidth = extent * pxPerSec
+  const timelineWidth = contentWidth <= scrollWindow.width - 64 ? scrollWindow.width : contentWidth + 280
+  const minZoom = Math.min(8, fitZoom(extent, scrollWindow.width), pxPerSec)
+  const tickStep = rulerInterval(pxPerSec)
   const maxTickSec = Math.ceil(Math.max(timelineWidth, scrollWindow.width) / pxPerSec)
   // Virtualize ruler ticks to visible scroll viewport (+200px overscan) so 1-hour timelines stay silky 60fps!
   const visStartSec = Math.max(0, Math.floor((scrollWindow.left - 200) / pxPerSec / tickStep) * tickStep)
@@ -1240,13 +1312,13 @@ export const Timeline: React.FC = () => {
   const clientXToTime = (clientX: number) => frameTime(clientXToPx(clientX) / pxPerSec, project.fps)
 
   const zoomAnchoredAt = (nextPxPerSec: number, anchorTimeSec: number, anchorViewportX?: number) => {
-    const clamped = Math.max(8, Math.min(200, nextPxPerSec))
+    const clamped = Math.max(minZoom, Math.min(MAX_ZOOM, nextPxPerSec))
     const el = scrollRef.current
     if (el) {
       const targetScreenX = anchorViewportX ?? (anchorTimeSec * pxPerSec - el.scrollLeft)
       setPxPerSec(clamped)
       requestAnimationFrame(() => {
-        if (scrollRef.current) {
+        if (scrollRef.current && useEditorStore.getState().timelineFitVersion === timelineFitVersion) {
           scrollRef.current.scrollLeft = Math.max(0, anchorTimeSec * clamped - targetScreenX)
         }
       })
@@ -1255,21 +1327,21 @@ export const Timeline: React.FC = () => {
     }
   }
 
-  const handleRulerMouseDown = (e: React.MouseEvent) => {
-    if (e.button !== 0) return
-    setSkimmerTime(null)
-    useEditorStore.getState().setPreviewMode('timeline')
-    setScrubbing(true)
-    setPlayhead(clientXToTime(e.clientX))
-  }
+  const plainSelect = (e: React.MouseEvent) =>
+    toolMode === 'select' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey
 
-  const handleTrackMouseMove = (e: React.MouseEvent) => {
+  // Hit-test the line without placing an overlay over trim handles, keyframes or buttons.
+  const hitsPlayhead = (e: React.MouseEvent, x: number) =>
+    Math.abs(x - playhead * pxPerSec) <= 5 &&
+    !(e.target as Element).closest('button, input, .cursor-ew-resize, .cursor-move')
+
+  const handleTrackMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (scrubbing) return
     const x = clientXToPx(e.clientX)
+    e.currentTarget.toggleAttribute('data-playhead-hit', !dragging && plainSelect(e) && hitsPlayhead(e, x))
     if (toolMode === 'razor' || toolMode === 'select_forward' || toolMode === 'select_backward') setRazorHoverX(x)
     else if (razorHoverX !== null) setRazorHoverX(null)
-    if (scrubbing) {
-      setPlayhead(clientXToTime(e.clientX))
-    } else if (!dragging && !isPlaying && skimmerEnabled && toolMode === 'select') {
+    if (!dragging && !isPlaying && skimmerEnabled && toolMode === 'select') {
       setSkimmerTime(x / pxPerSec <= totalDur ? clientXToTime(e.clientX) : null)
     }
   }
@@ -1282,7 +1354,7 @@ export const Timeline: React.FC = () => {
       const anchorX = rect ? e.clientX - rect.left : undefined
       const anchorTime = clientXToTime(e.clientX)
       zoomAnchoredAt(pxPerSec * (e.deltaY < 0 ? 1.15 : 0.87), anchorTime, anchorX)
-    } else if (scrollRef.current && Math.abs(e.deltaY) > Math.abs(e.deltaX) && e.shiftKey) {
+    } else if (scrollRef.current && Math.abs(e.deltaY) > Math.abs(e.deltaX) && (e.shiftKey || e.altKey)) {
       scrollRef.current.scrollLeft += e.deltaY
     }
   }
@@ -1298,8 +1370,11 @@ export const Timeline: React.FC = () => {
     e.stopPropagation()
     setContextMenu(null)
     setTransitionPopover(null)
+    if (kind !== 'marker' && !selectionRefs(useEditorStore.getState()).some(r => r.kind === kind && r.id === id)) {
+      selectItems([{ kind, id }])
+    }
     const x = Math.min(e.clientX, window.innerWidth - 220)
-    const y = Math.max(12, Math.min(e.clientY - 12, window.innerHeight - 190))
+    const y = Math.max(12, Math.min(e.clientY - 12, window.innerHeight - 310))
     setItemContextMenu({ x, y, kind, id, label, locked })
   }
 
@@ -1326,7 +1401,8 @@ export const Timeline: React.FC = () => {
     e.stopPropagation()
     setTransitionPopover(null)
     if (!selectedClipIds.includes(clipId)) {
-      selectClip(clipId)
+      if (groupIds.has('clip:' + clipId)) selectItems([{ kind: 'clip', id: clipId }])
+      else selectClip(clipId)
     }
     const menuW = 242
     const menuH = 630
@@ -1484,7 +1560,8 @@ export const Timeline: React.FC = () => {
     id: string,
     anchorOrigStart: number,
   ): boolean => {
-    if (totalSelectedCount <= 1) return false
+    const grouped = groupIds.has(kind + ':' + id)
+    if (!grouped && totalSelectedCount <= 1) return false
     const inSel =
       (kind === 'clip' && selectedClipIds.includes(id)) ||
       (kind === 'bgm' && selectedBgmIds.includes(id)) ||
@@ -1494,7 +1571,15 @@ export const Timeline: React.FC = () => {
       (kind === 'adj' && selectedAdjustmentIds.includes(id)) ||
       (kind === 'fx' && selectedEffectIds.includes(id)) ||
       (kind === 'stk' && selectedStickerIds.includes(id))
-    if (!inSel) return false
+    if (grouped) {
+      const refs = expandGroups(project, [{ kind, id }], trackLocks)
+      if (!refs.length) {
+        clearAllSelections()
+        showToast('组合中有锁定或停用的片段，请先解锁或恢复', 'info')
+        return true
+      }
+      if (!inSel || refs.length > totalSelectedCount) selectItems(refs)
+    } else if (!inSel) return false
     return startGroupDragFromCurrentSelection(e.clientX, anchorOrigStart, { kind, id })
   }
 
@@ -1530,7 +1615,36 @@ export const Timeline: React.FC = () => {
         toolbarTargetClip.transform.crop.right > 0.001),
   )
   const ctxClip = contextMenu ? project.clips.find((c) => c.id === contextMenu.clipId) ?? null : null
+  const replaceClip = replaceId ? project.clips.find(c => c.id === replaceId) : null
+  const selectedGroups = matchingGroups(project, selectionRefs(useEditorStore.getState()))
+  const contextKey = ctxClip ? 'clip:' + ctxClip.id : itemContextMenu ? itemContextMenu.kind + ':' + itemContextMenu.id : ''
+  const contextGroup = project.timeline_groups?.find(g => g.id === groupIds.get(contextKey))
+  const disabledMember = contextGroup?.members.find(r => r.kind === 'clip' && project.clips.some(c => c.id === r.id && c.disabled))
+  const groupButtons = <>
+    {disabledMember && <button className="w-full px-3 py-1.5 text-emerald-300 text-left"
+      onClick={() => {
+        toggleClipDisabled(disabledMember.id)
+        selectItems([disabledMember])
+        setContextMenu(null)
+        setItemContextMenu(null)
+      }}>恢复组合中停用的视频</button>}
+    {totalSelectedCount > 0 && <button className="w-full px-3 py-1.5 flex justify-between"
+      title="按所选片段的起止范围导出，包含该时段内其他可见轨道和声音"
+      onClick={() => { useEditorStore.getState().exportSelectedRange(); setContextMenu(null); setItemContextMenu(null) }}>
+      <span>导出所选片段范围…</span>
+    </button>}
+    {totalSelectedCount > 1 && (selectedGroups.length !== 1 || selectedGroups[0].members.length !== totalSelectedCount) &&
+      <button className="w-full px-3 py-1.5 flex justify-between" onClick={() => {
+        groupSelection(); setContextMenu(null); setItemContextMenu(null)
+      }}><span>创建组合</span><span>Ctrl+G</span></button>}
+    {selectedGroups.length > 0 &&
+      <button className="w-full px-3 py-1.5 flex justify-between" onClick={() => {
+        groupSelection(true); setContextMenu(null); setItemContextMenu(null)
+      }}><span>解除组合</span><span>Ctrl+Shift+G</span></button>}
+  </>
   const trClip = transitionPopover ? project.clips.find((c) => c.id === transitionPopover.clipId) ?? null : null
+  const trPrev = trClip && v1Layout.find(e => e.clip.id === trClip.id)?.prev
+  const trDuration = computeTransitionOverlap(trPrev, trClip)
   const disabledCount = v1All.filter((c) => c.disabled).length
 
   // Multi-sequence tab list
@@ -1548,13 +1662,14 @@ export const Timeline: React.FC = () => {
   return (
     <section
       className="tl-stage h-full min-h-0 flex flex-col select-none relative"
-      onMouseUp={() => setScrubbing(false)}
+      data-row-height={view.preferences.height}
       onMouseLeave={() => {
-        setScrubbing(false)
         setRazorHoverX(null)
         setSkimmerTime(null)
       }}
     >
+      {markerEdit && <EditMarker marker={markerEdit} close={() => setMarkerEdit(null)} />}
+      {replaceClip && <ReplaceClip clip={replaceClip} project={project} close={() => setReplaceId(null)} />}
       <div className="tl-sequence-bar">
         <div
           ref={sequenceStrip}
@@ -1832,8 +1947,8 @@ export const Timeline: React.FC = () => {
             <button
               onClick={() => setToolMode('select')}
               aria-pressed={toolMode !== 'razor'}
-              title={toolMode === 'select_forward' ? '向右全选 (Shift+A)，单击返回选择'
-                : toolMode === 'select_backward' ? '向左全选 (Alt+A)，单击返回选择' : '选择工具 (A)'}
+              title={toolMode === 'select_forward' ? `向右全选 (${keys('Shift + A')})，单击返回选择`
+                : toolMode === 'select_backward' ? `向左全选 (${keys('Alt + A')})，单击返回选择` : '选择工具 (A) · 拖动红线或轨道空白处定位，Shift 拖动框选，Ctrl 拖动追加框选'}
             >
               {toolMode === 'select_forward' ? (
                 <ArrowRightFromLine className="w-3 h-3" />
@@ -1921,7 +2036,7 @@ export const Timeline: React.FC = () => {
                 title="点击时间轴任意处选中右侧全轨片段（按住 Shift 仅选单轨），可直接整组拖动"
               >
                 <span className="flex items-center gap-2"><ArrowRightFromLine className="w-3.5 h-3.5 text-[#00D4DA]" />向右全选</span>
-                <span className="text-[10px] font-mono text-zinc-400">Shift+A</span>
+                <span className="text-[10px] font-mono text-zinc-400">{keys('Shift + A')}</span>
               </button>
               <button
                 onClick={() => {
@@ -1934,7 +2049,7 @@ export const Timeline: React.FC = () => {
                 title="点击时间轴任意处选中左侧全轨片段（按住 Shift 仅选单轨），可直接整组拖动"
               >
                 <span className="flex items-center gap-2"><ArrowLeftFromLine className="w-3.5 h-3.5 text-[#00D4DA]" />向左全选</span>
-                <span className="text-[10px] font-mono text-zinc-400">Alt+A</span>
+                <span className="text-[10px] font-mono text-zinc-400">{keys('Alt + A')}</span>
               </button>
               <div className="my-1 border-t border-[#2A2F3B]" />
               <button
@@ -1979,14 +2094,11 @@ export const Timeline: React.FC = () => {
 
           <i className="tl-divider" />
 
-          <button onClick={splitAtPlayhead} className="tl-split" title="分割选中片段 (Ctrl+B) · 批量分割 (Ctrl+Shift+B)">
+          <button onClick={splitAtPlayhead} className="tl-split" title={`分割选中片段 (${keys('Ctrl + B')}) · 批量分割 (Ctrl+Shift+B)`}>
             <Scissors className="w-3.5 h-3.5 text-[#00D4DA]" />
             <span>分割</span>
           </button>
 
-          <button onClick={splitAllTracksAtPlayhead} title="批量分割所有未锁定轨道 (Ctrl+Shift+B)" aria-label="批量分割">
-            <Layers size={14} /><span className="tl-label">批量分割</span>
-          </button>
           <button onClick={trimLeftAtPlayhead} className="p-1.5 rounded hover:bg-[#262A33] text-zinc-300 hover:text-[#00D4DA]" title="向左删 (Q)">
             <ArrowLeftToLine className="w-3.5 h-3.5" />
           </button>
@@ -2014,68 +2126,12 @@ export const Timeline: React.FC = () => {
           </button>
 
           <i className="tl-divider" />
-
-          {/* Jianying-Style Quick Transform & Crop Group (定格 / 镜像 / 旋转90° / 裁剪) */}
-          <button onClick={freezeFrameAtPlayhead} className="p-1.5 rounded hover:bg-[#262A33] text-sky-300" title="定格当前帧插入 3 秒静态画面">
-            <Camera className="w-3.5 h-3.5" />
-          </button>
-          <button
-            disabled={!toolbarTargetClip}
-            onClick={() => {
-              if (!toolbarTargetClip) return
-              if (selectedClipId !== toolbarTargetClip.id) selectClip(toolbarTargetClip.id)
-              updateClipTransform(toolbarTargetClip.id, {
-                flip_horizontal: !toolbarTargetClip.transform.flip_horizontal,
-              })
-            }}
-            aria-pressed={!!toolbarTargetClip?.transform.flip_horizontal}
-            title={toolbarTargetClip?.transform.flip_horizontal ? '取消水平镜像翻转' : '水平镜像翻转'}
-          >
-            <FlipHorizontal2 className="w-3.5 h-3.5" />
-          </button>
-          <button
-            disabled={!toolbarTargetClip}
-            onClick={() => {
-              if (!toolbarTargetClip) return
-              if (selectedClipId !== toolbarTargetClip.id) selectClip(toolbarTargetClip.id)
-              const nextRot = ((Math.round((toolbarTargetClip.transform.rotation || 0) / 90) * 90 + 90) % 360)
-              updateClipTransform(toolbarTargetClip.id, { rotation: nextRot })
-            }}
-            aria-pressed={!!toolbarTargetClip && Math.abs(toolbarTargetClip.transform.rotation || 0) > 0.5}
-            title={`顺时针旋转 90°${toolbarTargetClip ? `（当前 ${Math.round(toolbarTargetClip.transform.rotation || 0)}°）` : ''}`}
-          >
-            <RotateCw className="w-3.5 h-3.5" />
-          </button>
-          <button
-            disabled={!toolbarTargetClip}
-            onClick={() => {
-              if (!toolbarTargetClip) return
-              if (selectedClipId !== toolbarTargetClip.id) selectClip(toolbarTargetClip.id)
-              openCropModal(toolbarTargetClip.id)
-            }}
-            aria-pressed={!!toolbarTargetClip && (toolbarTargetAsset?.media_type === 'image' || toolbarHasCrop)}
-            title="画面裁剪、构图及拉直"
-          >
-            <Crop className="w-3.5 h-3.5" />
-          </button>
-
-          <i className="tl-divider" />
-
-          {/* Quick Add Subtitle / Adjustment / Voiceover */}
           <button
             onClick={() => addStandaloneSubtitle()}
             title="在播放头处添加字幕 (T)"
           >
             <Subtitles size={16} />
             <span className="tl-main-label">加字幕</span>
-          </button>
-
-          <button
-            onClick={() => addAdjustmentClip()}
-            title="添加调节层"
-          >
-            <SlidersHorizontal className="w-3 h-3" />
-            <span className="tl-label">调节层</span>
           </button>
 
           <button
@@ -2098,14 +2154,46 @@ export const Timeline: React.FC = () => {
             )}
           </button>
 
-          <button onClick={() => addMarkerAtPlayhead()} className="p-1.5 rounded hover:bg-[#262A33] text-amber-300/90" title="添加踩点标记 (M)">
-            <Bookmark className="w-3.5 h-3.5" />
-          </button>
-
-          <button onClick={() => removeAllSilences(0.15)} title="一键清理静音">
-            <Sparkles className="w-3 h-3" />
-            <span className="tl-label">去静音</span>
-          </button>
+          <TimelineTools {...view} actions={{
+            splitAll: {
+              icon: <Layers />, label: '批量分割', shortcut: 'Ctrl+Shift+B',
+              title: '批量分割所有未锁定轨道 (Ctrl+Shift+B)', run: splitAllTracksAtPlayhead,
+            },
+            freeze: { icon: <Camera />, label: '定格', title: '定格当前帧插入 3 秒静态画面', run: freezeFrameAtPlayhead },
+            flip: {
+              icon: <FlipHorizontal2 />, label: '镜像', disabled: !toolbarTargetClip,
+              title: toolbarTargetClip?.transform.flip_horizontal ? '取消水平镜像翻转' : '水平镜像翻转',
+              pressed: !!toolbarTargetClip?.transform.flip_horizontal,
+              run: () => {
+                if (!toolbarTargetClip) return
+                if (selectedClipId !== toolbarTargetClip.id) selectClip(toolbarTargetClip.id)
+                updateClipTransform(toolbarTargetClip.id, { flip_horizontal: !toolbarTargetClip.transform.flip_horizontal })
+              },
+            },
+            rotate: {
+              icon: <RotateCw />, label: '旋转', disabled: !toolbarTargetClip,
+              title: `顺时针旋转 90°${toolbarTargetClip ? '（当前 ' + Math.round(toolbarTargetClip.transform.rotation || 0) + '°）' : ''}`,
+              pressed: !!toolbarTargetClip && Math.abs(toolbarTargetClip.transform.rotation || 0) > 0.5,
+              run: () => {
+                if (!toolbarTargetClip) return
+                if (selectedClipId !== toolbarTargetClip.id) selectClip(toolbarTargetClip.id)
+                const rotation = (Math.round((toolbarTargetClip.transform.rotation || 0) / 90) * 90 + 90) % 360
+                updateClipTransform(toolbarTargetClip.id, { rotation })
+              },
+            },
+            crop: {
+              icon: <Crop />, label: '裁剪', title: '画面裁剪、构图及拉直', disabled: !toolbarTargetClip,
+              pressed: !!toolbarTargetClip && (toolbarTargetAsset?.media_type === 'image' || toolbarHasCrop),
+              run: () => {
+                if (!toolbarTargetClip) return
+                if (selectedClipId !== toolbarTargetClip.id) selectClip(toolbarTargetClip.id)
+                openCropModal(toolbarTargetClip.id)
+              },
+            },
+            adjust: { icon: <SlidersHorizontal />, label: '调节层', title: '添加调节层', run: () => addAdjustmentClip() },
+            marker: { icon: <Bookmark />, label: '标记', title: '添加踩点标记 (M)', shortcut: 'M', run: () => addMarkerAtPlayhead() },
+            silence: { icon: <Sparkles />, label: '去静音', title: '一键清理静音', run: () => removeAllSilences(0.15) },
+          }} />
 
         </div>
 
@@ -2170,7 +2258,9 @@ export const Timeline: React.FC = () => {
           <button onClick={() => zoomAnchoredAt(pxPerSec * 0.78, playhead)} className="p-1 rounded hover:bg-[#262A33] hover:text-white" title="缩小">
             <ZoomOut className="w-3.5 h-3.5" />
           </button>
-          <input type="range" min={8} max={200} value={pxPerSec} onChange={(e) => zoomAnchoredAt(parseFloat(e.target.value), playhead)} className="tl-zoom" aria-label="时间线缩放" />
+          <input type="range" min={minZoom} max={MAX_ZOOM} step="any" value={pxPerSec}
+            onChange={(e) => zoomAnchoredAt(e.target.valueAsNumber, playhead)}
+            className="tl-zoom" aria-label="时间线缩放" aria-valuetext={`每秒 ${Number(pxPerSec.toFixed(2))} 像素`} />
           <button onClick={() => zoomAnchoredAt(pxPerSec * 1.25, playhead)} className="p-1 rounded hover:bg-[#262A33] hover:text-white" title="放大">
             <ZoomIn className="w-3.5 h-3.5" />
           </button>
@@ -2190,7 +2280,7 @@ export const Timeline: React.FC = () => {
             <span>{formatFrameTime(playhead, project.fps)}</span>
             {timelineIn !== null || timelineOut !== null
               ? <button onClick={clearTimelineInOut} title="清除入点和出点">清除 I/O</button>
-              : <span className="tl-total">/ {formatTimecode(totalDur)}</span>}
+              : <span className="tl-total">/ {formatFrameTime(totalDur, project.fps)}</span>}
           </div>
 
           {/* Adjustment Layer Track Header (shown when adjustment clips exist) */}
@@ -2199,9 +2289,7 @@ export const Timeline: React.FC = () => {
               <span className="flex items-center gap-1 truncate"><SlidersHorizontal className="w-3 h-3 shrink-0" />调节层</span>
               <div className="flex items-center gap-0.5 shrink-0">
                 <button onClick={() => addAdjustmentClip()} className="p-0.5 hover:text-white" title="新增调节层"><Plus className="w-2.5 h-2.5" /></button>
-                <button onClick={() => toggleTrackLock('ADJ')} className="p-0.5 text-zinc-400 hover:text-white" title="锁定调节轨">
-                  {trackLocks['ADJ'] ? <Lock className="w-2.5 h-2.5 text-amber-400" /> : <Unlock className="w-2.5 h-2.5 opacity-55" />}
-                </button>
+                {lockButton('ADJ', '调节轨')}
                 <button onClick={() => toggleTrackHidden('ADJ')} className="p-0.5 text-zinc-400 hover:text-white" title="隐藏/显示调节层">
                   {trackHidden['ADJ'] ? <EyeOff className="w-2.5 h-2.5 text-red-400" /> : <Eye className="w-2.5 h-2.5" />}
                 </button>
@@ -2215,9 +2303,7 @@ export const Timeline: React.FC = () => {
               <span className="flex items-center gap-1 truncate"><Wand2 className="w-3 h-3 shrink-0" />特效轨</span>
               <div className="flex items-center gap-0.5 shrink-0">
                 <button onClick={() => setLeftTab('effects')} className="p-0.5 hover:text-white" title="打开特效库"><Plus className="w-2.5 h-2.5" /></button>
-                <button onClick={() => toggleTrackLock('FX')} className="p-0.5 text-zinc-400 hover:text-white" title="锁定特效轨">
-                  {trackLocks['FX'] ? <Lock className="w-2.5 h-2.5 text-amber-400" /> : <Unlock className="w-2.5 h-2.5 opacity-55" />}
-                </button>
+                {lockButton('FX', '特效轨')}
                 <button onClick={() => toggleTrackHidden('FX')} className="p-0.5 text-zinc-400 hover:text-white" title="隐藏/显示特效轨">
                   {trackHidden['FX'] ? <EyeOff className="w-2.5 h-2.5 text-red-400" /> : <Eye className="w-2.5 h-2.5" />}
                 </button>
@@ -2231,9 +2317,7 @@ export const Timeline: React.FC = () => {
               <span className="flex items-center gap-1 truncate"><Smile className="w-3 h-3 shrink-0" />贴纸轨</span>
               <div className="flex items-center gap-0.5 shrink-0">
                 <button onClick={() => setLeftTab('stickers')} className="p-0.5 hover:text-white" title="打开贴纸库"><Plus className="w-2.5 h-2.5" /></button>
-                <button onClick={() => toggleTrackLock('STK')} className="p-0.5 text-zinc-400 hover:text-white" title="锁定贴纸轨">
-                  {trackLocks['STK'] ? <Lock className="w-2.5 h-2.5 text-amber-400" /> : <Unlock className="w-2.5 h-2.5 opacity-55" />}
-                </button>
+                {lockButton('STK', '贴纸轨')}
                 <button onClick={() => toggleTrackHidden('STK')} className="p-0.5 text-zinc-400 hover:text-white" title="隐藏/显示贴纸轨">
                   {trackHidden['STK'] ? <EyeOff className="w-2.5 h-2.5 text-red-400" /> : <Eye className="w-2.5 h-2.5" />}
                 </button>
@@ -2246,9 +2330,7 @@ export const Timeline: React.FC = () => {
             <span className="flex items-center gap-1 truncate"><Type className="w-3 h-3 shrink-0" />贴片</span>
             <div className="flex items-center gap-0.5 shrink-0">
               <button onClick={() => addTextOverlay('location_badge')} className="p-0.5 hover:bg-fuchsia-500/25 rounded" title="添加标题/角标"><Plus className="w-2.5 h-2.5" /></button>
-              <button onClick={() => toggleTrackLock('OV')} className="p-0.5 text-zinc-400 hover:text-white" title="锁定贴片轨">
-                {trackLocks['OV'] ? <Lock className="w-2.5 h-2.5 text-amber-400" /> : <Unlock className="w-2.5 h-2.5 opacity-50" />}
-              </button>
+              {lockButton('OV', '贴片轨')}
               <button onClick={() => toggleTrackMute('OV')} className="p-0.5 text-zinc-400 hover:text-white" title="隐藏/显示贴片">
                 {trackMuted.OV ? <EyeOff className="w-2.5 h-2.5 text-red-400" /> : <Eye className="w-2.5 h-2.5" />}
               </button>
@@ -2273,14 +2355,13 @@ export const Timeline: React.FC = () => {
                   >
                     <Plus className="w-2.5 h-2.5" />
                   </button>
-                  <button onClick={() => toggleTrackLock(lockKey)} className="p-0.5 text-zinc-400 hover:text-white" title={`锁定 ${lockKey}`}>
-                    {trackLocks[lockKey] ? <Lock className="w-2.5 h-2.5 text-amber-400" /> : <Unlock className="w-2.5 h-2.5 opacity-50" />}
-                  </button>
+                  {lockButton(lockKey)}
                   <button onClick={() => toggleTrackMute(lockKey)} className="p-0.5 text-zinc-400 hover:text-white" title={`隐藏/显示 ${lockKey}（影响预览、成片和默认 SRT）`}>
                     {isMuted ? <EyeOff className="w-2.5 h-2.5 text-red-400" /> : <Eye className="w-2.5 h-2.5" />}
                   </button>
                   {ti > 0 && (
-                    <button onClick={() => removeSubtitleTrack(ti)} className="px-0.5 text-zinc-500 hover:text-red-400 text-[10px]" title={`移除 ${lockKey}`}>×</button>
+                    <TrackOptions track={lockKey} count={project.subtitles.filter(s => s.track_index === ti).length}
+                      remove={() => removeSubtitleTrack(ti)} />
                   )}
                 </div>
               </div>
@@ -2300,14 +2381,13 @@ export const Timeline: React.FC = () => {
                   <span>{tr} 画中画</span>
                 </span>
                 <div className="flex items-center gap-0.5 shrink-0">
-                  <button onClick={() => toggleTrackLock(tr)} className="p-0.5 text-zinc-400 hover:text-white" title={`锁定 ${tr}`}>
-                    {trackLocks[tr] ? <Lock className="w-2.5 h-2.5 text-amber-400" /> : <Unlock className="w-2.5 h-2.5 opacity-50" />}
-                  </button>
+                  {lockButton(tr)}
                   <button onClick={() => toggleTrackHidden(tr)} className="p-0.5 text-zinc-400 hover:text-white" title={`隐藏/显示 ${tr}`}>
                     {isHidden ? <EyeOff className="w-2.5 h-2.5 text-red-400" /> : <Eye className="w-2.5 h-2.5" />}
                   </button>
                   {tr !== 'V2' && (
-                    <button onClick={() => removeVideoTrack(tr)} className="px-0.5 text-zinc-500 hover:text-red-400 text-[10px]" title={`移除视频轨 ${tr}`}>×</button>
+                    <TrackOptions track={tr} count={project.clips.filter(c => c.track === tr).length}
+                      remove={() => removeVideoTrack(tr)} />
                   )}
                 </div>
               </div>
@@ -2321,9 +2401,7 @@ export const Timeline: React.FC = () => {
               <span>V1 主轨</span>
             </span>
             <div className="flex items-center gap-0.5 shrink-0">
-              <button onClick={() => toggleTrackLock('V1')} className="p-0.5 text-zinc-400 hover:text-white" title="锁定主轨">
-                {trackLocks['V1'] ? <Lock className="w-3 h-3 text-amber-400" /> : <Unlock className="w-3 h-3 opacity-50" />}
-              </button>
+              {lockButton('V1', '主轨')}
               <button onClick={() => toggleTrackHidden('V1_AUDIO')} className="p-0.5 text-zinc-400 hover:text-white" title="静音主轨视频原声">
                 {trackHidden['V1_AUDIO'] ? <VolumeX className="w-3 h-3 text-red-400" /> : <Volume2 className="w-3 h-3" />}
               </button>
@@ -2372,9 +2450,7 @@ export const Timeline: React.FC = () => {
                   <span>{aKey} 音频</span>
                 </span>
                 <div className="flex items-center gap-0.5 shrink-0">
-                  <button onClick={() => toggleTrackLock(aKey)} className="p-0.5 text-zinc-400 hover:text-white" title={`锁定 ${aKey}`}>
-                    {trackLocks[aKey] ? <Lock className="w-2.5 h-2.5 text-amber-400" /> : <Unlock className="w-2.5 h-2.5 opacity-50" />}
-                  </button>
+                  {lockButton(aKey)}
                   <button onClick={() => toggleTrackHidden(aKey)} className="p-0.5 text-zinc-400 hover:text-white" title={`静音 ${aKey}`}>
                     {isMuted ? <VolumeX className="w-2.5 h-2.5 text-red-400" /> : <Volume2 className="w-2.5 h-2.5" />}
                   </button>
@@ -2388,7 +2464,8 @@ export const Timeline: React.FC = () => {
                     S
                   </button>
                   {ai > 0 && (
-                    <button onClick={() => removeAudioTrack(ai)} className="px-0.5 text-zinc-500 hover:text-red-400 text-[10px]" title={`移除 ${aKey}`}>×</button>
+                    <TrackOptions track={aKey} count={bgmClips.filter(b => b.track_index === ai).length
+                      + voiceovers.filter(v => (v.track_index ?? 1) === ai).length} remove={() => removeAudioTrack(ai)} />
                   )}
                 </div>
               </div>
@@ -2399,6 +2476,7 @@ export const Timeline: React.FC = () => {
         {/* Scrollable Multi-Track Canvas */}
         <div
           ref={scrollRef}
+          data-scrubbing={scrubbing ? '' : undefined}
           onScroll={(e) => {
             const el = e.currentTarget
             setScrollWindow({ left: el.scrollLeft, width: el.clientWidth || 1200 })
@@ -2428,12 +2506,25 @@ export const Timeline: React.FC = () => {
             const target = e.target as Element
             const lane = target.closest<HTMLElement>('[data-track-key]')
             const node = target.closest<HTMLElement>('[data-item-kind]')
-            if (lane && trackLocks[lane.dataset.trackKey!] && (node || lane.classList.contains('tl-stem'))) {
+            const ref = node ? { kind: node.dataset.itemKind as ItemKind, id: node.dataset.itemId! } : undefined
+            const locked = lane && trackLocks[lane.dataset.trackKey!]
+            const blank = target === lane || target.classList.contains('tl-canvas')
+            const onLine = lane && hitsPlayhead(e, clientXToPx(e.clientX))
+            if (plainSelect(e) && (blank || onLine)) {
+              e.stopPropagation()
+              setScrubbing({ startX: e.clientX, item: locked ? undefined : ref })
+              if (!onLine) {
+                clearAllSelections()
+                setPlayhead(clientXToTime(e.clientX))
+              }
+              return
+            }
+            if (locked && (node || lane.classList.contains('tl-stem'))) {
+              if (!e.shiftKey && !e.ctrlKey && !e.metaKey) clearAllSelections()
               e.stopPropagation()
               return
             }
-            if (!node) return
-            const ref = { kind: node.dataset.itemKind as ItemKind, id: node.dataset.itemId! }
+            if (!ref) return
             if (toolMode === 'razor') {
               e.stopPropagation()
               editAtTime('split', ref, clientXToTime(e.clientX))
@@ -2451,11 +2542,13 @@ export const Timeline: React.FC = () => {
               e.stopPropagation()
               const refs = selectionRefs(state)
               const found = refs.find(r => r.kind === ref.kind && r.id === ref.id)
-              selectItems(found ? refs.filter(r => r !== found) : [ref, ...refs])
+              const group = groupIds.get(ref.kind + ':' + ref.id)
+              selectItems(found ? refs.filter(r => r !== found && (!group || groupIds.get(r.kind + ':' + r.id) !== group)) : [ref, ...refs])
             }
           }}
           onMouseMove={handleTrackMouseMove}
-          onMouseLeave={() => {
+          onMouseLeave={e => {
+            e.currentTarget.removeAttribute('data-playhead-hit')
             setSkimmerTime(null)
             setRazorHoverX(null)
           }}
@@ -2480,7 +2573,7 @@ export const Timeline: React.FC = () => {
               const sx = Math.max(0, e.clientX - rect.left + el.scrollLeft)
               const sy = Math.max(0, e.clientY - rect.top)
               const initM = { startX: sx, startY: sy, curX: sx, curY: sy }
-              additiveSelection.current = e.ctrlKey || e.metaKey || e.shiftKey ? selectionRefs(useEditorStore.getState()) : []
+              additiveSelection.current = e.ctrlKey || e.metaKey ? selectionRefs(useEditorStore.getState()) : []
               marqueeRef.current = initM
               setMarquee(initM)
             }
@@ -2502,7 +2595,11 @@ export const Timeline: React.FC = () => {
           }`}
         >
           <div style={{ width: timelineWidth, minWidth: '100%' }} className="tl-canvas">
-            <div onMouseDown={handleRulerMouseDown} className="tl-ruler"
+            <div onMouseDown={e => {
+              if (e.button !== 0) return
+              setScrubbing({ startX: e.clientX })
+              setPlayhead(clientXToTime(e.clientX))
+            }} className="tl-ruler"
               style={{ backgroundSize: (tickStep * pxPerSec / 5) + 'px 5px' }}>
               {ticks.map((s) => (
                 <div key={s} style={{ left: s * pxPerSec }} className="tl-tick">
@@ -2523,11 +2620,12 @@ export const Timeline: React.FC = () => {
                     setPlayhead(m.time)
                   }}
                   onContextMenu={(e) => openItemContextMenu(e, 'marker', m.id, `标记点: ${m.label}`)}
-                  style={{ left: m.time * pxPerSec }}
+                  onDoubleClick={() => setMarkerEdit(m)}
+                  style={{ left: m.time * pxPerSec, color: m.color || '#edba72' }}
                   className="absolute top-0.5 -ml-1.5 z-20 cursor-pointer"
-                  title={`${m.label} (${formatTimecode(m.time)}) — 点击跳转，右键菜单`}
+                  title={`${m.label} (${formatFrameTime(m.time, project.fps)}) — 点击跳转，右键菜单`}
                 >
-                  <Bookmark size={14} className="text-[#edba72] fill-current" />
+                  <Bookmark size={14} className="fill-current" />
                 </div>
               ))}
             </div>
@@ -2557,12 +2655,11 @@ export const Timeline: React.FC = () => {
                           })
                         }}
                         onContextMenu={(e) => {
-                          selectAdjustment(adj.id)
                           openItemContextMenu(e, 'adj', adj.id, adj.name, Boolean(trackLocks['ADJ']))
                         }}
                         style={{ left: adj.timeline_start * pxPerSec, width: Math.max(2, adj.duration * pxPerSec) }}
                         className="tl-clip tl-subclip group cursor-grab active:cursor-grabbing"
-                        data-item-kind="adj" data-item-id={adj.id}
+                        data-item-kind="adj" data-item-id={adj.id} data-group={groupIds.get('adj:' + adj.id)}
                         data-linked={linkedIds.has('adj:' + adj.id)} data-selected={isSel}
                         title={`${adj.name}（点击右侧调色面板统一调色/套 LUT · 拖动平移 · 拖左右边调时长）`}
                       >
@@ -2623,15 +2720,14 @@ export const Timeline: React.FC = () => {
                           if (tryStartExistingGroupDrag(e, 'fx', ef.id, ef.timeline_start)) return
                           selectEffect(ef.id)
                           if (trackLocks['FX']) return
-                          setEfDragState({ efId: ef.id, mode: 'move', startX: e.clientX, origStart: ef.timeline_start, origDur: ef.duration })
+                          setEfDragState({ efId: ef.id, originalRegion: ef.region, mode: 'move', startX: e.clientX, origStart: ef.timeline_start, origDur: ef.duration })
                         }}
                         onContextMenu={(e) => {
-                          selectEffect(ef.id)
                           openItemContextMenu(e, 'fx', ef.id, ef.name, Boolean(trackLocks['FX']))
                         }}
                         style={{ left: ef.timeline_start * pxPerSec, width: Math.max(2, ef.duration * pxPerSec) }}
                         className="tl-clip tl-subclip group cursor-grab active:cursor-grabbing"
-                        data-item-kind="fx" data-item-id={ef.id}
+                        data-item-kind="fx" data-item-id={ef.id} data-group={groupIds.get('fx:' + ef.id)}
                         data-linked={linkedIds.has('fx:' + ef.id)} data-selected={isSel}
                         title={`${ef.name} (强度 ${Math.round(ef.intensity * 100)}%) — 拖动平移 · 拖边缘改时长`}
                       >
@@ -2655,7 +2751,7 @@ export const Timeline: React.FC = () => {
                               onMouseDown={(e) => {
                                 e.stopPropagation()
                                 selectEffect(ef.id)
-                                setEfDragState({ efId: ef.id, mode: 'left', startX: e.clientX, origStart: ef.timeline_start, origDur: ef.duration })
+                                setEfDragState({ efId: ef.id, originalRegion: ef.region, mode: 'left', startX: e.clientX, origStart: ef.timeline_start, origDur: ef.duration })
                               }}
                               className="absolute left-0 top-0 bottom-0 w-1.5 hover:bg-white/80 cursor-ew-resize rounded-l"
                             />
@@ -2663,7 +2759,7 @@ export const Timeline: React.FC = () => {
                               onMouseDown={(e) => {
                                 e.stopPropagation()
                                 selectEffect(ef.id)
-                                setEfDragState({ efId: ef.id, mode: 'right', startX: e.clientX, origStart: ef.timeline_start, origDur: ef.duration })
+                                setEfDragState({ efId: ef.id, originalRegion: ef.region, mode: 'right', startX: e.clientX, origStart: ef.timeline_start, origDur: ef.duration })
                               }}
                               className="absolute right-0 top-0 bottom-0 w-1.5 hover:bg-white/80 cursor-ew-resize rounded-r"
                             />
@@ -2694,12 +2790,11 @@ export const Timeline: React.FC = () => {
                           setStkDragState({ stkId: stk.id, mode: 'move', startX: e.clientX, origStart: stk.timeline_start, origDur: stk.duration })
                         }}
                         onContextMenu={(e) => {
-                          selectSticker(stk.id)
                           openItemContextMenu(e, 'stk', stk.id, stk.name, Boolean(trackLocks['STK']))
                         }}
                         style={{ left: stk.timeline_start * pxPerSec, width: Math.max(2, stk.duration * pxPerSec) }}
                         className="tl-clip tl-subclip group cursor-grab active:cursor-grabbing"
-                        data-item-kind="stk" data-item-id={stk.id}
+                        data-item-kind="stk" data-item-id={stk.id} data-group={groupIds.get('stk:' + stk.id)}
                         data-linked={linkedIds.has('stk:' + stk.id)} data-selected={isSel}
                         title={`贴纸: ${stk.name} — 拖动平移 · 拖左右边调时长 · 预览画面可直接拖放缩放旋转`}
                       >
@@ -2767,12 +2862,11 @@ export const Timeline: React.FC = () => {
                         })
                       }}
                       onContextMenu={(e) => {
-                        selectOverlay(ov.id)
                         openItemContextMenu(e, 'ov', ov.id, ov.text, Boolean(trackLocks['OV']))
                       }}
                       style={{ left: ov.timeline_start * pxPerSec, width: Math.max(2, ov.duration * pxPerSec) }}
                       className="tl-clip tl-subclip group cursor-grab active:cursor-grabbing"
-                      data-item-kind="ov" data-item-id={ov.id}
+                      data-item-kind="ov" data-item-id={ov.id} data-group={groupIds.get('ov:' + ov.id)}
                       data-linked={linkedIds.has('ov:' + ov.id)} data-selected={isOvSel}
                       title={`标题/角标贴片: ${ov.text}`}
                     >
@@ -2852,12 +2946,11 @@ export const Timeline: React.FC = () => {
                             })
                           }}
                           onContextMenu={(e) => {
-                            selectSubtitle(sub.id)
                             openItemContextMenu(e, 'sub', sub.id, sub.text || '字幕', isLocked)
                           }}
                           style={{ left: x, width: w }}
                           className="tl-clip tl-subclip group cursor-grab active:cursor-grabbing"
-                          data-item-kind="sub" data-item-id={sub.id}
+                          data-item-kind="sub" data-item-id={sub.id} data-group={groupIds.get('sub:' + sub.id)}
                           data-linked={linkedIds.has('sub:' + sub.id)} data-selected={isSel}
                         >
                           <span className="truncate pointer-events-none">{sub.text || '（空字幕）'}</span>
@@ -2992,9 +3085,11 @@ export const Timeline: React.FC = () => {
                               ? 'cursor-pointer'
                               : 'cursor-grab active:cursor-grabbing'
                         } ${isHidden ? 'opacity-40' : ''}`}
-                        data-item-kind="clip" data-item-id={c.id}
+                        data-item-kind="clip" data-item-id={c.id} data-group={groupIds.get('clip:' + c.id)}
                         data-linked={linkedIds.has('clip:' + c.id)} data-selected={isSel}
-                        title={`${asset?.name || '画中画'} (${dur.toFixed(1)}s) — 左右拖平移 · 上下拖跨视频轨(可拖回 V1 主轨或拖到顶建新轨) · 拖左右边裁剪`}
+                        data-offline={!!asset?.source_missing}
+                        title={clipTitle(c.compound_label || asset?.name || '画中画', c.timeline_start, dur, project.fps, asset?.source_missing)
+                          + ' · 左右拖动平移，上下拖动跨轨，拖动边缘裁剪'}
                       >
                         {stripUrl && (
                           <div
@@ -3037,11 +3132,10 @@ export const Timeline: React.FC = () => {
                             {c.is_compound && (
                               <span className="px-1 rounded bg-indigo-400 text-black font-bold text-[8px] shrink-0">复合</span>
                             )}
-                            <span className="truncate text-[10px] font-medium drop-shadow">
-                              {c.is_compound && c.compound_label ? c.compound_label : asset?.name || '画中画'}
-                            </span>
+                            <ClipName name={c.is_compound && c.compound_label ? c.compound_label : asset?.name || '画中画'} width={w} />
                           </div>
-                          <div className="flex items-center gap-1 shrink-0">
+                          <div className="tl-badges">
+                            {asset?.source_missing && <span className="tl-offline">脱机</span>}
                             {c.color.lut_enabled && c.color.lut_id && (
                               <span className="px-1 rounded bg-emerald-500/35 border border-emerald-400/50 text-emerald-200 text-[8px] font-mono">
                                 LUT
@@ -3056,7 +3150,7 @@ export const Timeline: React.FC = () => {
                                 <span className="px-1 rounded bg-cyan-500/35 text-cyan-200 text-[8px]">人声</span>
                               ) : null
                             )}
-                            <span className="text-[9px] font-mono text-violet-200/80 drop-shadow">{dur.toFixed(1)}s</span>
+                            <span className="tl-duration">{dur >= 60 ? formatFrameTime(dur, project.fps) : dur.toFixed(1) + 's'}</span>
                           </div>
                         </div>
                         {/* Visual Draggable Keyframe Diamonds (◆) on V2..V8 Clips */}
@@ -3140,12 +3234,11 @@ export const Timeline: React.FC = () => {
               {!v1Layout.length && !trackLocks.V1 && <div className="tl-empty-primary">
                 <Film size={16} /> 拖入视频或图片
               </div>}
-              {v1Layout.map(({ clip, x, w }, idx) => {
+              {v1Layout.map(({ clip, x, w, prev }, idx) => {
                 const asset = project.assets.find((a) => a.id === clip.asset_id)
                 const isSel = selectedClipId === clip.id || selectedClipIds.includes(clip.id)
                 const isLocked = Boolean(trackLocks['V1'])
                 const stripUrl = asset?.filmstrip_url ? resolveApiUrl(asset.filmstrip_url) : null
-                const prev = v1Layout[idx - 1]?.clip
                 const prevActive = prev && !prev.disabled && !clip.disabled && prev.timeline_start + clipDuration(prev) >= clip.timeline_start - 0.002
                 const hasTrans = Boolean(clip.transition_in && clip.transition_in.type !== 'none')
                 const dur = clipDuration(clip)
@@ -3184,11 +3277,13 @@ export const Timeline: React.FC = () => {
                             ? 'cursor-pointer'
                             : 'cursor-grab active:cursor-grabbing'
                       }`}
-                      data-item-kind="clip" data-item-id={clip.id}
+                      data-item-kind="clip" data-item-id={clip.id} data-group={groupIds.get('clip:' + clip.id)}
                       data-linked={linkedIds.has('clip:' + clip.id)} data-selected={isSel}
                       data-disabled={!!clip.disabled}
                       data-compound={!!clip.is_compound}
-                      title={`${asset?.name || '主轨片段'} (${dur.toFixed(1)}s) — 左右拖排序/平移 · 向上拖可直接移至 V2~V8 画中画轨`}
+                      data-offline={!!asset?.source_missing}
+                      title={clipTitle(clip.compound_label || asset?.name || '主轨片段', clip.timeline_start, dur, project.fps, asset?.source_missing)
+                        + ' · 左右拖动排序或平移，向上拖动移至画中画轨'}
                     >
                       {stripUrl && !clip.disabled && (
                         <div
@@ -3202,9 +3297,7 @@ export const Timeline: React.FC = () => {
                       )}
                       <div className="tl-clip-title">
                         <div className="flex items-center gap-1 flex-1 min-w-0">
-                          <span className="truncate font-medium text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]">
-                            {clip.is_compound && clip.compound_label ? clip.compound_label : asset?.name || '片段'}
-                          </span>
+                          <ClipName name={clip.is_compound && clip.compound_label ? clip.compound_label : asset?.name || '片段'} width={w} />
                         </div>
                         <div className="tl-badges">
                           {asset?.source_missing && (
@@ -3225,7 +3318,7 @@ export const Timeline: React.FC = () => {
                           {clip.audio.vocals_volume <= 0.01 && clip.audio.background_volume <= 0.01 && (
                             <span className="text-[8px] px-1 rounded bg-zinc-700/90 text-zinc-200">静音</span>
                           )}
-                          <span className="tl-duration">{dur.toFixed(1)}s</span>
+                          <span className="tl-duration">{dur >= 60 ? formatFrameTime(dur, project.fps) : dur.toFixed(1) + 's'}</span>
                         </div>
                       </div>
                       {/* Visual Draggable Keyframe Diamonds (◆) right on V1 clips */}
@@ -3300,14 +3393,14 @@ export const Timeline: React.FC = () => {
                     </div>
 
                     {/* Seam Transition Button (⋈) */}
-                    {prevActive && !isLocked && (
+                    {prevActive && !isLocked && (w >= 20 || isSel || hasTrans) && (
                       <button
                         onClick={(e) => {
                           e.stopPropagation()
                           setContextMenu(null)
                           setTransitionPopover({
-                            x: Math.min(e.clientX, window.innerWidth - 265),
-                            y: Math.min(e.clientY - 190, window.innerHeight - 282),
+                            x: Math.max(8, Math.min(e.clientX, window.innerWidth - 278)),
+                            y: Math.min(e.clientY - 200, window.innerHeight - 405),
                             clipId: clip.id,
                           })
                         }}
@@ -3317,7 +3410,8 @@ export const Timeline: React.FC = () => {
                             ? 'bg-[#00D4DA] border-white text-[#090B0E] shadow'
                             : 'bg-[#1D2028]/90 border-[#3B4252] text-zinc-400 hover:text-white hover:border-[#00D4DA]'
                         }`}
-                        title={hasTrans ? `转场: ${clip.transition_in?.type} (${clip.transition_in?.duration}s)` : '点击添加片段接缝转场'}
+                        data-seam={clip.id}
+                        title={hasTrans ? `转场 · ${TRANSITION_OPTIONS.find(v => v.value === clip.transition_in?.type)?.label} · ${computeTransitionOverlap(prev, clip).toFixed(2)} 秒` : '点击添加片段接缝转场'}
                       >
                         ⋈
                       </button>
@@ -3445,6 +3539,8 @@ export const Timeline: React.FC = () => {
                     <span className="tl-hint">音频与旁白</span>}
 
                   {/* BGM / SFX / Extracted Audio Clips */}
+                  {laneBgms.filter(b=>b.loop).map(b=>
+                    <LoopTrail key={'loop-'+b.id} item={b} end={totalDur} scale={pxPerSec}/>)}
                   {laneBgms.map((bgm) => {
                     const s0 = bgm.source_start || 0
                     const s1 = bgm.source_end > s0 ? bgm.source_end : bgm.duration
@@ -3477,17 +3573,17 @@ export const Timeline: React.FC = () => {
                           })
                         }}
                         onContextMenu={(e) => {
-                          selectBgm(bgm.id)
                           openItemContextMenu(e, 'bgm', bgm.id, bgm.name, isLocked)
                         }}
                         style={{ left: x, width: w }}
                         className={`tl-clip group ${
                           toolMode === 'razor' ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'
                         } ${isMuted || bgm.disabled ? 'opacity-40' : ''}`}
-                        data-item-kind="bgm" data-item-id={bgm.id}
+                        data-item-kind="bgm" data-item-id={bgm.id} data-group={groupIds.get('bgm:' + bgm.id)}
                         data-linked={linkedIds.has('bgm:' + bgm.id)} data-selected={isSel}
                         data-extracted={isExtracted}
-                        title={`${bgm.name} (${dur.toFixed(1)}s) — 左右拖平移 · 上下拖跨音频轨(A1..A8) · 拖左右边裁剪 · 剃刀/Ctrl+B分割`}
+                        title={clipTitle(bgm.name, bgm.timeline_start, dur, project.fps)
+                          + ' · 左右拖动平移，上下拖动跨轨，拖动边缘裁剪'}
                       >
                         <div className="tl-audio-wave">
                           <ClipWaveformCanvas
@@ -3502,7 +3598,7 @@ export const Timeline: React.FC = () => {
                           />
                         </div>
                         <div className="tl-audio-title">
-                          <span className="truncate font-medium drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]">{bgm.name}</span>
+                          <ClipName name={bgm.name} width={w} />
                           <div className="flex items-center gap-0.5 shrink-0">
                             {(bgm.speed ?? 1) !== 1 && (
                               <span className="text-[8px] px-1 rounded bg-black/50 text-amber-300">{bgm.speed}x</span>
@@ -3661,14 +3757,13 @@ export const Timeline: React.FC = () => {
                           })
                         }}
                         onContextMenu={(e) => {
-                          selectVoiceover(vo.id)
                           openItemContextMenu(e, 'vo', vo.id, vo.name, isLocked)
                         }}
                         style={{ left: vo.timeline_start * pxPerSec, width: Math.max(2, effDur * pxPerSec) }}
                         className={`tl-clip tl-narration group ${
                           toolMode === 'razor' ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'
                         } ${isMuted || vo.disabled ? 'opacity-40' : ''}`}
-                        data-item-kind="vo" data-item-id={vo.id}
+                        data-item-kind="vo" data-item-id={vo.id} data-group={groupIds.get('vo:' + vo.id)}
                         data-linked={linkedIds.has('vo:' + vo.id)} data-selected={isSel}
                         title={`${vo.name} (${effDur.toFixed(1)}s) — 拖动平移/跨轨 · 拖左右边裁剪 · 悬停可重录`}
                       >
@@ -3826,24 +3921,27 @@ export const Timeline: React.FC = () => {
           onClick={() => pasteClip(blankMenu.at, undefined, blankMenu.track)}>粘贴到此处</button>
         {blankMenu.track === 'V1' && !magnetEnabled && v1All.some(c => !c.disabled && c.timeline_start > blankMenu.at) &&
           <button className="text-left px-2" onClick={() => closeGapAt(blankMenu.at)}>删除主轨空隙</button>}
+        {blankMenu.track === 'V1' && !magnetEnabled &&
+          <button className="text-left px-2" onClick={closeAllGaps}>消除全部主轨空隙</button>}
         <button className="text-left px-2" onClick={() => { setPlayhead(blankMenu.at); addMarkerAtPlayhead() }}>添加标记</button>
       </div>}
 
-      {/* Seam Transition Popover (12 Jianying Pro Transitions) */}
+      {/* Transition editor anchored at the incoming clip. */}
       {transitionPopover && trClip && (
         <div
-          style={{ left: transitionPopover.x, top: Math.max(16, transitionPopover.y - 60) }}
+          role="dialog" aria-label="片段接缝转场"
+          style={{ left: transitionPopover.x, top: Math.max(8, transitionPopover.y), maxHeight:'calc(100vh - 16px)', overflowY:'auto' }}
           onClick={(e) => e.stopPropagation()}
           className="fixed z-50 w-64 bg-[#1C1E24] border border-[#323744] rounded-lg shadow-2xl p-2.5 space-y-2 text-xs"
         >
-          <div className="font-semibold text-[#00D4DA] text-[11px]">片段接缝转场 (12 种)</div>
+          <div className="font-semibold text-[#00D4DA] text-[11px]">片段接缝转场 · {TRANSITION_OPTIONS.length - 1} 种</div>
           <div className="grid grid-cols-2 gap-1 max-h-52 overflow-y-auto pr-0.5">
             {TRANSITION_OPTIONS.map((opt) => {
               const active = (trClip.transition_in?.type ?? 'none') === opt.value
               return (
                 <button
                   key={opt.value}
-                  onClick={() => updateClipTransition(trClip.id, { type: opt.value })}
+                  onClick={() => updateClipTransition({ clipId: trClip.id }, { type: opt.value })}
                   className={`text-left px-2 py-1 rounded text-[11px] transition truncate ${
                     active ? 'bg-[#00D4DA]/20 text-[#00D4DA] font-medium border border-[#00D4DA]/50' : 'text-zinc-300 hover:bg-[#272B35] border border-transparent'
                   }`}
@@ -3861,15 +3959,34 @@ export const Timeline: React.FC = () => {
               </div>
               <input
                 type="range"
-                min={0.2}
-                max={1.5}
+                aria-label="接缝转场时长"
+                min={0.1}
+                max={2}
                 step={0.1}
                 value={trClip.transition_in?.duration ?? 0.4}
-                onChange={(e) => updateClipTransition(trClip.id, { duration: parseFloat(e.target.value) })}
+                onPointerDown={e => { e.currentTarget.setPointerCapture(e.pointerId); changingTransition.current = false }}
+                onLostPointerCapture={() => { changingTransition.current = false }}
+                onChange={e => {
+                  updateClipTransition({ clipId: trClip.id }, { duration: Number(e.target.value) }, changingTransition.current)
+                  changingTransition.current = e.currentTarget.matches(':active')
+                }}
+                onBlur={() => { changingTransition.current = false }}
                 className="w-full"
               />
+              {trDuration + .0001 < (trClip.transition_in?.duration ?? .4) && <div className="text-amber-200 text-[11px]">
+                受相邻片长限制，实际 {trDuration.toFixed(2)} 秒
+              </div>}
             </div>
           )}
+          <div className="grid grid-cols-2 gap-1 pt-2 border-t border-[#323744]">
+            {(['selected','all'] as const).map(scope => <button key={scope}
+              className="rounded text-[11px] py-1.5 bg-[#29333a] hover:text-[#5ce5cb]"
+              onClick={() => updateClipTransition(scope, trClip.transition_in ?? {type:'none', duration:.4})}>
+              {trClip.transition_in?.type && trClip.transition_in.type !== 'none'
+                ? (scope === 'all' ? '应用到全部接缝' : '应用到所选片段')
+                : (scope === 'all' ? '移除主轨全部转场' : '移除所选转场')}
+            </button>)}
+          </div>
         </div>
       )}
 
@@ -3882,7 +3999,7 @@ export const Timeline: React.FC = () => {
         >
           <button onClick={() => { splitAtPlayhead(); setContextMenu(null) }} className="w-full px-3 py-1.5 hover:bg-[#292D38] flex items-center justify-between">
             <span className="flex items-center gap-2"><Scissors className="w-3.5 h-3.5 text-[#00D4DA]" />分割片段</span>
-            <span className="text-[10px] text-zinc-500 font-mono">Ctrl+B</span>
+            <span className="text-[10px] text-zinc-500 font-mono">{keys('Ctrl + B')}</span>
           </button>
           <button onClick={() => { trimLeftAtPlayhead(); setContextMenu(null) }} className="w-full px-3 py-1.5 hover:bg-[#292D38] flex items-center justify-between">
             <span className="flex items-center gap-2"><ArrowLeftToLine className="w-3.5 h-3.5 text-zinc-400" />向左裁剪删除</span>
@@ -3892,6 +4009,11 @@ export const Timeline: React.FC = () => {
             <span className="flex items-center gap-2"><ArrowRightToLine className="w-3.5 h-3.5 text-zinc-400" />向右裁剪删除</span>
             <span className="text-[10px] text-zinc-500 font-mono">W</span>
           </button>
+          {groupButtons}
+          {!ctxClip.is_compound && <button className="w-full px-3 py-1.5 flex items-center gap-2"
+            onClick={() => { setReplaceId(ctxClip.id); setContextMenu(null) }}>
+            <Layers size={14} />替换片段…
+          </button>}
           <button onClick={() => { freezeFrameAtPlayhead(); setContextMenu(null) }} className="w-full px-3 py-1.5 hover:bg-[#292D38] text-sky-300 flex items-center gap-2">
             <Camera className="w-3.5 h-3.5" />
             <span>定格当前帧 (3秒)</span>
@@ -3957,7 +4079,7 @@ export const Timeline: React.FC = () => {
             className="w-full px-3 py-1.5 hover:bg-[#292D38] flex items-center justify-between"
           >
             <span className="flex items-center gap-2"><ArrowRightFromLine className="w-3.5 h-3.5 text-[#00D4DA]" />向右全选（从此片段起）</span>
-            <span className="text-[10px] text-zinc-500 font-mono">Shift+A</span>
+            <span className="text-[10px] text-zinc-500 font-mono">{keys('Shift + A')}</span>
           </button>
           <button
             onClick={() => {
@@ -3967,7 +4089,7 @@ export const Timeline: React.FC = () => {
             className="w-full px-3 py-1.5 hover:bg-[#292D38] flex items-center justify-between"
           >
             <span className="flex items-center gap-2"><ArrowLeftFromLine className="w-3.5 h-3.5 text-[#00D4DA]" />向左全选（到此片段止）</span>
-            <span className="text-[10px] text-zinc-500 font-mono">Alt+A</span>
+            <span className="text-[10px] text-zinc-500 font-mono">{keys('Alt + A')}</span>
           </button>
 
           {/* Move Clip to V1 / V2 / V3 / New Track */}
@@ -4062,6 +4184,11 @@ export const Timeline: React.FC = () => {
           <div className="px-3 py-1 text-[10px] text-zinc-400 border-b border-[#2A2E38] truncate">
             {itemContextMenu.label}
           </div>
+          {itemContextMenu.kind === 'marker' && <button className="w-full px-3 py-1.5 text-left" onClick={() => {
+            setMarkerEdit(markers.find(m => m.id === itemContextMenu.id) ?? null)
+            setItemContextMenu(null)
+          }}>编辑标记…</button>}
+          {itemContextMenu.kind !== 'marker' && !itemContextMenu.locked && groupButtons}
           {itemContextMenu.kind !== 'marker' && !itemContextMenu.locked && (
             <button
               onClick={() => {
@@ -4112,7 +4239,8 @@ export const Timeline: React.FC = () => {
           >
             <span className="flex items-center gap-2">
               <Trash2 className="w-3.5 h-3.5" />
-              <span>{itemContextMenu.locked ? '轨道已锁定' : '删除此项'}</span>
+              <span>{itemContextMenu.locked ? '轨道已锁定' : itemContextMenu.kind !== 'marker' &&
+                groupIds.has(itemContextMenu.kind + ':' + itemContextMenu.id) ? '删除整组' : '删除此项'}</span>
             </span>
             <span className="text-[10px] text-red-400/70 font-mono">Del</span>
           </button>

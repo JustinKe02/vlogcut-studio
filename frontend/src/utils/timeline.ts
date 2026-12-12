@@ -26,10 +26,26 @@ export const TRANSITION_OPTIONS: Array<{ value: TransitionType; label: string }>
   { value: 'dissolve', label: '细腻溶解' },
   { value: 'wipeleft', label: '向左擦除' },
   { value: 'wiperight', label: '向右擦除' },
+  { value: 'wipeup', label: '向上擦除' },
+  { value: 'wipedown', label: '向下擦除' },
+  { value: 'wipetl', label: '向左上擦除' },
+  { value: 'wipetr', label: '向右上擦除' },
+  { value: 'wipebl', label: '向左下擦除' },
+  { value: 'wipebr', label: '向右下擦除' },
   { value: 'slideright', label: '向右推拉' },
   { value: 'slideleft', label: '向左推拉' },
+  { value: 'slideup', label: '向上推拉' },
+  { value: 'slidedown', label: '向下推拉' },
   { value: 'smoothleft', label: '丝滑左切' },
+  { value: 'smoothright', label: '丝滑右切' },
+  { value: 'smoothup', label: '丝滑上切' },
+  { value: 'smoothdown', label: '丝滑下切' },
   { value: 'circleopen', label: '圆形揭开' },
+  { value: 'circleclose', label: '圆形收拢' },
+  { value: 'vertopen', label: '左右拉开' },
+  { value: 'vertclose', label: '左右合拢' },
+  { value: 'horzopen', label: '上下拉开' },
+  { value: 'horzclose', label: '上下合拢' },
   { value: 'zoomin', label: '拉近变焦' },
   { value: 'pixelize', label: '像素马赛克' },
 ]
@@ -41,6 +57,13 @@ export const EFFECT_CATALOG: Array<{
   desc: string
   defaultIntensity: number
 }> = [
+  { type: 'mosaic', name: '局部马赛克', category: '局部', desc: '框选区域，添加位置关键帧', defaultIntensity: 0.65 },
+  { type: 'region_blur', name: '局部模糊', category: '局部', desc: '只虚化框内画面，可跟随移动', defaultIntensity: 0.65 },
+  { type: 'spotlight', name: '区域聚光', category: '局部', desc: '压暗四周，突出主体', defaultIntensity: 0.55 },
+  { type: 'mono', name: '黑白影像', category: '色彩', desc: '调节彩色与黑白的混合比例', defaultIntensity: 1 },
+  { type: 'sepia', name: '怀旧棕调', category: '色彩', desc: '暖色老照片质感', defaultIntensity: 0.85 },
+  { type: 'glow', name: '柔光晕染', category: '镜头', desc: '以模糊高光叠加柔亮光晕', defaultIntensity: 0.48 },
+  { type: 'quad', name: '四格分屏', category: '分屏', desc: '同一画面分成四格同步播放', defaultIntensity: 1 },
   { type: 'cinema_bars', name: '电影宽银幕黑边', category: '氛围', desc: '上下 2.35:1 电影遮幅黑边', defaultIntensity: 0.7 },
   { type: 'retro_vignette', name: '胶片暗角复古', category: '复古', desc: '复古暖调暗角与柔光氛围', defaultIntensity: 0.6 },
   { type: 'film_grain', name: '胶片颗粒质感', category: '复古', desc: '模拟 35mm 电影胶片颗粒', defaultIntensity: 0.45 },
@@ -558,7 +581,7 @@ export function getVideoTrackCount(project: ProjectState): number {
 }
 
 export function getAudioTrackCount(project: ProjectState): number {
-  let maxTrack = Math.max(2, project.audio_track_count ?? 2)
+  let maxTrack = Math.max(1, project.audio_track_count ?? 2)
   for (const b of project.bgm_clips || []) {
     const ti = (b.track_index ?? 0) + 1
     if (ti > maxTrack) maxTrack = ti
@@ -758,6 +781,9 @@ export function mapSubtitlesToTimeline(project: ProjectState): MappedSubtitle[] 
         clip_id: '',
         track_index: trackIdx,
         is_standalone: true,
+        words: (sub.words ?? []).filter(w => !w.deleted).map(w => ({
+          word:w.word, start:Math.min(e,Math.max(s,w.start)), end:Math.min(e,Math.max(s,w.end)),
+        })),
         style_override: sub.style_override ?? null,
       })
       continue
@@ -805,9 +831,23 @@ export function mapSubtitlesToTimeline(project: ProjectState): MappedSubtitle[] 
   return out
 }
 
-/**
- * Slice any active V1 clips overlapping [cutStart, cutEnd] on assetId and mark the cut piece disabled.
- */
+/** Approximate total time affected across all uses of this source on the main track. */
+export function transcriptEditDuration(clips: TimelineClip[], sub: SubtitleSegment): number {
+  if (!sub.asset_id || (!sub.deleted && sub.source_end - sub.source_start < .06)) return 0
+  let duration = 0
+  for (const c of clips) {
+    if (c.track !== 'V1' || c.asset_id !== sub.asset_id || !!c.disabled !== !!sub.deleted) continue
+    const start = Math.max(c.source_start, sub.source_start)
+    const end = Math.min(c.source_end, sub.source_end)
+    if (end - start < (sub.deleted ? .04 : .05)) continue
+    // Restoration enables the entire disabled slice, including any padding.
+    duration += sub.deleted ? clipDuration(c) :
+      sourceOffsetToTimelineOffset(c, end - c.source_start) - sourceOffsetToTimelineOffset(c, start - c.source_start)
+  }
+  return duration
+}
+
+/** Disable overlapping parts of the active V1 clips for this source. */
 export function cutSourceIntervalOnV1(
   clips: TimelineClip[],
   assetId: string,

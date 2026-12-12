@@ -7,6 +7,7 @@ import { api } from '../api/client'
 import { saveCurrentProject, useEditorStore } from '../store/editorStore'
 import { useInspectionStore } from '../store/inspectionStore'
 import type { AspectRatio } from '../types'
+import { WorkspaceMenu } from './WorkspaceMenu'
 
 export const TopBar: React.FC = () => {
   const project = useEditorStore((s) => s.project)
@@ -73,7 +74,7 @@ export const TopBar: React.FC = () => {
           <FolderOpen size={16}/><span>草稿箱</span>
         </button>
         {project && <>
-          <input aria-label="工程名称" className="vc-project-name" value={project.name} title="点击重命名工程"
+          <input aria-label="工程名称" className="vc-project-name" value={project.name} title={project.name + ' · 点击重命名工程'}
             onChange={e=>setProjectName(e.target.value)} placeholder="工程名称"
             onKeyDown={e=>{ if (e.key==='Enter' && !e.nativeEvent.isComposing) e.currentTarget.blur() }} />
           <button className="vc-saved" data-state={saveStatus} aria-live="polite"
@@ -105,6 +106,7 @@ export const TopBar: React.FC = () => {
           </select>
         </label>}
         <span className="vc-vline"/>
+        <WorkspaceMenu inspecting={workspaceMode==='inspect'}/>
         <div className="relative" ref={panelRef}>
           <button className="vc-btn" onClick={()=>setShowTasks(!showTasks)} aria-expanded={showTasks} aria-label="后台任务"
             title={runningTasks.length ? latestTask.title+' '+Math.round(latestTask.progress)+'%' : '后台任务 ('+tasks.length+')'}>
@@ -202,9 +204,9 @@ export const TopBar: React.FC = () => {
         <button className="vc-btn" aria-label="快捷键" title="键盘快捷键 (?)"
           onClick={()=>setShortcutsModalOpen(true)}><Keyboard size={18}/></button>
         <span className="vc-vline"/>
-        <button className="vc-btn vc-send" onClick={()=>openExportModal('jianying')} aria-label="导入剪映"
-          title="导出到剪映草稿"><Clapperboard size={16}/><span>导入剪映</span></button>
-        <button className="vc-primary vc-export" onClick={()=>openExportModal('mp4')} title="导出成片 (Ctrl+E)">
+        <button className="vc-btn vc-send" onClick={()=>openExportModal('jianying')} aria-label="导出至剪映"
+          title="导出至剪映草稿"><Clapperboard size={16}/><span>导出至剪映</span></button>
+        <button className="vc-primary vc-export" onClick={()=>openExportModal('mp4')} title={workspaceMode==='inspect' ? '导出成片' : '导出成片 (Ctrl+E)'}>
           <Download size={16}/>导出成片
         </button>
       </div>

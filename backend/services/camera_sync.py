@@ -1,6 +1,8 @@
 """Synchronise local cameras. Secondary time = rate * master time + offset."""
+from collections import OrderedDict
 from pathlib import Path
 import subprocess
+from threading import Lock
 
 import numpy as np
 from scipy.signal import correlate
@@ -10,6 +12,16 @@ from config import FFMPEG_BIN
 _SAMPLE_RATE = 2000
 _SEARCH = 120
 _LIMIT = 3600
+
+# Keep timing coefficients only. Reopening the sound panel or adding one
+# angle should not require decoding every hour-long recording again.
+_fits: OrderedDict[tuple, dict] = OrderedDict()
+_fit_lock = Lock()
+
+
+def _identity(path: Path) -> tuple:
+    stat = path.stat()
+    return (path.resolve(), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
 def _decode(path: Path) -> np.ndarray:
@@ -107,22 +119,48 @@ def sync_cameras(master: Path, secondary: Path) -> dict:
     return estimate_alignment(_decode(master), _decode(secondary))
 
 
-def align_camera_group(master: Path, cameras: list[tuple[str, Path | None]]):
+def align_camera_group(master: Path, cameras: list[tuple[str, Path | None]], *, reuse: bool = False):
     """One reference decode, one secondary at a time. Yield partial successes."""
     try:
-        reference = _decode(master)
-    except (ValueError, OSError, subprocess.TimeoutExpired):
-        yield {"fatal": "主机位声音读取失败或超时，请检查原文件"}
+        master_key = _identity(master)
+    except OSError:
+        yield {"fatal": "无法访问主机位，请检查原文件"}
         return
+    reference = None
     for asset_id, path in cameras:
         if path is None:
             yield {"id": asset_id, "error": "录像缺失、无声、重复或超过 60 分钟"}
             continue
         try:
+            key = master_key, _identity(path)
+            with _fit_lock:
+                cached = _fits.get(key) if reuse else None
+                if cached is not None:
+                    _fits.move_to_end(key)
+                else:
+                    _fits.pop(key, None)
+            if _identity(master) != master_key:
+                yield {"fatal": "主机位文件已变化，请重新分析"}
+                return
+            if cached is not None:
+                yield {"id": asset_id, "sync": cached.copy(), "cached": True}
+                continue
+            if reference is None:
+                try:
+                    reference = _decode(master)
+                except (ValueError, OSError, subprocess.TimeoutExpired):
+                    yield {"fatal": "主机位声音读取失败或超时，请检查原文件"}
+                    return
             alignment = estimate_alignment(reference, _decode(path))
+            if key != (_identity(master), _identity(path)):
+                raise ValueError("分析期间录像已变化，请重新分析")
         except ValueError as exc:
             yield {"id": asset_id, "error": str(exc)}
         except (OSError, subprocess.TimeoutExpired):
             yield {"id": asset_id, "error": "无法读取此路声音或解码超时"}
         else:
+            with _fit_lock:
+                _fits[key] = alignment.copy()
+                if len(_fits) > 128:
+                    _fits.popitem(last=False)
             yield {"id": asset_id, "sync": alignment}

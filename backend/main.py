@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Literal, Optional
@@ -30,6 +31,7 @@ if _ffmpeg_dir and _ffmpeg_dir not in os.environ.get("PATH", ""):
     os.environ["PATH"] = _ffmpeg_dir + os.pathsep + os.environ.get("PATH", "")
 
 from models import (  # noqa: E402
+    MaskSettings,
     AddPresetRequest,
     AddSfxRequest,
     AgentActiveProjectRequest,
@@ -108,9 +110,9 @@ from services.media import (  # noqa: E402
     probe_media,
     render_export_mp4,
     save_cropped_image_file,
-    write_srt_file,
 )
 from services.overlay_renderer import enumerate_local_fonts  # noqa: E402
+from services.caption_files import CaptionDelivery, export_captions  # noqa: E402
 from services.cache_cleanup import CacheConflict, cache_stats, clean_cache, preview_cache  # noqa: E402
 from services.presets import (  # noqa: E402
     add_color_preset,
@@ -134,7 +136,6 @@ from services.storage import (  # noqa: E402
     list_project_backups,
     list_projects,
     load_project,
-    map_subtitles_to_timeline,
     mutate_project,
     mutate_sequence,
     save_editor_project,
@@ -174,7 +175,15 @@ AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".wma"}
 MEDIA_EXTS = VIDEO_EXTS | IMAGE_EXTS
 _SKIP_SCAN_DIRS = {".git", "__pycache__", "node_modules", "$recycle.bin", "system volume information"}
 
-app = FastAPI(title="VlogCut Studio Backend", version="1.2.0")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    task_manager.bind_loop(asyncio.get_running_loop())
+    ensure_builtin_luts()
+    get_strict_offline_mode()
+    yield
+
+
+app = FastAPI(title="VlogCut Studio Backend", version="1.2.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -194,14 +203,6 @@ app.add_middleware(
 )
 
 
-@app.on_event("startup")
-async def _startup() -> None:
-    task_manager.bind_loop(asyncio.get_running_loop())
-    ensure_builtin_luts()
-    # Apply persisted strict-offline preference before any AI model load
-    get_strict_offline_mode()
-
-
 def _detect_gpu_info() -> tuple[str, bool]:
     try:
         import torch
@@ -215,7 +216,9 @@ def _detect_gpu_info() -> tuple[str, bool]:
 
 @app.get("/api/system/health")
 def api_system_health():
-    return {"ok": True, "version": "1.2.0"}
+    # Desktop installs share a loopback port, but must never share a draft
+    # directory accidentally. Keep this probe independent of GPU detection.
+    return {"ok": True, "version": "1.2.0", "projects_dir": str(PROJECTS_DIR)}
 
 
 @app.get("/api/system/info")
@@ -240,6 +243,16 @@ def get_system_info():
 @app.get("/api/system/fonts")
 def api_list_system_fonts():
     return {"fonts": enumerate_local_fonts()}
+
+
+@app.post("/api/system/text-mask")
+def api_text_mask(mask: MaskSettings):
+    from services.pen_mask import preview_text
+    try:
+        data, width, height = preview_text(mask)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"png": base64.b64encode(data).decode("ascii"), "width": width, "height": height}
 
 
 @app.get("/api/system/vram")
@@ -1478,44 +1491,24 @@ def api_restore_project_backup(project_id: str):
     return api_restore_project_backup_file(project_id, RestoreBackupRequest())
 
 
+@app.post("/api/projects/{project_id}/export/captions")
+def api_export_captions(project_id: str, req: CaptionDelivery):
+    try:
+        return export_captions(load_project(project_id), req)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/api/projects/{project_id}/export/srt")
 def api_export_srt_only(
     project_id: str,
     language: Literal["display", "primary", "secondary", "both"] = "display",
     include_hidden: bool = False,
 ):
-    project = load_project(project_id)
-    # An explicit language choice is independent of the preview's bilingual toggle.
-    if language in ("secondary", "both"):
-        project.subtitle_style.secondary_enabled = True
-    mapped = map_subtitles_to_timeline(project)
-    if not include_hidden:
-        hidden = {k for flags in (project.track_muted, project.track_hidden) for k, on in flags.items() if on}
-        mapped = [s for s in mapped if "T" not in hidden and f"T{s['track_index'] + 1}" not in hidden]
-    if not mapped:
-        raise HTTPException(status_code=400, detail="当前时间轴上没有可导出的有效字幕")
-    missing = 0
-    if language == "primary":
-        for sub in mapped:
-            sub["text"] = sub["primary_text"]
-    elif language in ("secondary", "both"):
-        missing = sum(not sub["secondary_text"] for sub in mapped)
-        if language == "secondary":
-            mapped = [dict(s, text=s["secondary_text"]) for s in mapped if s["secondary_text"]]
-            if not mapped:
-                raise HTTPException(status_code=400, detail="当前时间轴还没有译文，请先翻译或填写第二行字幕")
-    exports_dir = project_dir(project.id) / "exports"
-    exports_dir.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    safe = re.sub(r'[\\/:*?"<>|]+', "_", project.name or "subtitles")
-    suffix = "" if language == "display" else f"_{language}"
-    srt_path = write_srt_file(mapped, exports_dir / f"{safe}_{ts}{suffix}.srt")
-    return {
-        "missing_translations": missing,
-        "srt_path": str(srt_path),
-        "srt_url": f"/api/projects/{project.id}/files/exports/{srt_path.name}",
-        "count": len(mapped),
-    }
+    batch = api_export_captions(project_id, CaptionDelivery(language=language, include_hidden=include_hidden))
+    first = batch["files"][0]
+    return {"missing_translations": batch["missing_translations"], "srt_path": first["path"],
+            "srt_url": first["url"], "count": batch["count"]}
 
 
 # ---------------- Stage 3/4 Smart Vision: Auto-Reframe, Subject Tracking, Privacy Blur, Semantic Search & Highlights ---------------- #
@@ -2278,10 +2271,11 @@ def api_export_mp4(project_id: str, req: ExportMp4Request):
             cancel_check=lambda: task_manager.is_cancelled(task_id),
         )
 
-    fmt_label = req.export_format.upper()
+    from services.export_settings import VIDEO_FORMATS, container
+    fmt_label = container(req).upper()
     title = (
         f"导出 {fmt_label} ({req.resolution} {req.bit_depth}-bit)"
-        if req.export_format == "mp4"
+        if req.export_format in VIDEO_FORMATS
         else f"导出 {fmt_label}"
     )
     return task_manager.submit(
@@ -2483,14 +2477,31 @@ def api_cancel_task(task_id: str):
 async def ws_tasks(websocket: WebSocket):
     await websocket.accept()
     q = task_manager.subscribe()
+
+    async def receive_disconnect():
+        while True:
+            event = await websocket.receive()
+            if event["type"] == "websocket.disconnect":
+                return
+
+    # An idle subscriber won't get a queue event after the user closes a window.
+    # Watch the socket at the same time, so a reload releases its queue immediately.
+    disconnected = asyncio.create_task(receive_disconnect())
+    message = asyncio.create_task(q.get())
     try:
         while True:
-            payload = await q.get()
-            await websocket.send_json(payload)
+            await asyncio.wait((disconnected, message), return_when=asyncio.FIRST_COMPLETED)
+            if disconnected.done():
+                return
+            await websocket.send_json(message.result())
+            message = asyncio.create_task(q.get())
     except WebSocketDisconnect:
         pass
     finally:
         task_manager.unsubscribe(q)
+        message.cancel()
+        disconnected.cancel()
+        await asyncio.gather(message, disconnected, return_exceptions=True)
 
 
 # ---------------- Modular AI Inspection, Selection & Command Routers ---------------- #

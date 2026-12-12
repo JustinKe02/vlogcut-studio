@@ -4,22 +4,16 @@ import { PreviewPlayer } from './PreviewPlayer'
 import { InspectorPanel } from './InspectorPanel'
 import { Timeline } from './Timeline'
 import { useEditorStore } from '../store/editorStore'
+import { useWorkspace, type Axis } from '../store/workspaceStore'
+import { focusWorkspace } from './WorkspaceMenu'
+import { PanelLeftOpen, PanelRightOpen } from 'lucide-react'
 
-type Axis = 'library' | 'settings' | 'timeline'
 type Dimensions = Record<Axis, number>
-const storageKey = 'vlogcut.workspace.sizes.v1'
 const limit = (v:number, low:number, high:number) => Math.max(low, Math.min(high,v))
 
-function readSizes(): Partial<Dimensions> {
-  try {
-    const data = JSON.parse(localStorage.getItem(storageKey) || '{}')
-    return Object.fromEntries(Object.entries(data).filter(([k,v]) =>
-      ['library','settings','timeline'].includes(k) && Number.isFinite(v)))
-  } catch { return {} }
-}
-
 export function EditingWorkspace({ importButton }: { importButton: React.RefObject<HTMLButtonElement> }) {
-  const [saved, setSaved] = useState(readSizes)
+  const {layout, panels, setPanels} = useWorkspace()
+  const saved = panels[layout]
   const [viewport, setViewport] = useState({w: window.innerWidth, h: window.innerHeight})
   const drag = useRef<{axis:Axis; start:number; initial:number} | null>(null)
   useEffect(() => {
@@ -27,25 +21,24 @@ export function EditingWorkspace({ importButton }: { importButton: React.RefObje
     window.addEventListener('resize',resize)
     return () => window.removeEventListener('resize',resize)
   },[])
+  const projectId = useEditorStore(s=>s.project?.id)
   useEffect(() => {
-    const id = window.setTimeout(() => {
-      try { localStorage.setItem(storageKey, JSON.stringify(saved)) } catch { /* optional preference */ }
-    },200)
-    return () => window.clearTimeout(id)
-  },[saved])
+    const current = useWorkspace.getState().layout
+    if (current !== 'edit' && projectId) focusWorkspace(current)
+  }, [projectId])
   const { w,h } = viewport
   const leftMax = Math.max(314, Math.min(550, w*.32))
-  const rightMax = Math.max(279, Math.min(455, w*.266))
+  const rightMax = Math.max(279, Math.min(455, w*(saved.hideLibrary ? .36 : .266)))
   const bottomMax = Math.max(215, h-418)
   const sizes:Dimensions = {
     library: limit(saved.library ?? limit(w*.26,320,428), 310, leftMax),
     settings: limit(saved.settings ?? limit(w*.222,282,364), 278, rightMax),
-    timeline: limit(saved.timeline ?? limit(h*.352,246,414), 215, bottomMax),
+    timeline: limit(saved.timeline ?? limit(h*.352,270,414), 215, bottomMax),
   }
   const set = (axis:Axis, value?:number) => {
     const next = value === undefined ? undefined : Math.round(axis === 'library' ? limit(value,310,leftMax)
       : axis === 'settings' ? limit(value,278,rightMax) : limit(value,215,bottomMax))
-    setSaved(prev => ({...prev, [axis]:next}))
+    setPanels({[axis]:next})
   }
 
   const divider = (axis: Axis, label: string) => {
@@ -77,16 +70,19 @@ export function EditingWorkspace({ importButton }: { importButton: React.RefObje
       }}
       onLostPointerCapture={()=>{drag.current=null}}/>
   }
-  return <div className="vc-edit">
+  return <div className="vc-edit" data-layout={layout}>
     <main className="vc-upper">
-      <div className="vc-library" style={{width:sizes.library}}><LeftPanel importButton={importButton}/></div>
-      {divider('library','素材栏宽度')}
+      <div className="vc-library" hidden={saved.hideLibrary} style={{width:sizes.library}}><LeftPanel importButton={importButton}/></div>
+      {saved.hideLibrary ? <button className="vc-unfold" title="展开素材栏" aria-label="展开素材栏"
+        onClick={()=>setPanels({hideLibrary:false})}><PanelLeftOpen size={15}/></button> : divider('library','素材栏宽度')}
       <PreviewPlayer onImport={()=>{
+        setPanels({hideLibrary:false})
         useEditorStore.getState().setLeftTab('media')
         importButton.current?.click()
       }}/>
-      {divider('settings','属性栏宽度')}
-      <div className="vc-settings" style={{width:sizes.settings}}><InspectorPanel/></div>
+      {saved.hideSettings ? <button className="vc-unfold" title="展开属性栏" aria-label="展开属性栏"
+        onClick={()=>setPanels({hideSettings:false})}><PanelRightOpen size={15}/></button> : divider('settings','属性栏宽度')}
+      <div className="vc-settings" hidden={saved.hideSettings} style={{width:sizes.settings}}><InspectorPanel/></div>
     </main>
     {divider('timeline','时间线高度')}
     <div className="vc-timeline" style={{height:sizes.timeline}}><Timeline/></div>

@@ -87,7 +87,7 @@ export const OnCanvasMaskGizmo: React.FC<Props> = ({
       const py = (me.clientY - stRect.top - cpy) / Math.max(1, md)
       const ry = px * sa + py * ca
       let nextSize = ev.size
-      if (ev.type === 'circle' || ev.type === 'rect') {
+      if (ev.type === 'circle' || ev.type === 'rect' || ev.type === 'text') {
         const dist = Math.hypot(px, py)
         nextSize = Math.max(0.08, Math.min(1.0, dist * 2))
       } else if (ev.type === 'mirror') {
@@ -176,7 +176,7 @@ export const OnCanvasMaskGizmo: React.FC<Props> = ({
 
   // Handle positions in stage pixels
   const rotDist =
-    ev.type === 'circle' || ev.type === 'rect'
+    ev.type === 'circle' || ev.type === 'rect' || ev.type === 'text'
       ? Math.max(0.18, ev.size * 0.5 + 0.14)
       : ev.type === 'mirror'
         ? Math.max(0.2, ev.size * 0.45 + 0.14)
@@ -184,7 +184,7 @@ export const OnCanvasMaskGizmo: React.FC<Props> = ({
   const rotHandle = toStage(0, -rotDist)
 
   const sizeHandle =
-    ev.type === 'circle' || ev.type === 'rect'
+    ev.type === 'circle' || ev.type === 'rect' || ev.type === 'text'
       ? toStage(ev.size * 0.5, 0)
       : ev.type === 'mirror'
         ? toStage(0.18, ev.size * 0.45)

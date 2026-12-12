@@ -11,6 +11,7 @@
 /.rustup/
 /.venv/
 /venv/
+/release/
 
 # Dependencies and generated build output
 node_modules/

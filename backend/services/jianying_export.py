@@ -85,18 +85,32 @@ def _build_transition_map() -> Dict[str, object]:
         "fadewhite": ("闪白", "白场"),
         "wipeleft": ("向左擦除", "左擦除"),
         "wiperight": ("向右擦除", "右擦除"),
-        "slideright": ("横向滑动", "向右滑动", "左推"),
-        "slideleft": ("向左滑动", "横向滑动"),
+        "wipeup": ("向上擦除",),
+        "wipedown": ("向下擦除",),
+        "wipetl": ("向左上",),
+        "wipetr": ("向右上",),
+        "wipebl": ("向左下",),
+        "wipebr": ("向右下",),
+        "slideright": ("右移", "向右滑动", "横向滑动"),
+        "slideleft": ("左移", "向左滑动", "横向滑动"),
+        "slideup": ("上移", "向上"),
+        "slidedown": ("下移", "向下"),
         "smoothleft": ("横向滑动", "向左擦除"),
-        "circleopen": ("圆形", "圆圈"),
-        "zoomin": ("拉近", "缩放", "叠化"),
+        "smoothright": ("向右擦除",),
+        "smoothup": ("向上擦除",),
+        "smoothdown": ("向下擦除",),
+        "circleopen": ("圆形遮罩", "圆形", "圆圈"),
+        "circleclose": ("圆形遮罩_II",),
+        "vertopen": ("横向拉幕", "开幕"),
+        "horzopen": ("竖向拉幕",),
+        "zoomin": ("推近", "拉近", "缩放", "叠化"),
         "pixelize": ("像素", "叠化"),
     }
     res: Dict[str, object] = {}
     for key, names in candidates.items():
         for name in names:
             val = getattr(draft.TransitionType, name, None)
-            if val is not None:
+            if val is not None and not getattr(val.value, "is_vip", False):
                 res[key] = val
                 break
     return res
@@ -583,9 +597,12 @@ def export_to_jianying_draft(
         )
         # pyJianYingDraft registers the transition when adding its owner.
         if overlaps[idx] > 0.0001:
-            transition = tr_map.get(active_v1[idx + 1].transition_in.type)
+            transition_name = active_v1[idx + 1].transition_in.type
+            transition = tr_map.get(transition_name)
             if transition is not None:
                 v_seg.add_transition(transition, duration=round(overlaps[idx] * 1_000_000))
+                if transition_name not in {"fade", "fadeblack", "fadewhite", "wipeleft", "wiperight", "wipeup", "wipedown"}:
+                    warnings.append(f"第 {idx + 1} 处转场近似转换为剪映「{transition.name}」，请核对方向和节奏")
             else:
                 warnings.append(f"第 {idx + 1} 处转场无法映射，已保留切点")
         script.add_segment(v_seg, track=v1_ref)

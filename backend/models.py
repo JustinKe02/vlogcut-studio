@@ -1,5 +1,5 @@
-from typing import Dict, List, Literal, Optional
-from pydantic import BaseModel, Field
+from typing import Dict, List, Literal, Optional, get_args
+from pydantic import BaseModel, Field, field_validator
 
 
 class LutPreset(BaseModel):
@@ -76,6 +76,7 @@ class ColorSettings(BaseModel):
     tone_curve_r: List[ToneCurvePoint] = Field(default_factory=list)
     tone_curve_g: List[ToneCurvePoint] = Field(default_factory=list)
     tone_curve_b: List[ToneCurvePoint] = Field(default_factory=list)
+    selective_curves: Dict[Literal["hue_hue", "hue_sat", "hue_lum", "lum_sat", "sat_sat"], List[ToneCurvePoint]] = Field(default_factory=dict)
     # 3-Way Color Wheels (Shadows / Midtones / Highlights RGB shifts in [-0.5, 0.5] + Lift/Gamma/Gain luma)
     wheel_shadows_r: float = Field(default=0.0, ge=-0.5, le=0.5)
     wheel_shadows_g: float = Field(default=0.0, ge=-0.5, le=0.5)
@@ -121,7 +122,10 @@ class MaskKeyframe(BaseModel):
 
 
 class MaskSettings(BaseModel):
-    type: Literal["none", "linear", "circle", "rect", "mirror", "pen"] = "none"
+    type: Literal["none", "linear", "circle", "rect", "mirror", "pen", "text"] = "none"
+    text: str = Field(default="旅行", max_length=80)
+    text_font: str = Field(default="Microsoft YaHei", min_length=1, max_length=120, pattern=r"^[^\\/:\x00-\x1f]+$")
+    text_bold: bool = True
     points: List[PenPoint] = Field(default_factory=list, max_length=64)
     center_x: float = Field(default=0.5, ge=0.0, le=1.0)
     center_y: float = Field(default=0.5, ge=0.0, le=1.0)
@@ -198,8 +202,27 @@ class TransitionSettings(BaseModel):
         "dissolve",
         "smoothleft",
         "pixelize",
+        "wipeup",
+        "wipedown",
+        "slideup",
+        "slidedown",
+        "smoothright",
+        "smoothup",
+        "smoothdown",
+        "circleclose",
+        "vertopen",
+        "vertclose",
+        "horzopen",
+        "horzclose",
+        "wipetl",
+        "wipetr",
+        "wipebl",
+        "wipebr",
     ] = "none"
     duration: float = Field(default=0.4, ge=0.1, le=2.0)
+
+
+TRANSITION_NAMES = get_args(TransitionSettings.model_fields["type"].annotation)
 
 
 class OverlayTrackKeyframe(BaseModel):
@@ -258,6 +281,14 @@ class AdjustmentClip(BaseModel):
     disabled: bool = False
 
 
+class EffectRegion(BaseModel):
+    pos_x: float = Field(default=.5, ge=0, le=1)
+    pos_y: float = Field(default=.5, ge=0, le=1)
+    width: float = Field(default=.28, ge=.04, le=1)
+    height: float = Field(default=.32, ge=.04, le=1)
+    keyframes: List[OverlayTrackKeyframe] = Field(default_factory=list, max_length=48)
+
+
 class EffectClip(BaseModel):
     id: str
     name: str = "电影黑边"
@@ -269,7 +300,15 @@ class EffectClip(BaseModel):
         "rgb_split",
         "flash",
         "retro_vignette",
+        "mosaic",
+        "region_blur",
+        "spotlight",
+        "mono",
+        "sepia",
+        "glow",
+        "quad",
     ] = "cinema_bars"
+    region: Optional[EffectRegion] = None
     timeline_start: float = 0.0
     duration: float = Field(default=4.0, ge=0.2, le=600.0)
     intensity: float = Field(default=0.6, ge=0.05, le=1.0)
@@ -439,6 +478,16 @@ class SubtitleStyle(BaseModel):
     italic: bool = False
 
 
+class GroupMember(BaseModel):
+    kind: Literal["clip", "bgm", "vo", "sub", "ov", "adj", "fx", "stk"]
+    id: str
+
+
+class TimelineGroup(BaseModel):
+    id: str
+    members: List[GroupMember]
+
+
 class TimelineSequence(BaseModel):
     # None marks pre-versioned timelines: inherit the project's saved values once.
     aspect_ratio: Optional[Literal["16:9", "9:16", "4:3"]] = None
@@ -464,6 +513,7 @@ class TimelineSequence(BaseModel):
     effect_clips: List[EffectClip] = Field(default_factory=list)
     sticker_clips: List[StickerClip] = Field(default_factory=list)
     markers: List[TimelineMarker] = Field(default_factory=list)
+    timeline_groups: List[TimelineGroup] = Field(default_factory=list)
     subtitles: List[SubtitleSegment] = Field(default_factory=list)
     video_track_count: int = Field(default=2, ge=1, le=8)
     audio_track_count: int = Field(default=2, ge=1, le=8)
@@ -498,6 +548,7 @@ class ProjectState(BaseModel):
     effect_clips: List[EffectClip] = Field(default_factory=list)
     sticker_clips: List[StickerClip] = Field(default_factory=list)
     markers: List[TimelineMarker] = Field(default_factory=list)
+    timeline_groups: List[TimelineGroup] = Field(default_factory=list)
     subtitles: List[SubtitleSegment] = Field(default_factory=list)
     video_track_count: int = Field(default=2, ge=1, le=8)
     audio_track_count: int = Field(default=2, ge=1, le=8)
@@ -563,20 +614,32 @@ class TranscribeRequest(BaseModel):
 class ExportMp4Request(BaseModel):
     filename: Optional[str] = None
     output_dir: Optional[str] = None
-    resolution: Literal["1080p", "4k", "720p"] = "1080p"
-    fps: Literal[24, 30, 60] = 30
+    resolution: Literal["480p", "720p", "1080p", "2k", "4k", "original"] = "1080p"
+    fps: float = 30
     quality: Literal["high", "medium", "low"] = "high"
     bit_depth: Literal[8, 10] = 8
-    codec: Literal["auto", "h264", "hevc", "prores"] = "auto"
+    codec: Literal["auto", "h264", "hevc", "prores", "av1", "dnxhr"] = "auto"
+    bitrate_mode: Literal["quality", "vbr", "cbr"] = "quality"
+    video_bitrate_kbps: Optional[int] = Field(default=None, ge=100, le=250000)
+    audio_codec: Literal["aac", "pcm"] = "aac"
+    audio_sample_rate: Literal[44100, 48000] = 48000
+    fast_start: bool = True
     audio_bitrate: Literal["128k", "192k", "256k", "320k"] = "192k"
     custom_crf: Optional[int] = Field(default=None, ge=10, le=35)
     burn_subtitles: bool = True
     export_srt: bool = True
     use_hw_accel: bool = True
-    export_format: Literal["mp4", "mp3", "wav", "gif"] = "mp4"
+    export_format: Literal["mp4", "mov", "mxf", "mp3", "wav", "flac", "m4a", "gif"] = "mp4"
     range_start: Optional[float] = None
     range_end: Optional[float] = None
     sequence_id: Optional[str] = None
+
+    @field_validator("fps")
+    @classmethod
+    def valid_export_rate(cls, value):
+        if value not in (24, 25, 29.97, 30, 50, 59.94, 60, 120):
+            raise ValueError("请选择支持的导出帧率")
+        return value
 
 
 class BeatDetectRequest(BaseModel):

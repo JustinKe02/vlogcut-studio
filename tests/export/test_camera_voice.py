@@ -60,8 +60,8 @@ class TestCameraAndVoice(unittest.TestCase):
             url = f"/api/projects/{project.id}/sound/sync-group"
             client = TestClient(app)
 
-            def analyze(selected):
-                return client.post(url, json={"master_id": cameras[0].id, "secondary_ids": selected})
+            def analyze(selected, reuse=False):
+                return client.post(url, json={"master_id": cameras[0].id, "secondary_ids": selected, "reuse": reuse})
 
             with patch("services.camera_sync._decode", wraps=_decode) as decode:
                 response = analyze(ids)
@@ -72,6 +72,15 @@ class TestCameraAndVoice(unittest.TestCase):
             for i, row in enumerate(rows, start=1):
                 self.assertAlmostEqual(row["sync"]["offset"], -i * 0.5, delta=0.004)
                 self.assertAlmostEqual(row["sync"]["first"], i * 0.5, delta=0.004)
+            with patch("services.camera_sync._decode", wraps=_decode) as decode:
+                repeated = [json.loads(line) for line in analyze(ids[::-1], True).text.splitlines()]
+                self.assertEqual(decode.call_count, 0)
+                self.assertEqual(repeated, [dict(r, cached=True) for r in reversed(rows)])
+                Path(cameras[1].source_path).touch()
+                updated = [json.loads(line) for line in analyze(ids, True).text.splitlines()]
+                self.assertFalse(updated[0].get("cached"))
+                self.assertTrue(all(r.get("cached") for r in updated[1:]))
+                self.assertEqual(decode.call_count, 2)
             # Check each adjacent cut, including A before and after the other angles.
             req = ExportMp4Request(filename="angles", export_format="mp4", resolution="720p", fps=24,
                                    range_start=4.75, range_end=7.25, use_hw_accel=False)

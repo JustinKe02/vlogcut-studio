@@ -1,4 +1,11 @@
-import { penLayer } from './PenMask'
+import { ViewMenu, MonitorViewport } from './MonitorView'
+import { snapPosition } from '../utils/monitorView'
+import { EffectBox } from './EffectRegionEditor'
+import { EffectPreview } from './EffectPreview'
+import { hasRegion } from '../utils/effectRegions'
+import { captureComposite, type Layer } from './coverComposite'
+import { MaskLayer } from './PenMask'
+import { transitionFrame } from '../utils/transitions'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
@@ -22,6 +29,7 @@ import {
 } from 'lucide-react'
 import { api } from '../api/client'
 import { useEditorStore } from '../store/editorStore'
+import { resolveSubtitleStyle } from '../utils/subtitleStyle'
 import { splitEmphasis } from '../utils/lyrics'
 import type {
   AudioEqPreset,
@@ -29,7 +37,6 @@ import type {
   ColorSettings,
   MediaAsset,
   ProjectState,
-  SubtitleStyle,
   TextFontPreset,
   TimelineClip,
   VoiceoverClip,
@@ -153,6 +160,7 @@ function mergeAdjustmentColor(base: ColorSettings, adj?: ColorSettings | null): 
     tone_curve_r: adj.tone_curve_r && adj.tone_curve_r.length >= 2 ? adj.tone_curve_r : base.tone_curve_r,
     tone_curve_g: adj.tone_curve_g && adj.tone_curve_g.length >= 2 ? adj.tone_curve_g : base.tone_curve_g,
     tone_curve_b: adj.tone_curve_b && adj.tone_curve_b.length >= 2 ? adj.tone_curve_b : base.tone_curve_b,
+    selective_curves: { ...base.selective_curves, ...adj.selective_curves },
     wheel_shadows_r: (base.wheel_shadows_r || 0) + (adj.wheel_shadows_r || 0),
     wheel_shadows_g: (base.wheel_shadows_g || 0) + (adj.wheel_shadows_g || 0),
     wheel_shadows_b: (base.wheel_shadows_b || 0) + (adj.wheel_shadows_b || 0),
@@ -218,6 +226,7 @@ const OverlayVideoTrackLayer: React.FC<{
   splitCompare: boolean
   splitPos: number
   selected: boolean
+  pixelSize?: number
   zIndex: number
   mutedByTrack: boolean
   trackVolume: number
@@ -237,6 +246,7 @@ const OverlayVideoTrackLayer: React.FC<{
   splitCompare,
   splitPos,
   selected,
+  pixelSize = 0,
   zIndex,
   mutedByTrack,
   trackVolume,
@@ -282,6 +292,7 @@ const OverlayVideoTrackLayer: React.FC<{
     hit,
     asset,
     isImg,
+    pixelSize,
     mergedColor,
     globalLutBypass,
     splitCompare,
@@ -293,6 +304,7 @@ const OverlayVideoTrackLayer: React.FC<{
     hit,
     asset,
     isImg,
+    pixelSize,
     mergedColor,
     globalLutBypass,
     splitCompare,
@@ -326,6 +338,7 @@ const OverlayVideoTrackLayer: React.FC<{
       cur.hit.clip.chroma_key,
       Boolean(cur.asset.alpha_packed),
       cur.hit.clip.transform.crop,
+      cur.pixelSize,
     )
   }, [])
 
@@ -544,6 +557,7 @@ const OverlayVideoTrackLayer: React.FC<{
   }, [
     hit?.clip.id,
     hit?.sourceTime,
+    pixelSize,
     isImg,
     vidSrc,
     vidReady,
@@ -754,11 +768,13 @@ const MultiAudioTrackItem: React.FC<{
       return
     }
     let env = 1
-    if (bgm.fade_in > 0.01 && local < bgm.fade_in) env = Math.min(env, local / bgm.fade_in)
-    if (bgm.fade_out > 0.01 && effectiveDur - local < bgm.fade_out) {
-      env = Math.min(env, Math.max(0, (effectiveDur - local) / bgm.fade_out))
+    const fadeIn = Math.min(bgm.fade_in,effectiveDur*.4)
+    const fadeOut = Math.min(bgm.fade_out,effectiveDur*.4)
+    if (fadeIn > 0.01 && local < fadeIn) env = Math.min(env, local / fadeIn)
+    if (fadeOut > 0.01 && effectiveDur - local < fadeOut) {
+      env = Math.min(env, Math.max(0, (effectiveDur - local) / fadeOut))
     }
-    const kfVol = evaluateAudioVolume(bgm.volume, bgm.volume_keyframes, local)
+    const kfVol = evaluateAudioVolume(bgm.volume, bgm.volume_keyframes, local-loopIndex*singleDur)
     const baseVol = bgm.ducking_enabled && isSpeaking ? Math.min(kfVol, bgm.ducking_volume) : kfVol
     const totalGain = Math.max(0, Math.min(3.0, baseVol * env * trackVolume * masterVolume))
 
@@ -956,6 +972,7 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
     project,
     selectedClipId,
     selectedStickerId,
+    selectedEffectId,
     selectedOverlayId,
     previewMode,
     sourcePreviewAssetId,
@@ -1045,8 +1062,8 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
     masterGain: GainNode
     analyserL: AnalyserNode
     analyserR: AnalyserNode
-    bufL: Uint8Array<ArrayBuffer>
-    bufR: Uint8Array<ArrayBuffer>
+    bufL: Float32Array<ArrayBuffer>
+    bufR: Float32Array<ArrayBuffer>
   } | null>(null)
 
   const stageRef = useRef<HTMLDivElement>(null)
@@ -1165,7 +1182,7 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
     if (!project || previewMode !== 'timeline' || trackHidden['FX']) return []
     return (project.effect_clips || []).filter(
       (ef) => !ef.disabled && effectiveTime >= ef.timeline_start && effectiveTime < ef.timeline_start + ef.duration,
-    )
+    ).sort((a,b) => (a.track_index??0)-(b.track_index??0) || a.timeline_start-b.timeline_start)
   }, [project, previewMode, trackHidden, effectiveTime])
 
   const activeStickers = useMemo(() => {
@@ -1232,43 +1249,16 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
   const outgoingAsset = outgoing ? project?.assets.find((a) => a.id === outgoing.clip.asset_id) : null
   const mainAudioMuted = Boolean(trackHidden.V1_AUDIO || trackMuted.V1_AUDIO ||
     (Object.values(trackSolo).some(Boolean) && !trackSolo.V1_AUDIO))
-  const transitionVisual = useMemo(() => {
-    if (!transition || !activeClip?.transition_in) {
-      return { opacity: 1, fadeBlack: 0, fadeWhite: 0, scaleMul: 1, txPct: 0, clipPath: undefined as string | undefined }
-    }
-    const tr = activeClip.transition_in
-    const p = transition.progress
-    if (!transition.outgoing || tr.type === 'fadeblack' || tr.type === 'fadewhite') {
-      const white = tr.type === 'fadewhite'
-      const amount = transition.outgoing ? 1 - Math.abs(2 * p - 1) : 1 - p
-      return { opacity: transition.outgoing && p < 0.5 ? 0 : 1, fadeBlack: white ? 0 : amount,
-        fadeWhite: white ? amount : 0, scaleMul: 1, txPct: 0, clipPath: undefined }
-    }
-    if (tr.type === 'wipeleft' || tr.type === 'smoothleft') {
-      return { opacity: 1, fadeBlack: 0, fadeWhite: 0, scaleMul: 1, txPct: 0, clipPath: `inset(0 ${(1 - p) * 100}% 0 0)` }
-    }
-    if (tr.type === 'wiperight') {
-      return { opacity: 1, fadeBlack: 0, fadeWhite: 0, scaleMul: 1, txPct: 0, clipPath: `inset(0 0 0 ${(1 - p) * 100}%)` }
-    }
-    if (tr.type === 'circleopen') {
-      return { opacity: 1, fadeBlack: 0, fadeWhite: 0, scaleMul: 1, txPct: 0, clipPath: `circle(${Math.round(p * 85)}% at 50% 50%)` }
-    }
-    if (tr.type === 'zoomin') {
-      return { opacity: p, fadeBlack: 0, fadeWhite: 0, scaleMul: 0.78 + 0.22 * p, txPct: 0, clipPath: undefined }
-    }
-    if (tr.type === 'slideright') {
-      return { opacity: 1, fadeBlack: 0, fadeWhite: 0, scaleMul: 1, txPct: -(1 - p) * 100, clipPath: undefined }
-    }
-    if (tr.type === 'slideleft') {
-      return { opacity: 1, fadeBlack: 0, fadeWhite: 0, scaleMul: 1, txPct: (1 - p) * 100, clipPath: undefined }
-    }
-    return { opacity: p, fadeBlack: 0, fadeWhite: 0, scaleMul: 1, txPct: 0, clipPath: undefined }
-  }, [transition, activeClip])
+  const transitionVisual = useMemo(() => transitionFrame(
+    activeClip?.transition_in?.type, transition?.progress, Boolean(transition?.outgoing),
+    project?.aspect_ratio === '9:16' ? 9/16 : project?.aspect_ratio === '4:3' ? 4/3 : 16/9,
+  ), [transition, activeClip, project?.aspect_ratio])
+  const pixelSize = transitionVisual.pixelSize
 
   // Keep the canvas, clip transforms and decoder on the same render's sample.
   // Reading the store again inside RAF can combine the next clip with the previous decoder.
-  const currentFrame = useRef({ activeAsset, activeHit, activeColor, globalLutBypass, splitCompare, splitPos })
-  currentFrame.current = { activeAsset, activeHit, activeColor, globalLutBypass, splitCompare, splitPos }
+  const currentFrame = useRef({ activeAsset, activeHit, activeColor, globalLutBypass, splitCompare, splitPos, pixelSize })
+  currentFrame.current = { activeAsset, activeHit, activeColor, globalLutBypass, splitCompare, splitPos, pixelSize }
   const drawCurrentFrame = useCallback(() => {
     const renderer = rendererRef.current
     if (!renderer) return
@@ -1293,6 +1283,7 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
       hit?.clip.chroma_key,
       Boolean(asset.alpha_packed),
       hit?.clip.transform.crop,
+      currentFrame.current.pixelSize,
     )
   }, [])
 
@@ -1541,8 +1532,8 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
           masterGain,
           analyserL,
           analyserR,
-          bufL: new Uint8Array(analyserL.fftSize),
-          bufR: new Uint8Array(analyserR.fftSize),
+          bufL: new Float32Array(analyserL.fftSize),
+          bufR: new Float32Array(analyserR.fftSize),
         }
       } catch {
         // ignore if already bound or blocked
@@ -1728,14 +1719,12 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
     let lastTs = performance.now()
     let vuTick = 0
 
-    const computeRms = (analyser: AnalyserNode, buf: Uint8Array<ArrayBuffer>) => {
-      analyser.getByteTimeDomainData(buf)
+    const computeRms = (analyser: AnalyserNode, buf: Float32Array<ArrayBuffer>) => {
+      analyser.getFloatTimeDomainData(buf)
       let sum = 0
-      for (let i = 0; i < buf.length; i++) {
-        const v = (buf[i] - 128) / 128
-        sum += v * v
-      }
-      return Math.min(1, Math.sqrt(sum / buf.length) * 2.6)
+      for (const sample of buf) sum += sample * sample
+      // Map the stereo RMS level from −60…0 dBFS to the meter height.
+      return sum ? Math.max(0, Math.min(1, 1 + 10 * Math.log10(sum / buf.length) / 60)) : 0
     }
 
     const tick = (now: number) => {
@@ -1799,11 +1788,10 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
       if (canvasDrag.mode === 'move') {
         let nx = canvasDrag.origPosX + (dx / Math.max(1, rect.width)) * 2
         let ny = canvasDrag.origPosY + (dy / Math.max(1, rect.height)) * 2
-        const snapX = Math.abs(nx) < 0.04
-        const snapY = Math.abs(ny) < 0.04
-        if (snapX) nx = 0
-        if (snapY) ny = 0
-        setSnapGuide({ x: snapX, y: snapY })
+        const view = useEditorStore.getState().monitorView
+        nx = snapPosition((nx+1)/2, 'x', rect.width, view, e.altKey)*2-1
+        ny = snapPosition((ny+1)/2, 'y', rect.height, view, e.altKey)*2-1
+        setSnapGuide({ x: nx === 0, y: ny === 0 })
         updateClipTransform(
           canvasDrag.clipId,
           {
@@ -1864,11 +1852,10 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
       if (itemDrag.mode === 'move') {
         let nx = Math.max(0.02, Math.min(0.98, itemDrag.origX + dx / Math.max(1, rect.width)))
         let ny = Math.max(0.02, Math.min(0.98, itemDrag.origY + dy / Math.max(1, rect.height)))
-        const snapX = Math.abs(nx - 0.5) < 0.025
-        const snapY = Math.abs(ny - 0.5) < 0.025
-        if (snapX) nx = 0.5
-        if (snapY) ny = 0.5
-        setSnapGuide({ x: snapX, y: snapY })
+        const view = useEditorStore.getState().monitorView
+        nx = snapPosition(nx, 'x', rect.width, view, e.altKey)
+        ny = snapPosition(ny, 'y', rect.height, view, e.altKey)
+        setSnapGuide({ x: nx === .5, y: ny === .5 })
         if (itemDrag.kind === 'sticker') {
           updateStickerClip(itemDrag.id, { pos_x: Math.round(nx * 1000) / 1000, pos_y: Math.round(ny * 1000) / 1000 }, true)
         } else {
@@ -1928,6 +1915,10 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
     }
     return activeColor
   }, [previewMode, interactiveClip, activeAdjustment, activeColor])
+  const currentLuts = useMemo(() => {
+    const colors = [activeColor, ...activeOverlayHits.map(hit => mergeAdjustmentColor(hit.clip.color, activeAdjustment?.color))]
+    return [...new Set(colors.flatMap(c => c.lut_enabled && c.lut_id ? [c.lut_id] : []))]
+  }, [activeColor, activeOverlayHits, activeAdjustment])
 
   const hasAnyVisibleClip =
     previewMode === 'source'
@@ -2129,18 +2120,32 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
   // Evaluate live keyframed transforms + In/Out Animations for V1
   const v1Eff = activeClip && activeHit ? evaluateClipTransform(activeClip, activeHit.clipLocalTime) : null
   const v1Anim = activeClip && activeHit ? evaluateClipAnimation(activeClip.animation, activeHit.clipLocalTime, clipDuration(activeClip)) : { opacity: 1, scale: 1, txPct: 0, tyPct: 0, blurPx: 0 }
-  const shakeEf = activeEffects.find((e) => e.effect_type === 'shake')
-  const shakeDx = shakeEf ? Math.sin(effectiveTime * 28) * 1.4 * shakeEf.intensity : 0
-  const shakeDy = shakeEf ? Math.cos(effectiveTime * 23) * 1.4 * shakeEf.intensity : 0
+  const selectedRegion = activeEffects.find(ef => ef.id === selectedEffectId && hasRegion(ef.effect_type))
+  function collectLayers() {
+    const layers: Layer[] = []
+    const overlay = (hit: ActiveClipHit, role: 'previous' | 'overlay') => {
+      const key = role === 'previous' ? 'V1-out' : hit.clip.track
+      const canvas = overlayCanvasMapRef.current.get(key)
+      if (!canvas?.width || !canvas.height || !overlayReadyMap[key]) throw new Error('画面尚未加载完成')
+      layers.push({ canvas, hit, role })
+    }
+    if (outgoing) overlay(outgoing, 'previous')
+    if (activeAsset && !v1Hidden) {
+      const c = canvasRef.current
+      if (!c?.width || !c.height || !frameReady) throw new Error('主画面尚未加载完成')
+      layers.push({ canvas: c, hit: activeHit, role: 'main' })
+    }
+    for (const hit of activeOverlayHits) overlay(hit, 'overlay')
+    return layers
+  }
 
-  const v1ScaleTotal = (v1Eff?.scale ?? 1) * v1Anim.scale * transitionVisual.scaleMul * (shakeEf ? 1.05 : 1)
+  const v1ScaleTotal = (v1Eff?.scale ?? 1) * v1Anim.scale
   const v1FlipX = (v1Eff?.flip_horizontal ? -1 : 1) * v1ScaleTotal
   const v1ScaleY = v1ScaleTotal
-  const v1Tx = (v1Eff?.pos_x ?? 0) * 50 + v1Anim.txPct + transitionVisual.txPct + shakeDx
-  const v1Ty = (v1Eff?.pos_y ?? 0) * 50 + v1Anim.tyPct + shakeDy
+  const v1Tx = (v1Eff?.pos_x ?? 0) * 50 + v1Anim.txPct
+  const v1Ty = (v1Eff?.pos_y ?? 0) * 50 + v1Anim.tyPct
   const v1Rot = v1Eff?.rotation ?? 0
-  const v1Op = (v1Eff?.opacity ?? 1) * transitionVisual.opacity * v1Anim.opacity
-  const v1ClipPath = transitionVisual.clipPath
+  const v1Op = (v1Eff?.opacity ?? 1) * v1Anim.opacity
 
   const isTransformModified =
     interactiveClip &&
@@ -2238,101 +2243,15 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
           )}
 
           <button
-            onClick={() => {
+            onClick={async () => {
               drawCurrentFrame()
-              const c = canvasRef.current
               if (!hasAnyVisibleClip) {
                 showToast('请先在预览器加载视频或图片画面再制作封面', 'info')
                 return
               }
               try {
-                // Full-stage multi-track composite capture (aspect ratio + V1 + ALL V2..V8 overlays + cinema bars)
-                const ar = project?.aspect_ratio || '16:9'
-                const outW = ar === '9:16' ? 1080 : ar === '4:3' ? 1440 : 1920
-                const outH = ar === '9:16' ? 1920 : 1080
-                const comp = document.createElement('canvas')
-                comp.width = outW
-                comp.height = outH
-                const ctx = comp.getContext('2d')
-                if (!ctx) {
-                  if (c) openCoverMaker(c.toDataURL('image/png'))
-                  return
-                }
-                ctx.fillStyle = '#000000'
-                ctx.fillRect(0, 0, outW, outH)
-
-                const drawLayer = (
-                  srcCanvas: HTMLCanvasElement,
-                  fitMode: string,
-                  txPct: number,
-                  tyPct: number,
-                  sx: number,
-                  sy: number,
-                  rotDeg: number,
-                  op: number,
-                ) => {
-                  const sw = srcCanvas.width || outW
-                  const sh = srcCanvas.height || outH
-                  const scaleFit =
-                    fitMode === 'cover'
-                      ? Math.max(outW / sw, outH / sh)
-                      : Math.min(outW / sw, outH / sh)
-                  const dw = sw * scaleFit
-                  const dh = sh * scaleFit
-                  ctx.save()
-                  ctx.globalAlpha = Math.max(0, Math.min(1, op))
-                  ctx.translate(outW / 2 + (txPct / 100) * outW, outH / 2 + (tyPct / 100) * outH)
-                  ctx.rotate((rotDeg * Math.PI) / 180)
-                  ctx.scale(sx, sy)
-                  ctx.drawImage(srcCanvas, -dw / 2, -dh / 2, dw, dh)
-                  ctx.restore()
-                }
-
-                const drawOverlay = (ovHit: ActiveClipHit, key = ovHit.clip.track) => {
-                  const ovC = overlayCanvasMapRef.current.get(key)
-                  if (!ovC || ovC.width <= 0 || ovC.height <= 0) return
-                  const ovEff = evaluateClipTransform(ovHit.clip, ovHit.clipLocalTime)
-                  const ovAn = evaluateClipAnimation(ovHit.clip.animation, ovHit.clipLocalTime, clipDuration(ovHit.clip))
-                  const ovSc = (ovEff.scale ?? 1) * ovAn.scale
-                  drawLayer(
-                    ovC,
-                    ovHit.clip.transform.fit_mode || 'contain',
-                    (ovEff.pos_x ?? 0) * 50 + ovAn.txPct,
-                    (ovEff.pos_y ?? 0) * 50 + ovAn.tyPct,
-                    (ovEff.flip_horizontal ? -1 : 1) * ovSc,
-                    ovSc,
-                    ovEff.rotation ?? 0,
-                    (ovEff.opacity ?? 1) * ovAn.opacity,
-                  )
-                }
-
-                if (outgoing) drawOverlay(outgoing, 'V1-out')
-                if (c && activeAsset && !v1Hidden && c.width > 0 && c.height > 0) {
-                  if (activeClip?.transform.fit_mode === 'blur_bg') {
-                    ctx.save()
-                    ctx.filter = 'blur(26px) brightness(0.75)'
-                    drawLayer(c, 'cover', 0, 0, 1.08, 1.08, 0, transitionVisual.opacity)
-                    ctx.restore()
-                  }
-                  drawLayer(c, activeClip?.transform.fit_mode || 'contain', v1Tx, v1Ty, v1FlipX, v1ScaleY, v1Rot, v1Op)
-                }
-                if (transitionVisual.fadeBlack || transitionVisual.fadeWhite) {
-                  ctx.fillStyle = transitionVisual.fadeBlack ? '#000' : '#fff'
-                  ctx.globalAlpha = transitionVisual.fadeBlack || transitionVisual.fadeWhite
-                  ctx.fillRect(0, 0, outW, outH)
-                  ctx.globalAlpha = 1
-                }
-                for (const ovHit of activeOverlayHits) drawOverlay(ovHit)
-
-                for (const ef of activeEffects) {
-                  if (ef.effect_type === 'cinema_bars') {
-                    const barH = Math.round((Math.max(4, Math.min(18, ef.intensity * 13)) / 100) * outH)
-                    ctx.fillStyle = '#000000'
-                    ctx.fillRect(0, 0, outW, barH)
-                    ctx.fillRect(0, outH - barH, outW, barH)
-                  }
-                }
-                openCoverMaker(comp.toDataURL('image/png'))
+                const image = await captureComposite(collectLayers(), project?.aspect_ratio ?? '16:9', transitionVisual, activeEffects, effectiveTime)
+                if (useEditorStore.getState().project?.id === project?.id) openCoverMaker(image)
               } catch (e) {
                 showToast(`截取当前帧失败: ${String(e)}`, 'error')
               }
@@ -2345,17 +2264,18 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
           </button>
 
           <button
-            title={globalLutBypass ? '恢复 LUT 调色' : '暂时关闭 LUT 调色' + (focusedColor.lut_id && focusedColor.lut_enabled ? ' · ' + focusedColor.lut_id : '')}
+            title={globalLutBypass ? '恢复 LUT 预览' : currentLuts.length ? '暂停预览 · ' + currentLuts.join('、') : '当前画面未应用 LUT'}
+            disabled={!currentLuts.length && !globalLutBypass}
             aria-pressed={globalLutBypass}
             onClick={() => setGlobalLutBypass(!globalLutBypass)}
-            className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] border transition ${
+            className={`vc-lut-state flex items-center gap-1 px-2 py-1 rounded text-[11px] border transition ${
               globalLutBypass
                 ? 'bg-amber-500/20 border-amber-500/40 text-amber-300'
                 : 'bg-[#1A1C21] border-[#2A2D35] text-zinc-300 hover:text-white'
             }`}
           >
             {globalLutBypass ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3 text-[#5ce5cb]" />}
-            <span>{globalLutBypass ? '原灰片' : 'LUT 已开'}</span>
+            <span>{globalLutBypass ? 'LUT 暂停' : currentLuts.length ? 'LUT 已应用' : '无 LUT'}</span>
           </button>
 
           <button
@@ -2371,6 +2291,7 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
             <span>分屏对比</span>
           </button>
 
+          <ViewMenu/>
           <button
             onClick={() => setPreviewFullscreen(!previewFullscreen)}
             className="p-1 rounded bg-[#1A1C21] border border-[#2A2D35] text-zinc-300 hover:text-white transition"
@@ -2383,6 +2304,7 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
 
       {/* Main Stage + Broadcast Stereo VU Meter */}
       <div className="vc-stage">
+        <MonitorViewport picture={stageRef}>
         <div
           ref={stageRef}
           onPointerMove={handleStagePointer}
@@ -2495,9 +2417,13 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
 
           {/* Reuse a single decoder for the outgoing side of all V1 overlaps. */}
           {previewMode === 'timeline' && hasTransition && (
-            <div style={penLayer(outgoing?.clip.mask, outgoing?.clipLocalTime ?? 0, 0, project?.aspect_ratio)}>
+            <div className="absolute inset-0 overflow-hidden" style={{
+              transform: `translate(${transitionVisual.outgoingX}%,${transitionVisual.outgoingY}%) scale(${transitionVisual.outgoingZoom})`,
+            }}>
+            <MaskLayer mask={outgoing?.clip.mask} time={outgoing?.clipLocalTime ?? 0} z={0} aspect={project?.aspect_ratio}>
               <OverlayVideoTrackLayer
                 track="V1-out"
+                pixelSize={pixelSize}
                 projectId={project?.id}
                 hit={outgoing ?? null}
                 asset={outgoingAsset ?? null}
@@ -2515,10 +2441,19 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
                 onCanvasMount={handleOverlayCanvasMount}
                 onReadyChange={handleOverlayReadyChange}
               />
+            </MaskLayer>
             </div>
           )}
-          <div style={penLayer(activeClip?.mask, Math.max(0, effectiveTime - (activeClip?.timeline_start || 0)), 1,
-            project?.aspect_ratio, previewMode === 'timeline' && !v1Hidden)}>
+          <div className="absolute inset-0 z-[1] overflow-hidden" data-transition={transition ? activeClip?.transition_in?.type : undefined}
+            style={{
+              opacity: transitionVisual.opacity,
+              transform: transitionVisual.incomingX || transitionVisual.incomingY
+                ? `translate(${transitionVisual.incomingX}%,${transitionVisual.incomingY}%)` : undefined,
+              maskImage: transitionVisual.maskUrl && 'url("' + transitionVisual.maskUrl + '")',
+              maskSize: '100% 100%',
+            }}>
+          <MaskLayer mask={activeClip?.mask} time={Math.max(0, effectiveTime - (activeClip?.timeline_start || 0))} z={1}
+            aspect={project?.aspect_ratio} enabled={previewMode === 'timeline' && !v1Hidden}>
           {/* Blur-BG Backdrop when fit_mode === 'blur_bg' */}
           {previewMode === 'timeline' && !v1Hidden && activeClip?.transform.fit_mode === 'blur_bg' && activeAsset && (
             <div
@@ -2533,7 +2468,6 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
                 backgroundSize: 'cover',
                 backgroundPosition: 'center',
                 filter: 'blur(26px) brightness(0.68)',
-                opacity: transitionVisual.opacity,
                 transform: 'scale(1.12)',
               }}
             />
@@ -2550,12 +2484,12 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
             }`}
             style={{
               opacity: v1Op,
-              clipPath: v1ClipPath,
               filter: v1Anim.blurPx > 0.2 ? `blur(${v1Anim.blurPx.toFixed(1)}px)` : undefined,
               transform: `translate(${v1Tx}%, ${v1Ty}%) scaleX(${v1FlipX}) scaleY(${v1ScaleY}) rotate(${v1Rot}deg)`,
             }}
           />
 
+          </MaskLayer>
           </div>
 
           {/* Fade-to-Black / Fade-to-White Transition Veils */}
@@ -2588,7 +2522,7 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
                 Boolean(hit) &&
                 interactiveClip?.id === hit?.clip.id
               return (
-                <div key={tr} style={penLayer(hit?.clip.mask, hit?.clipLocalTime ?? 0, 10 + idx, project?.aspect_ratio)}>
+                <MaskLayer key={tr} mask={hit?.clip.mask} time={hit?.clipLocalTime ?? 0} z={10 + idx} aspect={project?.aspect_ratio}>
                 <OverlayVideoTrackLayer
                   track={tr}
                   projectId={project?.id}
@@ -2609,81 +2543,16 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
                   onCanvasMount={handleOverlayCanvasMount}
                   onReadyChange={handleOverlayReadyChange}
                 />
-                </div>
+                </MaskLayer>
               )
             })}
 
-          {/* Dedicated Effects Track Live FX Overlays (cinema_bars / blur / film_grain / rgb_split / flash / retro_vignette) */}
-          {activeEffects.map((ef) => {
-            if (ef.effect_type === 'cinema_bars') {
-              const barPct = Math.max(4, Math.min(18, ef.intensity * 13))
-              return (
-                <React.Fragment key={ef.id}>
-                  <div style={{ height: `${barPct}%` }} className="absolute top-0 left-0 right-0 bg-black pointer-events-none z-20" />
-                  <div style={{ height: `${barPct}%` }} className="absolute bottom-0 left-0 right-0 bg-black pointer-events-none z-20" />
-                </React.Fragment>
-              )
-            }
-            if (ef.effect_type === 'blur') {
-              return (
-                <div
-                  key={ef.id}
-                  style={{ backdropFilter: `blur(${(ef.intensity * 10).toFixed(1)}px)` }}
-                  className="absolute inset-0 pointer-events-none z-20"
-                />
-              )
-            }
-            if (ef.effect_type === 'film_grain') {
-              return (
-                <div
-                  key={ef.id}
-                  style={{
-                    opacity: Math.min(0.45, ef.intensity * 0.45),
-                    backgroundImage:
-                      'repeating-radial-gradient(circle at 20% 30%, rgba(255,255,255,0.22) 0, rgba(0,0,0,0.18) 2px, transparent 3px)',
-                    backgroundSize: '6px 6px',
-                    mixBlendMode: 'overlay',
-                  }}
-                  className="absolute inset-0 pointer-events-none z-20"
-                />
-              )
-            }
-            if (ef.effect_type === 'rgb_split') {
-              const px = Math.max(2, Math.round(ef.intensity * 10))
-              return (
-                <div
-                  key={ef.id}
-                  style={{
-                    boxShadow: `inset ${px}px 0 ${px * 2}px rgba(255,0,80,0.26), inset -${px}px 0 ${px * 2}px rgba(0,240,255,0.28)`,
-                    mixBlendMode: 'screen',
-                  }}
-                  className="absolute inset-0 pointer-events-none z-20"
-                />
-              )
-            }
-            if (ef.effect_type === 'flash') {
-              const op = Math.min(0.65, ef.intensity * 0.55 * Math.abs(Math.sin(effectiveTime * 12)))
-              return (
-                <div
-                  key={ef.id}
-                  style={{ opacity: op }}
-                  className="absolute inset-0 bg-white pointer-events-none z-20"
-                />
-              )
-            }
-            if (ef.effect_type === 'retro_vignette') {
-              return (
-                <div
-                  key={ef.id}
-                  style={{
-                    background: `radial-gradient(circle, transparent 42%, rgba(32,16,4,${(0.35 + ef.intensity * 0.45).toFixed(2)}) 100%)`,
-                  }}
-                  className="absolute inset-0 pointer-events-none z-20"
-                />
-              )
-            }
-            return null
-          })}
+          {activeEffects.length > 0 && hasAnyVisibleClip && (
+            <EffectPreview layers={collectLayers} time={effectiveTime} effects={activeEffects}
+              aspect={project?.aspect_ratio ?? '16:9'} transition={transitionVisual}/>
+          )}
+          {selectedRegion && !isPlaying && !trackLocks.FX && !splitCompare && !trackPointPickMode && !removalBoxPickMode &&
+            <EffectBox key={selectedRegion.id} time={effectiveTime} effect={selectedRegion}/>}
 
           {/* Interactive 4-Corner Scale Handles + Top Rotation Knob when selecting a clip on canvas */}
           {previewMode === 'timeline' && interactiveClip && canEditClip && !splitCompare && interactiveFrameReady && (
@@ -3171,10 +3040,10 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
           {splitCompare && hasAnyVisibleClip && anyVisibleFrameReady && (
             <>
               <div className="absolute top-2 left-2 bg-black/70 px-2 py-0.5 rounded text-[10px] text-zinc-300 pointer-events-none z-20">
-                Log 原灰片
+                调色前
               </div>
               <div className="absolute top-2 right-2 bg-[#5ce5cb]/90 px-2 py-0.5 rounded text-[10px] text-[#090B0E] font-semibold pointer-events-none z-20">
-                LUT 还原后
+                当前调色
               </div>
               <div
                 onPointerDown={() => setDraggingSplit(true)}
@@ -3193,13 +3062,7 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
           {project?.subtitle_style.enabled &&
             !trackMuted.T && !trackHidden.T &&
             activeSubtitles.map((activeSubtitle) => {
-              const trackKey = String(activeSubtitle.track_index ?? 0)
-              const trackOv = project.subtitle_track_styles?.[trackKey] || project.subtitle_track_styles?.[`T${Number(trackKey) + 1}`] || {}
-              const st: SubtitleStyle = {
-                ...project.subtitle_style,
-                ...trackOv,
-                ...(activeSubtitle.style_override || {}),
-              }
+              const st = resolveSubtitleStyle(project, activeSubtitle.track_index ?? 0, activeSubtitle.style_override)
               const anim = st.animation || 'none'
               const hiColor = st.highlight_color || '#FFE047'
               const elapsed = effectiveTime - activeSubtitle.start
@@ -3288,12 +3151,14 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
           </div>
         </div>
 
+        </MonitorViewport>
+
         {/* Pro Broadcast Stereo VU Meter */}
         <div
           className="vc-vu h-full max-h-[260px] w-5 bg-[#121318] border border-[#242730] rounded py-1.5 px-1 flex flex-col items-center justify-between shrink-0"
-          title="实时双声道音量电平表 (VU Meter)"
+          title="左右声道 RMS 电平 · −60 至 0 dBFS"
         >
-          <span className="text-[8px] font-mono text-zinc-500">dB</span>
+          <span className="font-mono">dB</span>
           <div className="flex-1 w-full flex gap-0.5 my-1 items-end">
             {[vuLevel.l, vuLevel.r].map((lv, idx) => (
               <div
@@ -3301,13 +3166,13 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
                 className="flex-1 h-full bg-[#1C1E25] rounded-sm overflow-hidden flex flex-col justify-end relative"
               >
                 <div
-                  style={{ height: `${Math.round(lv * 100)}%` }}
-                  className="w-full transition-all duration-75 bg-gradient-to-t from-emerald-400 via-amber-400 to-red-500 rounded-sm"
+                  style={{ clipPath: `inset(${Math.round((1-lv)*100)}% 0 0)` }}
+                  className="w-full h-full transition-[clip-path] duration-75 rounded-sm vc-level"
                 />
               </div>
             ))}
           </div>
-          <span className="text-[8px] font-mono text-zinc-500">LR</span>
+          <span className="font-mono">LR</span>
         </div>
       </div>
 

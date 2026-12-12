@@ -15,10 +15,50 @@ from services.media import render_export_mp4
 from services.export_check import inspect_export, render_tracks
 from services.jianying_export import export_to_jianying_draft
 from services.subtitle_stream import karaoke_steps, write_subtitle_stream
-from services.storage import load_project, save_project
+from services.storage import load_project, save_project, map_subtitles_to_timeline
 
 
 class SubtitleDeliveryTests(unittest.TestCase):
+    def test_caption_bundle_ranges_tracks_escaping_and_lyric_words(self):
+        with isolated_project() as (p, d, _):
+            p.name = "旅行 #1"
+            p.subtitles = [
+                SubtitleSegment(id="a", text="出发", timeline_start=.1, timeline_end=1, words=[
+                    TranscriptWord(word="出", start=.1, end=.85), TranscriptWord(word="发", start=.85, end=1)]),
+                SubtitleSegment(id="b", text="A & <B>", secondary_text="译文", track_index=1,
+                    timeline_start=.5, timeline_end=3),
+                SubtitleSegment(id="c", text="私密", track_index=2, timeline_start=0, timeline_end=1)]
+            p.track_hidden["T3"] = True
+            save_project(p)
+            cue = next(c for c in map_subtitles_to_timeline(load_project(p.id)) if c["id"] == "a")
+            self.assertEqual(list(karaoke_steps(cue["text"], cue["words"], .1,1)), [(.1,1),(.85,2)])
+            client = TestClient(main.app)
+            endpoint = f"/api/projects/{p.id}/export/captions"
+            body = dict(formats=["srt","txt","vtt","lrc"], language="both",
+                        split_tracks=True, range_start=.25, range_end=1.5)
+            res = client.post(endpoint, json=body)
+            self.assertEqual(res.status_code,200,res.text)
+            batch = res.json()
+            self.assertEqual((batch["count"], batch["missing_translations"],len(batch["files"])),(2,1,8))
+            text = {}
+            for item in batch["files"]:
+                file = Path(item["path"])
+                self.assertEqual(file.parent,d / "exports")
+                self.assertEqual(client.get(item["url"]).content,file.read_bytes())
+                text[item["track_index"],item["format"]] = file.read_text("utf-8-sig")
+                self.assertNotIn("私密",text[item["track_index"],item["format"]])
+            self.assertIn("[00:00.000]<00:00.000>出<00:00.600>发<00:00.750>",text[0,"lrc"])
+            self.assertEqual(text[1,"txt"].strip(),"A & <B>\n译文")
+            self.assertIn("00:00:00,250 --> 00:00:01,250",text[1,"srt"])
+            self.assertIn("WEBVTT\n\n00:00:00.250 --> 00:00:01.250\nA &amp; &lt;B&gt;",text[1,"vtt"])
+            second = client.post(endpoint,json={**body, "include_hidden":True, "track_index":2})
+            self.assertEqual(second.json()["count"],1)
+            self.assertEqual(len(second.json()["files"]),4)
+            for invalid in [{"range_start":.2}, {"range_start":1.2,"range_end":.9}, {"track_index":2}]:
+                self.assertEqual(client.post(endpoint,json=invalid).status_code,400)
+            self.assertEqual(client.post(endpoint,json={"formats":["exe"]}).status_code,422)
+            self.assertEqual(client.post(endpoint,json={"formats":[]}).status_code,422)
+
     def test_manual_lyric_emphasis_is_literal_and_survives_save_and_render(self):
         with isolated_project() as (project, directory, _extras):
             src = directory / "media" / "lyric.png"

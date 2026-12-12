@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from services.publish_check import estimate_bytes, invalid_stream
+from services.export_settings import AUDIO_FORMATS, VISUAL_FORMATS, VIDEO_FORMATS, container, dimensions, settings_errors, video_codec
 from models import ExportMp4Request, ProjectState
 from services.storage import (
     clip_effective_duration, expand_compound_clips, map_subtitles_to_timeline, non_video_duration,
@@ -42,7 +43,7 @@ def render_tracks(p: ProjectState) -> ProjectState:
 def extra_duration(p: ProjectState, req: ExportMp4Request = None) -> float:
     return non_video_duration(
         p,
-        audio_only=bool(req and req.export_format in ("mp3", "wav")),
+        audio_only=bool(req and req.export_format in AUDIO_FORMATS),
         subtitles=(not req or req.burn_subtitles) and p.subtitle_style.enabled and not p.track_muted.get("T"),
     )
 
@@ -50,11 +51,11 @@ def extra_duration(p: ProjectState, req: ExportMp4Request = None) -> float:
 def output_path(p: ProjectState, req: ExportMp4Request) -> Path:
     folder = Path(req.output_dir.strip()) if (req.output_dir or "").strip() else project_dir(p.id) / "exports"
     name = req.filename or f"{p.name}_{datetime.now():%Y%m%d_%H%M%S}"
-    stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", re.sub(r"\.(mp4|mov|mp3|wav|gif)$", "", name, flags=re.I))
+    stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", re.sub(r"\.(mp4|mov|mxf|mp3|wav|flac|m4a|gif)$", "", name, flags=re.I))
     stem = stem.strip(" .") or "Vlog"
     if re.match(r"^(CON|PRN|AUX|NUL|COM\d|LPT\d)(\.|$)", stem, re.I):
         stem = "_" + stem
-    ext = "mov" if req.export_format == "mp4" and req.codec == "prores" else req.export_format
+    ext = container(req)
     return folder / f"{stem}.{ext}"
 
 
@@ -94,10 +95,13 @@ def inspect_export(project: ProjectState, req: ExportMp4Request) -> dict:
     for c in clips:
         if c.disabled:
             continue
-        if c.mask.type == "pen" and req.export_format in ("mp4", "gif"):
-            from services.pen_mask import validate_pen
+        if c.mask.type in ("pen", "text") and req.export_format in VISUAL_FORMATS:
+            from services.pen_mask import text_glyph, validate_pen
             try:
-                validate_pen(c.mask)
+                if c.mask.type == "text":
+                    text_glyph(c.mask.text, c.mask.text_font, c.mask.text_bold)
+                else:
+                    validate_pen(c.mask)
             except ValueError as exc:
                 errors.append(f"{c.track} {exc}")
         tracks.add(c.track)
@@ -125,7 +129,7 @@ def inspect_export(project: ProjectState, req: ExportMp4Request) -> dict:
         if any(not getattr(x, "disabled", False) for x in items):
             tracks.add(key)
     sub_count = 0
-    if req.export_srt or (req.burn_subtitles and p.subtitle_style.enabled and req.export_format in ("mp4", "gif")):
+    if req.export_srt or (req.burn_subtitles and p.subtitle_style.enabled and req.export_format in VISUAL_FORMATS):
         for sub in map_subtitles_to_timeline(p):
             if req.range_start is not None and sub["end"] <= req.range_start:
                 continue
@@ -136,9 +140,9 @@ def inspect_export(project: ProjectState, req: ExportMp4Request) -> dict:
     length = total = max(video_end, extra_duration(p, req))
     if (req.range_start is None) != (req.range_end is None):
         errors.append("区间导出必须同时指定入点和出点")
-    if not video_end and not any(not b.disabled for b in (*p.voiceover_clips, *p.bgm_clips)):
+    if length <= 0:
         errors.append("没有可输出的视频或声音，请检查轨道开关")
-    if length > video_end + 0.04 and req.export_format in ("mp4", "gif"):
+    if length > video_end + 0.04 and req.export_format in VISUAL_FORMATS:
         warnings.append(f"尾部有 {length-video_end:.2f} 秒没有视频，将补黑底保留声音或包装")
     if req.range_start is not None and req.range_end is not None:
         if req.range_start < 0 or req.range_start >= length or req.range_end <= req.range_start:
@@ -146,8 +150,8 @@ def inspect_export(project: ProjectState, req: ExportMp4Request) -> dict:
         if req.range_end > length + .04:
             warnings.append("出点超过当前序列，将截到有效末尾")
         length = max(0.0, min(length, req.range_end) - req.range_start)
-    if req.codec == "h264" and req.bit_depth == 10 and req.export_format == "mp4":
-        errors.append("H.264 导出仅支持 8-bit，10-bit 请选 HEVC 或 ProRes")
+    width, height = dimensions(p.aspect_ratio, req.resolution, p)
+    errors.extend(settings_errors(req, width, height))
     if free is not None and free < 64 * 1024 * 1024:
         errors.append("输出磁盘可用空间不足 64 MB")
     estimated, temp = estimate_bytes(p, req, length, total, sub_count, clips)
@@ -164,7 +168,7 @@ def inspect_export(project: ProjectState, req: ExportMp4Request) -> dict:
                 warnings.append("工程盘空间偏紧，渲染临时文件仍会写入工程目录")
         except OSError:
             warnings.append("无法读取工程盘可用空间")
-    if req.export_format in ("mp4", "gif"):
+    if req.export_format in VISUAL_FORMATS:
         from services.font_check import font_warnings
         warnings.extend(font_warnings(p, burn_subtitles=req.burn_subtitles, range_start=req.range_start, range_end=req.range_end))
     for label, state in (("隐藏", p.track_hidden), ("静音", p.track_muted), ("独听", p.track_solo)):
@@ -172,6 +176,9 @@ def inspect_export(project: ProjectState, req: ExportMp4Request) -> dict:
         if keys:
             warnings.append(f"{label} {'、'.join(keys)}，导出沿用该设置")
     return {"sequence": p.active_sequence_name, "aspect": p.aspect_ratio, "tracks": sorted(tracks),
+            "dimensions": f"{width}×{height}" if req.export_format in VIDEO_FORMATS else None,
+            "video_codec": video_codec(req) if req.export_format in VIDEO_FORMATS else None,
+            "format": container(req),
             "estimated_bytes": estimated, "temp_bytes": temp, "available_bytes": free,
             "duration": round(length, 3), "free_gb": None if free is None else round(free / 1e9, 2),
             "errors": list(dict.fromkeys(errors)), "warnings": list(dict.fromkeys(warnings))}

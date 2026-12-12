@@ -227,8 +227,8 @@ TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "filename": {"type": "string"},
-                "resolution": {"type": "string", "enum": ["720p", "1080p", "4k"], "default": "1080p"},
-                "fps": {"type": "integer", "enum": [24, 30, 60], "default": 60},
+                "resolution": {"type": "string", "enum": ["480p", "720p", "1080p", "2k", "4k", "original"], "default": "1080p"},
+                "fps": {"type": "number", "enum": [24, 25, 29.97, 30, 50, 59.94, 60, 120], "default": 60},
                 "burn_subtitles": {"type": "boolean", "default": True},
                 "project_id": {"type": "string"},
             },

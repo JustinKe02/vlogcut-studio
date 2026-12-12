@@ -37,7 +37,7 @@ def write_subtitle_stream(
     track_styles: dict,
     width: int,
     height: int,
-    fps: int,
+    fps: float,
     range_start: float,
     range_end: float,
     cancel_check: Optional[Callable[[], bool]] = None,
@@ -96,10 +96,11 @@ def write_subtitle_stream(
     active = {}
     events.setdefault(0, {})
     with av.open(str(path), "w", format="mov") as mux:
-        stream = mux.add_stream("qtrle", rate=fps)
+        rate = Fraction(fps).limit_denominator(1001)
+        stream = mux.add_stream("qtrle", rate=rate)
         stream.width, stream.height = size
         stream.pix_fmt = "argb"
-        clock = Fraction(1, fps)
+        clock = 1 / rate
         stream.codec_context.time_base = clock
         for step, frame_no in enumerate(sorted(events)):
             check_cancel()

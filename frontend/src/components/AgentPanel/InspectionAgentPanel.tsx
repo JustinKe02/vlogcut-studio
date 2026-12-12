@@ -17,6 +17,7 @@ import { useEditorStore } from '../../store/editorStore'
 import { useInspectionStore } from '../../store/inspectionStore'
 import { resolveApiUrl } from '../../utils/nativeBridge'
 import { formatSec, STATUS_META } from '../MediaInspection/inspectionHelpers'
+import { MediaName } from '../MediaName'
 
 const QUICK_EXAMPLES = [
   '把海边、吃饭和人物互动镜头挑出来，模糊的先放到待定',
@@ -88,7 +89,7 @@ export const InspectionAgentPanel: React.FC = () => {
           </div>
           <div>
             <div className="text-xs font-semibold text-white">AI 初检助手</div>
-            <div className="text-[10px] text-emerald-300/90 flex items-center gap-1">
+            <div className="text-[12px] text-emerald-300/90 flex items-center gap-1">
               <ShieldCheck className="w-2.5 h-2.5" />
               先预览 · 确认后执行 · 全程可撤销
             </div>
@@ -107,14 +108,14 @@ export const InspectionAgentPanel: React.FC = () => {
       <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5">
         {/* Quick Example Chips */}
         <div className="space-y-1.5">
-          <div className="text-[10.5px] font-medium text-zinc-400">快捷指令示例（点击直接解析）</div>
+          <div className="text-[12px] font-medium text-zinc-400">快捷指令示例（点击直接解析）</div>
           <div className="space-y-1.5">
             {QUICK_EXAMPLES.map((ex) => (
               <button
                 key={ex}
                 onClick={() => void handleSubmit(ex)}
                 disabled={agentLoading}
-                className="w-full text-left px-2.5 py-1.5 rounded-lg bg-[#181B23] hover:bg-[#202430] border border-[#272C3A] hover:border-[#00D4DA]/45 text-[11px] text-zinc-200 leading-snug transition"
+                className="w-full text-left px-2.5 py-1.5 rounded-lg bg-[#181B23] hover:bg-[#202430] border border-[#272C3A] hover:border-[#00D4DA]/45 text-[12px] text-zinc-200 leading-normal transition"
               >
                 <Sparkles className="w-3 h-3 text-[#00D4DA] inline mr-1.5 -mt-0.5" />
                 {ex}
@@ -182,7 +183,7 @@ export const InspectionAgentPanel: React.FC = () => {
                   )}
                   <span>{agentIntentResult.executed ? 'AI 指令已确认执行' : '待确认执行方案'}</span>
                 </div>
-                <div className="text-[11px] text-zinc-200 leading-relaxed">
+                <div className="text-[12px] text-zinc-200 leading-relaxed">
                   {agentIntentResult.summary}
                 </div>
               </div>
@@ -195,14 +196,14 @@ export const InspectionAgentPanel: React.FC = () => {
             </div>
 
             {agentIntentResult.explanation && (
-              <div className="text-[10.5px] text-zinc-400 bg-black/25 rounded p-2 leading-relaxed">
+              <div className="text-[12px] text-zinc-400 bg-black/25 rounded p-2 leading-relaxed">
                 {agentIntentResult.explanation}
               </div>
             )}
 
             {/* Matched Candidates Count & List */}
             <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-[10.5px] text-zinc-400">
+              <div className="flex items-center justify-between text-[12px] text-zinc-400">
                 <span>
                   命中候选镜头：
                   <span className="font-mono font-bold text-[#00D4DA] ml-1">
@@ -224,7 +225,7 @@ export const InspectionAgentPanel: React.FC = () => {
                     return (
                       <div
                         key={`${m.segment_id}-${idx}`}
-                        className="rounded-md bg-[#11131A] border border-[#242835] p-2 flex items-center gap-2 text-[10.5px]"
+                        className="rounded-md bg-[#11131A] border border-[#242835] p-2 flex items-center gap-2 text-[12px]"
                       >
                         {m.keyframe_url && (
                           <img
@@ -235,16 +236,14 @@ export const InspectionAgentPanel: React.FC = () => {
                         )}
                         <div className="flex-1 min-w-0 space-y-0.5">
                           <div className="flex items-center justify-between gap-1">
-                            <span className="text-zinc-100 font-medium truncate">
-                              {m.asset_name || m.segment_id}
-                            </span>
+                            <MediaName name={m.asset_name || m.segment_id} className="text-zinc-100 font-medium" />
                             {typeof m.score === 'number' && (
                               <span className="font-mono text-[#00D4DA] shrink-0">
                                 {Math.round(m.score)}分
                               </span>
                             )}
                           </div>
-                          <div className="flex flex-wrap items-center gap-1 text-[9.5px] text-zinc-400">
+                          <div className="flex flex-wrap items-center gap-1 text-[11px] text-zinc-400">
                             {typeof m.source_start === 'number' && typeof m.source_end === 'number' && (
                               <span className="font-mono">
                                 {formatSec(m.source_start)}-{formatSec(m.source_end)}
@@ -265,7 +264,7 @@ export const InspectionAgentPanel: React.FC = () => {
                             )}
                           </div>
                           {(m.reason || m.match_reason || (m.reasons && m.reasons.length > 0)) && (
-                            <div className="text-[9.5px] text-zinc-400 truncate">
+                            <div className="text-[12px] text-zinc-300 break-words">
                               {m.reason || m.match_reason || m.reasons?.join(' · ')}
                             </div>
                           )}
@@ -280,11 +279,11 @@ export const InspectionAgentPanel: React.FC = () => {
             {/* Proposed Commands Impact Preview */}
             {proposedCommands.length > 0 && !agentIntentResult.executed && (
               <div className="space-y-1">
-                <div className="text-[10px] font-semibold text-zinc-400">拟执行的 ProjectCommand</div>
+                <div className="text-[12px] font-semibold text-zinc-400">待执行的工程操作</div>
                 {proposedCommands.map((cmd, idx) => (
                   <div
                     key={idx}
-                    className="px-2 py-1.5 rounded bg-black/30 border border-[#272C3A] text-[10px] font-mono text-cyan-200 flex items-center justify-between"
+                    className="px-2 py-1.5 rounded bg-black/30 border border-[#272C3A] text-[12px] font-mono text-cyan-200 flex items-center justify-between"
                   >
                     <span>{cmd.type}</span>
                     <span className="text-zinc-400">
@@ -299,7 +298,7 @@ export const InspectionAgentPanel: React.FC = () => {
 
             {/* Warnings */}
             {agentIntentResult.warnings && agentIntentResult.warnings.length > 0 && (
-              <div className="rounded bg-amber-500/10 border border-amber-500/35 p-2 text-[10px] text-amber-200 space-y-0.5">
+              <div className="rounded bg-amber-500/10 border border-amber-500/35 p-2 text-[12px] text-amber-200 space-y-0.5">
                 {agentIntentResult.warnings.map((w, i) => (
                   <div key={i} className="flex items-start gap-1">
                     <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
@@ -315,10 +314,10 @@ export const InspectionAgentPanel: React.FC = () => {
                 {executedResults.map((r, i) => (
                   <div
                     key={r.commandId || i}
-                    className="rounded bg-emerald-500/10 border border-emerald-500/30 px-2 py-1.5 text-[10.5px] text-emerald-200"
+                    className="rounded bg-emerald-500/10 border border-emerald-500/30 px-2 py-1.5 text-[12px] text-emerald-200"
                   >
                     <div className="font-medium">{r.impactSummary}</div>
-                    <div className="text-[9.5px] font-mono text-emerald-300/80">
+                    <div className="text-[11px] font-mono text-emerald-200">
                       {r.type} · rev {r.previousRevision} → {r.newRevision} · 影响 {r.affectedIds.length} 项
                     </div>
                   </div>
@@ -355,7 +354,7 @@ export const InspectionAgentPanel: React.FC = () => {
                 className="w-full py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 text-amber-200 text-xs font-medium flex items-center justify-center gap-1.5 transition"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
-                <span>撤销上一次 AI 操作 (UNDO)</span>
+                <span>撤销上一次 AI 操作</span>
               </button>
             )}
           </div>
@@ -378,11 +377,11 @@ export const InspectionAgentPanel: React.FC = () => {
           </div>
 
           {commandLogs.length === 0 ? (
-            <div className="py-4 text-center text-[11px] text-zinc-500">
+            <div className="py-4 text-center text-[11px] text-[#a6b1c2]">
               暂无命令记录。所有审核标记、入出点修改、粗剪应用和 AI 操作均会写入事务日志。
             </div>
           ) : (
-            <div className="max-h-60 overflow-y-auto space-y-1.5 pr-1">
+            <div className="inspection-log max-h-60 overflow-y-auto space-y-1.5 pr-1">
               {commandLogs.map((lg, idx) => {
                 const cid = lg.commandId || lg.command_id || String(idx)
                 const cmdType = lg.type || lg.command_type || 'COMMAND'
@@ -394,17 +393,17 @@ export const InspectionAgentPanel: React.FC = () => {
                 return (
                   <div
                     key={cid}
-                    className={`rounded-md p-2 border text-[10.5px] space-y-0.5 ${
+                    className={`rounded-md p-2 border text-[12px] space-y-0.5 ${
                       lg.undone
-                        ? 'bg-[#121318] border-[#22252F] opacity-60'
+                        ? 'bg-[#121318] border-[#22252F]'
                         : 'bg-[#111319] border-[#252A36]'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="px-1.5 py-0.2 rounded bg-[#00D4DA]/15 text-[#00D4DA] font-mono text-[9.5px]">
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <span className="min-w-0 px-1.5 py-0.5 rounded bg-[#00D4DA]/15 text-[#00D4DA] font-mono text-[11px]">
                         {cmdType}
                       </span>
-                      <div className="flex items-center gap-1.5 text-[9.5px] text-zinc-500 font-mono">
+                      <div className="flex items-center gap-1.5 text-[11px] text-[#a6b1c2] font-mono">
                         {typeof prevRev === 'number' && typeof nextRev === 'number' && (
                           <span>
                             v{prevRev}→v{nextRev}
@@ -414,7 +413,7 @@ export const InspectionAgentPanel: React.FC = () => {
                       </div>
                     </div>
                     <div className="text-zinc-200 leading-snug">{summary}</div>
-                    {ts && <div className="text-[9px] text-zinc-500 font-mono">{ts}</div>}
+                    {ts && <time className="text-[11px] text-[#a6b1c2] font-mono">{ts}</time>}
                   </div>
                 )
               })}

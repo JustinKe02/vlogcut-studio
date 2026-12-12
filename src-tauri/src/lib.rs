@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -170,6 +170,7 @@ mod win32 {
 }
 
 struct BackendState {
+    root: PathBuf,
     child: Mutex<Option<Child>>,
     close_pending: AtomicBool,
     #[cfg(target_os = "windows")]
@@ -212,52 +213,23 @@ fn resolve_desktop_close(
 }
 
 fn resolve_studio_root() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent().map(Path::to_path_buf);
-        for _ in 0..6 {
-            if let Some(dir) = cur {
-                if dir.join("backend").join("main.py").exists() {
-                    return dir;
-                }
-                cur = dir.parent().map(Path::to_path_buf);
-            } else {
-                break;
-            }
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .expect("Cannot locate VlogCut Studio");
+    // Only Cargo builds look above the EXE. An incomplete ZIP must not
+    // silently open another installation's drafts, even on the developer PC.
+    if dir.ends_with("src-tauri/target/debug") || dir.ends_with("src-tauri/target/release") {
+        if let Some(root) = dir.ancestors().nth(3) {
+            return root.to_path_buf();
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        if cwd.join("backend").join("main.py").exists() {
-            return cwd;
-        }
-    }
-    PathBuf::from(r"F:\vlogcut-studio")
+    dir
 }
 
 fn is_port_listening(port: u16) -> bool {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     TcpStream::connect_timeout(&addr, Duration::from_millis(180)).is_ok()
-}
-
-fn is_vlogcut_backend_healthy(port: u16) -> bool {
-    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(220)) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-    if stream
-        .write_all(b"GET /api/system/health HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        .is_err()
-    {
-        return false;
-    }
-    let mut buf = [0u8; 512];
-    let n = stream.read(&mut buf).unwrap_or(0);
-    if n == 0 {
-        return false;
-    }
-    let resp = String::from_utf8_lossy(&buf[..n]);
-    resp.contains("200") && (resp.contains("\"ok\"") || resp.contains("status"))
 }
 
 fn validate_local_path(raw: &str) -> Result<PathBuf, String> {
@@ -313,10 +285,6 @@ fn open_backend_log(root: &Path) -> Option<(Stdio, Stdio)> {
 }
 
 fn spawn_silent_backend(root: &Path) -> Option<Child> {
-    if is_vlogcut_backend_healthy(8765) || is_port_listening(8765) {
-        return None;
-    }
-
     let py_exe = root.join(".conda_env").join("python.exe");
     let backend_dir = root.join("backend");
     if !py_exe.exists() || !backend_dir.join("main.py").exists() {
@@ -339,6 +307,8 @@ fn spawn_silent_backend(root: &Path) -> Option<Child> {
     cmd.current_dir(&backend_dir)
         .env("PATH", new_path)
         .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONNOUSERSITE", "1")
+        .env("PYTHONUTF8", "1")
         .args([
             "-m",
             "uvicorn",
@@ -359,12 +329,76 @@ fn spawn_silent_backend(root: &Path) -> Option<Child> {
     cmd.spawn().ok()
 }
 
+#[derive(serde::Serialize)]
+struct EngineStatus {
+    root: String,
+    status: &'static str,
+    log: Option<String>,
+}
+
+fn ensure_backend(state: &BackendState, start: bool) -> &'static str {
+    let root = &state.root;
+    let Ok(mut guard) = state.child.lock() else {
+        return "failed";
+    };
+    if let Some(child) = guard.as_mut() {
+        match child.try_wait() {
+            Ok(None) => return "starting",
+            Err(_) => return "failed",
+            Ok(Some(_)) => {
+                guard.take();
+                #[cfg(target_os = "windows")]
+                if let Ok(mut job) = state._job.lock() {
+                    job.take();
+                }
+                if !start {
+                    return "exited";
+                }
+            }
+        }
+    }
+    if !root.join("backend/main.py").is_file() {
+        return "incomplete";
+    }
+    if is_port_listening(8765) {
+        // The webview verifies /health and the local draft directory before
+        // fetching any project data. Never terminate an external service.
+        return "external";
+    }
+    if !root.join(".conda_env/python.exe").is_file() {
+        return "setup";
+    }
+    if !start {
+        return "exited";
+    }
+    let Some(child) = spawn_silent_backend(root) else {
+        return "failed";
+    };
+    #[cfg(target_os = "windows")]
+    if let Ok(mut job) = state._job.lock() {
+        *job = win32::create_kill_on_close_job(child.as_raw_handle() as *mut std::ffi::c_void);
+    }
+    *guard = Some(child);
+    "starting"
+}
+
+#[tauri::command]
+fn desktop_engine(state: tauri::State<'_, BackendState>, start: bool) -> EngineStatus {
+    let status = ensure_backend(&state, start);
+    let log = state.root.join("logs/backend.log");
+    EngineStatus {
+        root: state.root.to_string_lossy().into_owned(),
+        status,
+        log: log.is_file().then(|| log.to_string_lossy().into_owned()),
+    }
+}
+
 fn kill_backend_child(state: &BackendState) {
     if let Ok(mut guard) = state.child.lock() {
         if let Some(mut child) = guard.take() {
-            let pid = child.id();
             #[cfg(target_os = "windows")]
-            {
+            if matches!(child.try_wait(), Ok(None)) {
+                let pid = child.id();
                 let _ = Command::new("taskkill")
                     .args(["/PID", &pid.to_string(), "/T", "/F"])
                     .creation_flags(CREATE_NO_WINDOW)
@@ -525,27 +559,24 @@ pub fn run() {
         }
     };
 
-    let root = resolve_studio_root();
-    let child = spawn_silent_backend(&root);
-
-    #[cfg(target_os = "windows")]
-    let job_handle = child.as_ref().and_then(|c| {
-        win32::create_kill_on_close_job(c.as_raw_handle() as *mut std::ffi::c_void)
-    });
-
     let backend_state = BackendState {
-        child: Mutex::new(child),
+        root: resolve_studio_root(),
+        child: Mutex::new(None),
         close_pending: AtomicBool::new(false),
         #[cfg(target_os = "windows")]
-        _job: Mutex::new(job_handle),
+        _job: Mutex::new(None),
         #[cfg(target_os = "windows")]
         _instance_mutex: Mutex::new(instance_mutex),
     };
+    // Start in parallel with WebView2 initialization. Only an explicit retry
+    // in the UI will spawn another process after a failed launch.
+    ensure_backend(&backend_state, true);
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(backend_state)
         .invoke_handler(tauri::generate_handler![
+            desktop_engine,
             reveal_in_explorer,
             launch_jianying,
             request_desktop_close,

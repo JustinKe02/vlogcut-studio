@@ -1,45 +1,142 @@
+/* Export workflows share a single, non-scrolling header and action row. */
 .vc-export-dialog {
-  display:flex;
-  flex-direction:column;
-  width:min(600px,100%);
+  --ex-gap:14px;
+  --ex-gutter:20px;
+  --ex-field:34px;
+  --ex-font:13px;
+  --ex-note:12px;
+  width:min(640px, 100% - 32px);
   max-height:calc(100vh - 48px);
+  margin:auto;
+  padding:0;
+  overflow:hidden;
   background:var(--vc-surface);
   color:var(--vc-text);
   border:1px solid #373d48;
   border-radius:14px;
   box-shadow:0 24px 80px #0009;
-  overflow:hidden;
+  font-size:var(--ex-font);
+  font-variant-numeric:tabular-nums;
 }
-.vc-export-dialog[data-tab="package"] {width:min(740px,100%)}
-.vc-export-heading, .vc-export-tabs button, .vc-export-footer {display:flex;align-items:center;gap:10px;flex:none}
-.vc-export-heading {height:54px; padding:0 14px 0 20px; color:var(--vc-muted);font-size:12px}
+.vc-export-dialog[open] {display:flex; flex-direction:column}
+.vc-export-dialog::backdrop {background:#05070bbd; backdrop-filter:blur(4px)}
+.vc-export-dialog[data-tab="package"] {width:min(760px, 100% - 32px)}
+.vc-export-dialog[data-tab="mp4"] {width:min(700px, 100% - 32px)}
+.vc-export-heading, .vc-export-tabs button, .vc-export-actions, .vc-export-status,
+.vc-range-heading, .vc-export-presets, .vc-export-switch, .vc-export-subs {
+  display:flex; align-items:center; gap:10px;
+}
+.vc-export-heading {height:calc(var(--ex-field) + var(--ex-gap) + 6px); padding:0 14px 0 var(--ex-gutter); color:var(--vc-muted);font-size:var(--ex-note);flex:none}
 .vc-export-heading > svg {flex:none; color:var(--vc-mint)}
 .vc-export-heading h2 {font-size:16px;font-weight:600;color:var(--vc-text);flex:none}
 .vc-export-heading .truncate {padding-left:12px;border-left:1px solid var(--vc-line)}
 .vc-export-heading button {margin-left:auto}
-.vc-export-tabs {display:grid;grid-template-columns:repeat(3,1fr);gap:3px;padding:4px;background:#0e1115;margin:0 20px 2px;border-radius:9px}
-.vc-export-tabs button {height:33px;justify-content:center;gap:7px;border-radius:6px;font-size:13px;color:var(--vc-muted)}
+.vc-export-tabs {display:grid;grid-template-columns:repeat(3,1fr);gap:3px;padding:4px;background:#0e1115;margin:0 var(--ex-gutter) 2px;border-radius:9px}
+.vc-export-tabs button {height:var(--ex-field);justify-content:center;gap:7px;border-radius:6px;font-size:13px;color:var(--vc-muted)}
 .vc-export-tabs button:hover, .vc-formats button:hover {color:white;background:var(--vc-control)}
-.vc-export-tabs button[aria-pressed=true], .vc-formats button[aria-pressed=true] {background:var(--vc-tint);color:var(--vc-mint);box-shadow:inset 0 0 0 1px #345452;font-weight:600}
-.vc-export-body {padding:16px 20px;overflow-y:auto;overscroll-behavior:contain}
-.vc-export-body :is(.text-\[11px\],.text-xs) {font-size:12px}
-.vc-export-body .text-\[10px\] {font-size:11px}
-.vc-export-body .text-zinc-400 {color:#a7b0bf}
-.vc-export-body > .grid-cols-2 {gap:12px 16px}
-.vc-export-body label.block {margin-bottom:5px;color:#c0c8d4}
-.vc-export-dialog:not([data-tab="package"]) .vc-export-body :is(input:not([type=checkbox],[type=range],[type=radio]),select) {
-  min-width:0;height:34px;background:#101318;color:#dce2ec;border:1px solid #303640;padding-inline:10px;font-size:12px;border-radius:6px
+.vc-export-tabs button[aria-pressed=true], .vc-formats button[aria-pressed=true] {
+  background:var(--vc-tint);color:var(--vc-mint);box-shadow:inset 0 0 0 1px #345452;font-weight:600;
 }
-.vc-formats button {background:var(--vc-control);height:34px;font-size:12px;text-transform:uppercase;border-radius:6px;font-weight:500;color:#acb7c8}
-.vc-preflight {background:#11161b; padding:11px 13px; border:1px solid #2b343c; border-radius:8px; color:var(--vc-muted);font-size:12px;line-height:1.75}
+
+.vc-export-body {padding:var(--ex-gap) var(--ex-gutter);overflow-y:auto;overscroll-behavior:contain;min-height:0}
+.vc-export-body.space-y-3\.5 > :not([hidden]) ~ :not([hidden]) {margin-top:var(--ex-gap)}
+.vc-export-body :is(.text-\[11px\],.text-xs) {font-size:var(--ex-font)}
+.vc-export-body .text-\[10px\] {font-size:var(--ex-note)}
+.vc-export-body .text-zinc-400 {color:#a7b0bf}
+.vc-export-body label.block {margin-bottom:5px;color:#c0c8d4}
+.vc-export-body :is(input:not([type=checkbox],[type=range],[type=radio]),select) {
+  min-width:0;height:var(--ex-field);background:#101318;color:#dce2ec;border:1px solid #353c47;padding-inline:10px;font-size:var(--ex-font);border-radius:6px;
+}
+.vc-export-body :is(input,select):disabled {color:var(--vc-muted);opacity:.82}
+.vc-export-body small {font-size:var(--ex-note);color:var(--vc-muted)}
+
+/* Show exact endpoints and selected length even when the ruler is scaled to a long film. */
+.vc-range-heading {justify-content:space-between;margin-bottom:8px}
+.vc-range-heading strong {font-size:14px;font-weight:600}
+.vc-range-heading span {font-size:var(--ex-note);color:#bbc5d2}
+.vc-range-choices {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.vc-range-choices label {
+  display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:10px;
+  background:#11151b;border:1px solid var(--vc-line);border-radius:8px;cursor:pointer;
+  padding:calc(var(--ex-gap) * .62) 12px;font-weight:500;
+}
+.vc-range-choices label:has(:disabled) {color:var(--vc-muted);cursor:default}
+.vc-range-choices label:hover:has(:enabled) {border-color:#7d8b9f}
+.vc-range-choices label:has(:checked) {border-color:var(--vc-mint);background:var(--vc-tint)}
+.vc-range-choices label:has(:checked) strong {color:var(--vc-mint)}
+.vc-range-choices label:has(:checked) small {color:#c1d9d5}
+.vc-range-choices small {display:block;font-weight:400;line-height:1.5}
+.vc-range-choices strong {font-size:14px;font-weight:600}
+.vc-range-ruler {margin:var(--ex-gap) 1px 0}
+.vc-range-bar {height:7px;border-radius:3px;position:relative;background:#37414e}
+.vc-range-bar > div {height:100%;min-width:2px;position:absolute;background:var(--vc-mint);border-radius:3px}
+.vc-range-bar > div::before,.vc-range-bar > div::after {
+  content:"";position:absolute;top:-3px;bottom:-3px;width:2px;background:inherit
+}
+.vc-range-bar > div::before {left:0}
+.vc-range-bar > div::after {right:0}
+.vc-range-ticks {position:relative;height:1.5em;margin-top:5px;color:var(--vc-muted);font-size:var(--ex-note)}
+.vc-range-ticks span {position:absolute;transform:translateX(-50%)}
+.vc-range-ticks span:first-child {transform:none}
+.vc-range-ticks span:last-child {transform:translateX(-100%)}
+
+.vc-output-fields,.vc-export-options {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:11px 16px;color:#c0c8d4}
+.vc-output-fields {grid-template-columns:minmax(0,2fr) minmax(0,3fr)}
+.vc-output-fields > *,.vc-export-options > label {display:flex;flex-direction:column;gap:5px;min-width:0}
+.vc-output-fields label span {color:var(--vc-muted);font-size:var(--ex-note);margin-left:6px}
+.vc-output-fields .vc-btn {height:var(--ex-field);background:var(--vc-control)}
+.vc-formats {display:grid;grid-template-columns:64px repeat(8,minmax(0,1fr));align-items:center;gap:5px;color:#c0c8d4}
+.vc-formats button {background:var(--vc-control);height:var(--ex-field);font-size:var(--ex-note);text-transform:uppercase;border-radius:6px;font-weight:500;color:#bbc5d2}
+.vc-export-presets,.vc-export-switch,.vc-export-subs {gap:8px;flex-wrap:wrap;color:#cbd4e0}
+.vc-export-presets > span {width:61px}
+.vc-export-presets button {height:var(--ex-field);padding:0 11px;border:1px solid #35404b;border-radius:6px;background:#22272f}
+.vc-export-presets button:hover {border-color:var(--vc-mint);color:var(--vc-mint)}
+.vc-export-presets small {margin-left:auto}
+.vc-export-advanced {background:#12161c;padding:0 12px;border-radius:6px}
+.vc-export-advanced summary {line-height:var(--ex-field);cursor:pointer;font-weight:500}
+.vc-export-advanced summary small {float:right;font-weight:400}
+.vc-export-advanced[open] {padding-bottom:12px}
+.vc-export-advanced .vc-export-options {padding-top:8px}
+.vc-export-advanced .vc-export-switch {margin-top:10px;cursor:pointer}
+.vc-encoder-note {align-self:center;font-size:var(--ex-note);line-height:1.65;color:#acb7c8}
+.vc-export-subs {column-gap:20px}
+.vc-export-subs > div {order:1;flex-basis:100%}
+.vc-preflight,.vc-export-report {background:#11161b;padding:calc(var(--ex-gap)*.7) 12px;border:1px solid #2b343c;border-radius:8px;color:var(--vc-muted);font-size:var(--ex-note);line-height:1.65}
 .vc-preflight strong {color:var(--vc-text);font-size:13px;font-weight:600}
-.vc-export-footer {padding:12px 20px; background:#16181e;border-top:1px solid var(--vc-line);justify-content:space-between}
-.vc-export-footer button {height:34px;font-size:12px}
-.vc-export-footer .vc-primary {height:34px;padding:0 18px;font-size:13px}
+.vc-export-dialog[data-tab="mp4"] .vc-preflight {min-height:calc(44px + var(--ex-gap) * 1.4)}
+
+.vc-export-footer {padding:var(--ex-gap) var(--ex-gutter);background:#13161b;border-top:1px solid var(--vc-line);flex:none}
+.vc-export-actions {flex-wrap:wrap;justify-content:flex-end}
+.vc-export-summary {margin-right:auto;flex:1;min-width:140px;overflow-wrap:anywhere}
+.vc-export-check-error {display:flex;align-items:center;gap:5px;color:#ffa59a;font-size:var(--ex-note)}
+.vc-export-check-error:hover {text-decoration:underline}
+.vc-export-actions .vc-cancel-export {background:#392329;color:#ffaaa3}
+.vc-export-actions .vc-export-batch {background:var(--vc-control);color:var(--vc-text)}
+.vc-export-actions .vc-primary {padding-inline:16px;height:36px}
+.vc-export-status {gap:8px;color:var(--vc-mint);margin-bottom:8px}
+.vc-export-status strong,.vc-export-status svg,.vc-export-status a {flex:none}
+.vc-export-status .truncate {color:var(--vc-text);margin-right:auto}
+.vc-export-status a:hover {text-decoration:underline}
+.vc-export-status progress {appearance:none;width:min(36%,220px);height:6px;border:none;overflow:hidden;border-radius:6px;accent-color:var(--vc-mint)}
+.vc-export-status progress::-webkit-progress-bar {background:#343c48}
+.vc-export-status progress::-webkit-progress-value {background:var(--vc-mint)}
+.vc-export-failure,.vc-export-notice {display:flex;align-items:baseline;gap:6px;max-height:64px;overflow:auto;overflow-wrap:anywhere;color:#ffa59a}
+.vc-export-notice {color:var(--vc-text)}
+
+.studio-app[data-density=compact] .vc-export-dialog {
+  --ex-gap:10px;
+  --ex-gutter:16px;
+  --ex-font:12px;
+  --ex-field:31px;
+}
 @media (max-height:820px) {
-  .vc-export-dialog {max-height:calc(100vh - 30px)}
-  .vc-export-body {padding-block:10px}
-  .vc-export-body > .grid-cols-2 {row-gap:8px}
-  .vc-export-body.space-y-3\.5 > :not([hidden]) ~ :not([hidden]) {margin-top:10px}
-  .vc-export-footer {padding-block:9px}
+  .studio-app .vc-export-dialog {
+    max-height:calc(100vh - 30px);
+    --ex-field:30px;
+    --ex-gap:9px;
+  }
+}
+@media (max-height:735px) {
+  .vc-export-dialog .vc-delivery-basic label {flex-direction:row;align-items:center;gap:12px}
+  .vc-delivery-basic select {flex:1}
 }

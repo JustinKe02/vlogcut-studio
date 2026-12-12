@@ -7,7 +7,7 @@ from PIL import ImageFont
 
 from models import ProjectState
 from services.overlay_renderer import _load_pil_font, _merge_subtitle_style
-from services.storage import map_subtitles_to_timeline
+from services.storage import clip_effective_duration, expand_compound_clips, map_subtitles_to_timeline
 
 
 def _sticker_font():
@@ -31,6 +31,12 @@ def _runs(p, burn_subtitles, start, end):
     def visible(key):
         return not (p.track_hidden.get(key) or p.track_muted.get(key))
 
+    for clip in expand_compound_clips(p.clips):
+        if clip.disabled or clip.mask.type != "text" or p.track_hidden.get(clip.track):
+            continue
+        if clip.timeline_start < end and clip.timeline_start + clip_effective_duration(clip) > start:
+            mask = clip.mask
+            yield f"{clip.track} 文字蒙版", clip.timeline_start, mask.text_font, mask.text_bold, mask.text
     if burn_subtitles and p.subtitle_style.enabled and p.subtitles and visible("T"):
         # The shared mapper normalizes clip start times in place.
         timeline = p.model_copy(update={"clips": [clip.model_copy() for clip in p.clips]})

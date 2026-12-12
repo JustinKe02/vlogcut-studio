@@ -361,7 +361,7 @@ export const MediaInspectionWorkspace: React.FC = () => {
           onClick={() => setShowAgentDrawer(!showAgentDrawer)}>
           <Bot />初检助手
         </button>
-        <button className="inspect-button" title="导出精选素材包" onClick={() => openExportModal('package')}>
+        <button className="inspect-button" title="导出精选素材包 (Ctrl+E)" onClick={() => openExportModal('package')}>
           <Package />导出素材包
         </button>
       </header>

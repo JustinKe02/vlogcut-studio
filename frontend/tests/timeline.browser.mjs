@@ -76,6 +76,7 @@ try {
     if (msg.type() === 'error' && process.env.VERBOSE) console.error(msg.text().slice(0, 280))
   })
   const apiCalls = []
+  const deliveryRequests = []
   await page.routeWebSocket('**/*', () => {})
   await page.route('**/*', async (route) => {
     const request = route.request()
@@ -84,6 +85,25 @@ try {
     if (!url.pathname.startsWith('/api/')) return route.continue()
     const path = url.pathname
     apiCalls.push(request.method() + ' ' + path)
+    if (path === '/api/system/text-mask') {
+      const data = execFileSync(python, ['-B', '-c',
+        'from tests.helpers import *\nfrom models import MaskSettings\nfrom services.pen_mask import preview_text\nimport base64\nb,w,h=preview_text(MaskSettings.model_validate_json(sys.stdin.buffer.read()))\nprint(json.dumps(dict(png=base64.b64encode(b).decode(),width=w,height=h)))'],
+        {cwd:root, windowsHide:true, input:request.postData(), maxBuffer:4*1024*1024})
+      return route.fulfill({ json: JSON.parse(data) })
+    }
+    if (path.startsWith('/api/projects/editor-lab/export/')) {
+      deliveryRequests.push({ path, data:request.postDataJSON() })
+      if (path.endsWith('/captions')) return route.fulfill({ json:{
+        count:1, missing_translations:0, files:request.postDataJSON().formats.map(format=>({
+          format,track_index:0,name:'clip.'+format,count:1,path:'clip.'+format,url:'/api/projects/editor-lab/files/exports/clip.'+format,
+        })),
+      }})
+      if (path.endsWith('/preflight')) return route.fulfill({ json: {
+        duration:4, aspect:'16:9', dimensions:request.postDataJSON().options.resolution === '4k' ? '3840×2160' : '1920×1080', estimated_bytes:12000000,
+        temp_bytes:300000, tracks:['V1','T1','A1'], free_gb:120, errors:[], warnings:[],
+      }})
+      return route.fulfill({ json:{ id:'test-export', kind:'export_mp4', status:'queued', progress:0, title:'导出' }})
+    }
     if (path === '/api/projects/editor-lab' && request.method() === 'PUT') {
       const revision = Number(url.searchParams.get('expected_revision')) + 1
       return route.fulfill({ json: { ...request.postDataJSON(), revision } })
@@ -191,6 +211,11 @@ try {
     await page.mouse.up()
     await settle()
   }
+  const marquee = async (from, to, key = 'Shift') => {
+    await page.keyboard.down(key)
+    try { await drag(from, to) }
+    finally { await page.keyboard.up(key) }
+  }
   const dragAsset = async (track, time) => {
     const rect = await page.locator('.vc-thumb').nth(3).boundingBox()
     await drag([rect.x + 20, rect.y + 28], await point(track, time), 25)
@@ -200,6 +225,7 @@ try {
     count++
     try {
       await reset(override)
+      deliveryRequests.length = 0
       await fn()
       console.log('PASS', name)
     } catch (error) {
@@ -209,6 +235,686 @@ try {
     }
   }
   assert.ok(apiCalls.includes('GET /api/projects/editor-lab'))
+  const readGroups = () => page.evaluate(() => window.ed.getState().project.timeline_groups)
+  const makeGroup = async () => {
+    await page.evaluate(() => window.ed.getState().selectItems([
+      { kind: 'clip', id: 'overlay' }, { kind: 'sub', id: 'sub' }, { kind: 'bgm', id: 'bgm' },
+    ]))
+    await press('Control+g')
+    assert.equal((await readGroups())[0].members.length, 3)
+    await press('Escape')
+  }
+  await test('parity-group-select-drag-undo', async () => {
+    await makeGroup()
+    await page.mouse.click(...await point('T1', 2))
+    assert.deepEqual((await snapshot()).selection, [['overlay'], ['sub'], ['bgm']])
+    await drag(await point('V2', 1.5), await point('V2', 3.5))
+    const a = await snapshot()
+    assert.deepEqual([a.overlay[0][1], a.music[0][1], a.subs[0][1]], [3, 2.5, 3])
+    await press('Control+z')
+    assert.deepEqual((await snapshot()).subs[0], ['sub', 1, 3])
+    await press('Control+Shift+g')
+    assert.equal((await readGroups()).length, 0)
+    await page.mouse.click(...await point('A1', 1.5))
+    assert.deepEqual((await snapshot()).selection, [[], [], ['bgm']])
+  })
+  await test('parity-group-copy-split-lock-delete', async () => {
+    await makeGroup()
+    await page.mouse.click(...await point('V2', 1.5))
+    await press('Control+c')
+    await page.evaluate(() => window.ed.getState().setPlayhead(5))
+    await press('Control+v')
+    const both = await readGroups()
+    assert.equal(both.length, 2)
+    assert.equal(new Set(both.flatMap(g => g.members.map(r => r.id))).size, 6)
+    await press('Delete')
+    assert.deepEqual(await readGroups(), [both[0]])
+    await page.evaluate(() => window.ed.getState().toggleTrackLock('A1'))
+    await page.mouse.click(...await point('V2', 1.5))
+    await press('Delete')
+    assert.equal((await snapshot()).overlay.length, 1)
+    await page.evaluate(() => {
+      window.ed.getState().toggleTrackLock('A1')
+      window.ed.getState().setPlayhead(2)
+    })
+    await page.mouse.click(...await point('T1', 1.5))
+    await press('Control+b')
+    assert.deepEqual((await readGroups()).map(g => g.members.length), [3, 3])
+    await press('Delete')
+    assert.deepEqual((await snapshot()).subs[0], ['sub', 1, 2])
+    assert.equal((await readGroups()).length, 1)
+    await press('Control+z')
+    assert.equal((await readGroups()).length, 2)
+  })
+  await test('parity-group-skip-protected-members-and-stale-selection', async () => {
+    await makeGroup()
+    await page.evaluate(() => {
+      window.ed.getState().toggleTrackLock('A1')
+      window.ed.getState().selectClip('C')
+    })
+    await page.mouse.click(...await point('V2',1.5))
+    await press('Delete')
+    assert.deepEqual((await snapshot()).main.map(c => c[0]),['A','B','C'])
+    await page.evaluate(() => window.ed.getState().setPlayhead(2))
+    await press('Control+Shift+b')
+    const state=await snapshot()
+    assert.equal(state.main.length,4)
+    assert.equal(state.music.length,1)
+    assert.equal(state.subs.length,1)
+    assert.equal(state.overlay.length,1)
+    assert.equal((await readGroups())[0].members.length,3)
+  })
+  await test('parity-group-no-selection-and-duplicate',async () => {
+    await page.evaluate(() => {
+      const items=[{kind:'clip',id:'A'},{kind:'sub',id:'sub'}]
+      window.ed.getState().selectItems(items)
+      window.ed.getState().groupSelection()
+      window.ed.getState().toggleTrackLock('T1')
+      window.ed.getState().clearAllSelections()
+    })
+    await press('Control+b')
+    assert.equal((await snapshot()).main.length,3)
+    await page.evaluate(() => {
+      window.ed.getState().toggleTrackLock('T1')
+      window.ed.getState().setPlayhead(1.04)
+    })
+    await press('Control+b')
+    assert.equal((await snapshot()).main.length,3)
+    await page.evaluate(() => window.ed.getState().setPlayhead(2))
+    await press('Control+b')
+    assert.equal((await snapshot()).subs.length,2)
+    assert.equal((await readGroups()).length,2)
+    await press('Control+z')
+    await page.mouse.click(...await point('V1',1.5))
+    await press('Control+d')
+    assert.equal((await readGroups()).length,2)
+    assert.equal((await snapshot()).subs.length,2)
+    await press('Control+z')
+    assert.equal((await readGroups()).length,1)
+  })
+  await test('parity-group-recover-disabled-member',async () => {
+    await makeGroup()
+    await page.mouse.click(...await point('V2',1.5))
+    await press('v')
+    assert.ok(await page.evaluate(() => window.ed.getState().project.clips.find(c=>c.id==='overlay').disabled))
+    await page.mouse.click(...await point('T1',1.4),{button:'right'})
+    await page.getByText('恢复组合中停用的视频').click()
+    assert.equal((await snapshot()).selection.flat().length,3)
+    assert.equal((await readGroups()).length,1)
+  })
+  await test('parity-group-context-versions', async () => {
+    await page.evaluate(() => window.ed.getState().selectItems([{kind:'clip',id:'A'},{kind:'bgm',id:'bgm'}]))
+    await page.mouse.click(...await point('A1', 1.4), {button:'right'})
+    await page.getByRole('button', {name:/创建组合/}).click()
+    const groups = await readGroups()
+    assert.equal(groups.length, 1)
+    await page.evaluate(() => window.ed.getState().duplicateSequence('seq_main', '9:16'))
+    assert.deepEqual(await readGroups(), groups)
+    await page.evaluate(() => window.ed.getState().createSequence())
+    assert.deepEqual(await readGroups(), [])
+    await page.evaluate(() => window.ed.getState().switchSequence('seq_main'))
+    assert.deepEqual(await readGroups(), groups)
+    await page.mouse.click(...await point('V1', 1.5), {button:'right'})
+    await page.getByRole('button', {name:/解除组合/}).click()
+    assert.deepEqual(await readGroups(), [])
+  })
+  await test('parity-profile', async () => {
+    await press('Shift+Slash')
+    await page.getByLabel('快捷键方案').selectOption('fcp')
+    await press('Escape')
+    await press('Shift+x')
+    assert.deepEqual((await snapshot()).range, [0,4])
+    await press('x')
+    assert.equal((await snapshot()).main.length, 4)
+    await press('[')
+    assert.equal((await snapshot()).tool, 'select_backward')
+    await press(']')
+    assert.equal((await snapshot()).tool, 'select_forward')
+    await page.evaluate(() => window.ed.getState().setShortcutProfile('vlogcut'))
+  })
+  await test('parity-markers-volume-keyframe', async () => {
+    await press('m')
+    await page.evaluate(() => window.ed.getState().setPlayhead(5))
+    await press('Alt+m')
+    await press('Alt+Shift+m')
+    assert.equal((await snapshot()).playhead, 2)
+    await press('Control+.')
+    const v = await page.evaluate(() => window.ed.getState().project.clips[0].audio.vocals_volume)
+    assert.ok(Math.abs(v - 10**0.005) < .00001)
+    await press('Alt+Shift+k')
+    assert.equal(await page.evaluate(() => window.ed.getState().project.clips[0].keyframes[0].time), 2)
+    await press('Shift+m')
+    assert.equal((await snapshot()).playhead, 5)
+    await page.locator('[title^="标记 1 ("]').first().dblclick()
+    await page.getByLabel('标记名称').fill('Intro')
+    await press('Enter')
+    assert.equal(await page.evaluate(() => window.ed.getState().project.markers[0].label), 'Intro')
+  })
+  await test('parity-replace', async () => {
+    await page.evaluate(() => window.ed.getState().updateClipTransform('overlay', { rotation: 14 }))
+    await page.mouse.click(...await point('V2', 1.7), { button:'right' })
+    await page.getByRole('button', {name:'替换片段…'}).click()
+    await page.getByLabel('替换素材').selectOption('B')
+    await page.getByLabel('素材入点（秒）').fill('3')
+    const ok = page.getByRole('dialog').getByRole('button', { name:'确定' })
+    assert.ok(await ok.isDisabled())
+    await page.getByLabel('素材入点（秒）').fill('1')
+    await ok.click()
+    const c = await page.evaluate(() => window.ed.getState().project.clips.find(c => c.id === 'overlay'))
+    assert.deepEqual([c.asset_id,c.source_start,c.source_end,c.timeline_start,c.transform.rotation], ['B',1,3,1,14])
+    await press('Control+z')
+    assert.deepEqual((await snapshot()).overlay[0], ['overlay',1,0,2])
+  })
+  await test('parity-all-gaps', async () => {
+    await press('p')
+    await page.evaluate(() => window.ed.getState().mutateProject(p => {
+      p.clips[0].timeline_start = 0.5
+      p.clips[1].timeline_start = 5
+      p.clips[2].timeline_start = 10
+      return p
+    }))
+    await page.mouse.click(...await point('V1', 4.75), { button:'right' })
+    await page.getByText('消除全部主轨空隙', {exact:true}).click()
+    assert.deepEqual((await snapshot()).main.map(c => c[1]), [0,4,8])
+    await press('Control+z')
+    assert.deepEqual((await snapshot()).main.map(c => c[1]), [0.5,5,10])
+  })
+  await test('music-fit-edit-repeated-beats-and-cut', async () => {
+    await page.evaluate(()=>window.ed.getState().selectBgm('bgm'))
+    const music=()=>page.evaluate(()=>window.ed.getState().project.bgm_clips[0])
+    await page.getByRole('button',{name:'适配画面时长'}).click()
+    await page.locator('[data-loop-trail="bgm"]').waitFor()
+    assert.equal((await music()).loop,true)
+    await page.getByLabel('节拍速度 BPM').fill('120')
+    await page.getByRole('button',{name:'按 BPM 排列'}).click()
+    assert.deepEqual((await music()).beat_markers,[0,.5,1,1.5,2,2.5])
+    await page.evaluate(()=>window.ed.getState().setPlayhead(8))
+    await page.getByRole('button',{name:'移除此处节拍'}).click()
+    assert.deepEqual((await music()).beat_markers,[0,.5,1,2,2.5])
+    await page.getByRole('button',{name:'在此打点'}).click()
+    assert.deepEqual((await music()).beat_markers,[0,.5,1,1.5,2,2.5])
+    await page.evaluate(()=>{
+      const s=window.ed.getState()
+      s.selectClip('C')
+      window.ed.getState().autoBeatCutClips('bgm',2,'selected')
+    })
+    const cuts=await page.evaluate(()=>window.ed.getState().project.clips.filter(c=>c.asset_id==='C').map(c=>c.timeline_start))
+    assert.deepEqual(cuts,[8,8.52,9.52,10.52,11.52])
+    await page.evaluate(()=>window.ed.getState().undo())
+    assert.equal(await page.evaluate(()=>window.ed.getState().project.clips.length),4)
+  })
+  await test('music-fit-trim-and-lock-undo', async () => {
+    await page.evaluate(()=>{
+      const s=window.ed.getState()
+      s.updateBgm('bgm',{source_start:2,source_end:32,duration:32,speed:2,loop:true})
+      window.ed.getState().selectBgm('bgm')
+    })
+    const fit=page.getByRole('button',{name:'适配画面时长'})
+    await fit.click()
+    const read=()=>page.evaluate(()=>{
+      const b=window.ed.getState().project.bgm_clips[0]
+      return [b.source_start,b.source_end,b.timeline_start,b.loop]
+    })
+    assert.deepEqual(await read(),[2,25,.5,false])
+    await page.evaluate(()=>window.ed.getState().undo())
+    assert.deepEqual(await read(),[2,32,.5,true])
+    await page.evaluate(()=>window.ed.setState({trackLocks:{A1:true}}))
+    assert.ok(await fit.isDisabled())
+  })
+  await test('captions-webvtt-and-track-range', async () => {
+    await page.evaluate(()=>{
+      const state=window.ed.getState()
+      state.setLeftTab('subtitle')
+      state.setTimelineIn(4)
+      state.setTimelineOut(5.5)
+    })
+    const input=page.locator('input[accept=".srt,.vtt"]')
+    const file = {name:'trip.vtt',mimeType:'text/vtt',buffer:Buffer.from(
+      'WEBVTT\n\n1\n00:04.000 --> 00:06.000 position:50%\n<c.a>回家</c>\nGo home')}
+    await input.setInputFiles(file)
+    await page.waitForFunction(()=>window.ed.getState().project.subtitles.length===2)
+    const sub=await page.evaluate(()=>window.ed.getState().project.subtitles[1])
+    assert.deepEqual([sub.text,sub.secondary_text,sub.track_index,sub.timeline_end],['回家','Go home',0,6])
+    await page.getByRole('button',{name:'字幕质检'}).click()
+    for(const name of ['VTT','TXT','LRC']) await page.getByRole('button',{name,exact:true}).click()
+    await page.getByLabel('字幕文件语言').selectOption('both')
+    await page.getByLabel('字幕文件轨道').selectOption('split')
+    await page.getByLabel('仅导出 I/O 选区').check()
+    await page.getByRole('button',{name:'导出 SRT / VTT / TXT / LRC'}).click()
+    await page.getByRole('link',{name:'下载 T1 VTT'}).waitFor()
+    assert.deepEqual(deliveryRequests.at(-1),{path:'/api/projects/editor-lab/export/captions',data:{
+      language:'both',formats:['srt','vtt','txt','lrc'],track_index:null,split_tracks:true,
+      include_hidden:false,range_start:4,range_end:5.5,
+    }})
+    await page.evaluate(()=>window.ed.setState({trackLocks:{T1:true}}))
+    await input.setInputFiles(file)
+    await settle()
+    assert.equal(await page.evaluate(()=>window.ed.getState().project.subtitles.length),2)
+  })
+  await test('captions-merge-ordered-on-same-track', async () => {
+    const merged=await page.evaluate(()=>{
+      const state=window.ed.getState()
+      state.importSrtToTrack('00:03.000 --> 00:03.500\n保留',1)
+      state.importSrtToTrack('00:05.000 --> 00:06.000\n晚',0)
+      state.importSrtToTrack('00:03.500 --> 00:04.000\n早\nEarly',0)
+      state.mergeSubtitleWithNext('sub')
+      return window.ed.getState().project.subtitles.map(s=>[s.track_index,s.text,s.timeline_end])
+    })
+    assert.deepEqual(merged,[[0,'TEST 早',4],[1,'保留',3.5],[0,'晚',6]])
+  })
+  await test('delivery-selected-preflight-submit', async () => {
+    await page.evaluate(() => { window.ed.getState().setTimelineIn(.6); window.ed.getState().setTimelineOut(1.4) })
+    await page.mouse.click(...await point('V1',6), {button:'right'})
+    await page.getByText('导出所选片段范围…', { exact:true }).click()
+    const dialog = page.locator('.vc-export-dialog')
+    assert.ok(await dialog.getByLabel('仅导出所选片段范围').isChecked())
+    await dialog.getByRole('button', {name:'留存 4K'}).click()
+    const sizes = await dialog.getByLabel('导出分辨率').locator('option').allTextContents()
+    assert.ok(sizes.includes('4K · 2160P') && !sizes.some(s => s.includes('8K')))
+    assert.equal(await dialog.getByLabel('导出分辨率').inputValue(), '4k')
+    await dialog.getByLabel('导出帧率').selectOption('59.94')
+    await dialog.locator('.vc-export-advanced > summary').click()
+    await dialog.getByLabel('视频码率').selectOption('vbr')
+    await dialog.getByLabel('目标视频码率').fill('20')
+    await dialog.getByText(/请输入 100 到/).waitFor()
+    const submit = dialog.locator('.vc-export-footer .vc-primary')
+    assert.match(await submit.innerText(),/导出所选片段/)
+    assert.ok(await submit.isDisabled())
+    await dialog.getByLabel('目标视频码率').fill('42000')
+    await dialog.getByLabel('音频采样率').selectOption('44100')
+    await dialog.getByLabel('音频质量').selectOption('320k')
+    await dialog.getByLabel('网络播放优化').uncheck()
+    await dialog.getByText(/预计成片/).waitFor()
+    if (process.env.VLOGCUT_EXPORT_SCREENSHOT) await dialog.screenshot({path:process.env.VLOGCUT_EXPORT_SCREENSHOT})
+    await Promise.all([page.waitForResponse(r => r.url().endsWith('/export/mp4')), submit.click()])
+    await settle()
+    const req = deliveryRequests.at(-1)
+    assert.ok(req.path.endsWith('/export/mp4'))
+    assert.deepEqual(deliveryRequests.at(-2).data.options, req.data)
+    const o = req.data
+    assert.deepEqual([o.range_start,o.range_end,o.fps,o.resolution,o.audio_bitrate,o.audio_sample_rate,o.bitrate_mode,o.video_bitrate_kbps,o.fast_start],
+      [4,8,59.94,'4k','320k',44100,'vbr',42000,false])
+    await dialog.getByLabel('关闭导出窗口').click()
+    assert.deepEqual((await snapshot()).range,[.6,1.4])
+    await press('Control+e')
+    assert.ok(!await dialog.getByLabel('仅导出 I/O 选区').isChecked())
+    await dialog.getByLabel('关闭导出窗口').click()
+  })
+  await test('delivery-formats-and-batch', async () => {
+    await page.evaluate(() => window.ed.getState().duplicateSequence('seq_main', '9:16'))
+    await press('Control+e')
+    const dialog = page.locator('.vc-export-dialog')
+    const fmt = name => dialog.getByRole('button', {name,exact:true}).click()
+    await fmt('MOV')
+    await dialog.locator('.vc-export-advanced > summary').click()
+    await dialog.getByLabel('音频质量').selectOption('pcm')
+    await dialog.getByLabel('视频编码').selectOption('prores')
+    assert.equal(await dialog.getByLabel('色彩位深').inputValue(), '10')
+    await fmt('MP4')
+    assert.equal(await dialog.getByLabel('视频编码').inputValue(),'auto')
+    assert.notEqual(await dialog.getByLabel('音频质量').inputValue(),'pcm')
+    await dialog.getByLabel('导出帧率').selectOption('120')
+    await fmt('MXF')
+    assert.equal(await dialog.getByLabel('导出帧率').inputValue(), '60')
+    await fmt('MP3')
+    await dialog.getByLabel('音频质量').selectOption('128k')
+    await dialog.getByLabel('音频采样率').selectOption('44100')
+    await dialog.getByText(/预计成片/).waitFor()
+    await Promise.all([page.waitForResponse(r => r.url().endsWith('/export/batch-sequences')),
+      dialog.getByRole('button', {name:/批量导出全部/}).click()])
+    await settle()
+    const req = deliveryRequests.at(-1)
+    assert.ok(req.path.endsWith('/export/batch-sequences'))
+    assert.equal(req.data.sequence_ids.length, 2)
+    const o = req.data.export_opts
+    assert.deepEqual(deliveryRequests.at(-2).data.options,o)
+    assert.equal(o.audio_bitrate,'128k')
+    assert.equal(o.export_format,'mp3')
+    assert.equal(o.audio_sample_rate,44100)
+    await dialog.getByLabel('关闭导出窗口').click()
+  })
+  const monitorView = () => page.evaluate(() => window.ed.getState().monitorView)
+  await test('view-guides-zoom-pan-and-clean-history', async () => {
+    const picture = page.locator('.vc-picture')
+    await press('Control+Alt+r')
+    const top = await page.locator('.vc-ruler-x').boundingBox()
+    const left = await page.locator('.vc-ruler-y').boundingBox()
+    const fit = await picture.boundingBox()
+    const px = fit.x + fit.width*.27, py = fit.y + fit.height*.64
+    await drag([px,top.y+3],[px,py],10)
+    await drag([left.x+4,py],[px,py],10)
+    const view = await monitorView()
+    assert.ok(view.guides && view.rulers)
+    assert.equal(view.lines.length,2)
+    assert.ok(Math.abs(view.lines[0].position-.64)<.004 && view.lines[0].axis === 'y')
+    assert.ok(Math.abs(view.lines[1].position-.27)<.004 && view.lines[1].axis === 'x')
+    await press('Control+;')
+    assert.equal(await page.locator('[data-guide-axis]').count(),0)
+    await press('Control+;')
+    await press('Alt+Shift+Equal')
+    assert.equal((await monitorView()).scale,1.25)
+    const enlarged = await picture.boundingBox()
+    assert.ok(Math.abs(enlarged.width/fit.width-1.25)<.001)
+    const gx = await page.locator('[data-guide-axis=x]').boundingBox()
+    assert.ok(Math.abs((gx.x+gx.width/2-enlarged.x)/enlarged.width-.27)<.004)
+    await page.mouse.move(fit.x+fit.width/2,fit.y+fit.height/2)
+    await page.mouse.down({button:'middle'})
+    await page.mouse.move(fit.x+fit.width*.58,fit.y+fit.height*.45,{steps:5})
+    await page.mouse.up({button:'middle'})
+    const panned=await picture.boundingBox()
+    assert.ok(Math.abs(panned.x-enlarged.x-.08*fit.width)<2)
+    assert.ok(Math.abs(panned.y-enlarged.y+.05*fit.height)<2)
+    await press('Alt+Shift+Minus')
+    assert.equal((await monitorView()).scale,1)
+    assert.equal((await monitorView()).panX,0)
+    await press('Alt+Shift+Equal')
+    await press('Alt+Shift+z')
+    assert.equal((await monitorView()).scale,1)
+    const line=page.locator('[data-guide-axis=x]')
+    await line.dblclick()
+    assert.equal((await monitorView()).lines.length,1)
+    await page.getByLabel('预览缩放、标尺与参考线').click()
+    const menu=page.getByRole('menu',{name:'预览辅助'})
+    await menu.getByText('三分网格').click()
+    await menu.getByText('画面和标题安全区').click()
+    await menu.getByText('居中参考线').click()
+    assert.equal(await page.locator('.vc-view-overlay i').count(),3)
+    assert.equal((await monitorView()).lines.length,2)
+    if(process.env.VLOGCUT_VIEW_SCREENSHOT) await page.locator('.vc-monitor').screenshot({path:process.env.VLOGCUT_VIEW_SCREENSHOT})
+    await menu.getByText('锁定参考线').click()
+    assert.ok(await menu.getByText('清除参考线').isDisabled())
+    await press('Escape')
+    assert.ok(!(await menu.isVisible()))
+    assert.equal((await snapshot()).undo,0)
+    assert.equal(await page.evaluate(() => window.ed.getState().saveStatus),'saved')
+    assert.deepEqual((await snapshot()).selection,[['A'],[],[]])
+  })
+  await test('view-snap-anchor-and-alt-bypass',async () => {
+    const cases = await page.evaluate(async () => {
+      const { initialView, snapPosition, zoomed } = await import('/src/utils/monitorView.ts')
+      const v={...initialView(),guides:true,grid:true,safeArea:true,lines:[{axis:'y',position:.43}]}
+      const p=zoomed(v,1,{x:.75,y:.12})
+      return [snapPosition(.44,'y',600,v,false),snapPosition(.44,'x',600,v,false),snapPosition(.44,'y',600,v,true),
+        snapPosition(.34,'x',600,v,false),snapPosition(.097,'y',600,v,false),p.panX+.25*p.scale,p.panY-.38*p.scale]
+    })
+    assert.deepEqual(cases,[.43,.44,.44,1/3,.1,.25,-.38])
+  })
+  await test('effects-region-drag-key-split-and-cover', async () => {
+    await page.evaluate(() => {
+      const img=document.createElement('canvas')
+      img.width=512;img.height=288
+      const ctx=img.getContext('2d')
+      for(let y=0;y<288;y+=4) for(let x=0;x<512;x+=4) {
+        ctx.fillStyle=((x+y)%8) ? 'rgb(215,140,70)' : 'rgb(45,15,10)'
+        ctx.fillRect(x,y,4,4)
+      }
+      const p=structuredClone(window.ed.getState().project)
+      Object.assign(p.assets[0],{media_type:'image',image_url:img.toDataURL(),width:512,height:288})
+      p.clips=p.clips.slice(0,1);p.subtitles=[];p.bgm_clips=[]
+      window.ed.setState({project:p,playhead:0,leftTab:'effects'})
+    })
+    const panel=page.locator('.vc-effects')
+    await panel.getByRole('button',{name:'局部马赛克',exact:true}).click()
+    const preview=page.locator('.vc-effects-frame')
+    const box=page.locator('.vc-effect-box')
+    const picture=await page.locator('.vc-picture').boundingBox()
+    await page.waitForFunction(()=> {
+      const c=document.querySelector('.vc-effects-frame')
+      return c && !c.hidden && c.width!==300 && c.getContext('2d').getImageData(c.width/2,c.height/2,1,1).data[3]===255
+    })
+    const read=()=>page.evaluate(()=>window.ed.getState().project.effect_clips)
+    const move=async x => {
+      const r=await box.boundingBox()
+      const y=r.y+r.height/2
+      await drag([r.x+r.width/2,y],[picture.x+picture.width*x,y],8)
+      await settle()
+    }
+    const sample=async()=> preview.evaluate(c=>{
+      const ctx=c.getContext('2d')
+      return [.25,.5,.75].map(x=>{
+        const data=ctx.getImageData(x*c.width-45,c.height/2-45,90,90).data
+        let s=0,s2=0
+        for(let i=0;i<data.length;i+=4) { s+=data[i];s2+=data[i]**2 }
+        return Math.sqrt(Math.max(0,s2/8100-(s/8100)**2))
+      })
+    })
+    const before=await sample()
+    assert.ok(before[1]<22 && before[0]>40,'initial texture '+before)
+    await move(.25)
+    assert.equal((await snapshot()).undo,2)
+    await page.getByRole('button',{name:/添加位置关键帧/}).click()
+    await page.evaluate(()=>window.ed.getState().setPlayhead(2))
+    await settle()
+    await move(.75)
+    const [effect]=await read()
+    assert.equal(effect.region.keyframes.length,2)
+    assert.ok(Math.abs(effect.region.keyframes[1].pos_x-.75)<.005)
+    const after=await sample()
+    assert.ok(after[2]<22 && after[0]>40,'after drag '+after)
+    if(process.env.VLOGCUT_REGION_SCREENSHOT) await page.locator('.vc-monitor').screenshot({path:process.env.VLOGCUT_REGION_SCREENSHOT})
+    await page.evaluate(()=>window.ed.getState().setPlayhead(1))
+    await settle()
+    const mid=await sample()
+    assert.ok(mid[1]<22 && mid[2]>40,'middle texture '+mid)
+    await press('Control+b')
+    const [left,right]=await read()
+    assert.equal(left.duration,1)
+    assert.equal(right.timeline_start,1)
+    assert.ok(Math.abs(left.region.keyframes[1].pos_x-.5)<.006)
+    assert.deepEqual(right.region.keyframes.map(k=>k.time),[0,1])
+    assert.equal(right.region.keyframes[0].pos_x,left.region.keyframes[1].pos_x)
+    await press('Control+z')
+    await page.getByRole('button',{name:'做封面',exact:true}).click()
+    const result=await page.evaluate(async()=>{
+      const img=new Image()
+      img.src=window.ed.getState().coverFrameDataUrl
+      await img.decode()
+      const c=document.createElement('canvas')
+      c.width=img.width;c.height=img.height
+      const ctx=c.getContext('2d')
+      ctx.drawImage(img,0,0)
+      const pixels=ctx.getImageData(915,495,90,90).data
+      let sum=0,sq=0
+      for(let i=0;i<pixels.length;i+=4) {sum+=pixels[i];sq+=pixels[i]**2}
+      window.ed.getState().closeCoverMaker()
+      return Math.sqrt(Math.max(0,sq/8100-(sum/8100)**2))
+    })
+    assert.ok(result<22,'cover texture '+result)
+  })
+  await test('effects-transition-batch-filter-undo', async () => {
+    await page.evaluate(() => window.ed.getState().setLeftTab('effects'))
+    const panel = page.locator('.vc-effects')
+    await panel.getByRole('button',{name:/^转场/}).click()
+    assert.equal(await panel.locator('.vc-tr-grid article').count(),28)
+    assert.ok(await panel.locator('article').first().evaluate(el => el.querySelector('b').getBoundingClientRect().bottom <= el.getBoundingClientRect().bottom), 'name cropped')
+    if (process.env.VLOGCUT_TRANSITION_SCREENSHOT) await panel.screenshot({path:process.env.VLOGCUT_TRANSITION_SCREENSHOT})
+    await panel.getByLabel('搜索效果').fill('向上推拉')
+    assert.equal(await panel.locator('article').count(),1)
+    await panel.getByLabel('收藏向上推拉').click()
+    await panel.getByLabel('搜索效果').fill('')
+    await panel.getByRole('button',{name:'收藏',exact:true}).click()
+    assert.equal(await panel.locator('article').count(),1)
+    await panel.getByLabel('转场应用范围').selectOption('all')
+    await panel.getByLabel('向上推拉',{exact:true}).click()
+    assert.deepEqual((await snapshot()).main.map(c => c[1]),[0,3.5,7])
+    assert.equal((await snapshot()).undo,1)
+    await page.evaluate(() => window.ed.getState().setPlayhead(3.75))
+    await page.locator('[data-transition="slideup"]').waitFor()
+    assert.deepEqual(await page.evaluate(() => window.ed.getState().project.clips.map(c => c.transition_in.type)),
+      ['none','slideup','slideup','none'])
+    await press('Control+z')
+    assert.deepEqual((await snapshot()).main.map(c => c[1]),[0,4,8])
+    await page.evaluate(() => window.ed.getState().toggleTrackLock('V1'))
+    await panel.getByLabel('向上推拉',{exact:true}).click()
+    assert.equal((await snapshot()).undo,0)
+    await panel.getByLabel('取消收藏向上推拉').click()
+  })
+  await test('effects-transition-seam-gap-duration',async () => {
+    const clip = await page.locator('[data-seam="B"]')
+    await clip.click()
+    const editor = page.getByRole('dialog',{name:'片段接缝转场'})
+    await editor.getByRole('button',{name:'左右拉开',exact:true}).click()
+    const slider = editor.getByRole('slider')
+    const bounds = await slider.boundingBox()
+    await drag([bounds.x+40,bounds.y+4],[bounds.x+bounds.width-3,bounds.y+4],15)
+    assert.equal((await snapshot()).undo,2)
+    assert.equal((await snapshot()).main[1][1],2.2)
+    assert.match(await editor.innerText(),/实际 1.80/)
+    await editor.getByRole('button',{name:'应用到全部接缝'}).click()
+    assert.deepEqual((await snapshot()).main.map(c=>c[1]),[0,2.2,4.4])
+    await page.mouse.click(20,10)
+    await page.evaluate(() => {
+      const state = window.ed.getState()
+      state.undo()
+      state.undo()
+    })
+    assert.deepEqual((await snapshot()).main.map(c=>c[1]),[0,3.6,7.6])
+    await page.evaluate(() => {
+      const state = window.ed.getState()
+      state.mutateProject(p => ({...p, magnet_enabled:false, clips:p.clips.map(c => c.id === 'C' ? {...c,timeline_start:9.6} : c)}))
+      window.ed.getState().updateClipTransition('all', {type:'wipeup',duration:1})
+    })
+    const status = await snapshot()
+    assert.deepEqual(status.main.map(c=>c[1]),[0,3,9])
+    assert.equal(await page.evaluate(() => window.ed.getState().project.clips[2].transition_in.type), 'none')
+  }, {magnetEnabled:false,project:{...fixture,magnet_enabled:false}})
+  await test('effects-transition-alpha-and-cover', async () => {
+    const result = await page.evaluate(async () => {
+      const {transitionFrame} = await import('/src/utils/transitions.ts')
+      const {captureComposite} = await import('/src/components/coverComposite.ts')
+      const canvas = document.createElement('canvas')
+      canvas.width=160;canvas.height=90
+      const ctx=canvas.getContext('2d',{willReadFrequently:true})
+      const out={}
+      for(const type of ['wipeleft','wiperight','wipeup','wipedown','wipetl','smoothright','vertopen','horzclose','circleopen','circleclose','slideup']){
+        ctx.fillStyle='white'
+        ctx.fillRect(0,0,160,90)
+        const image = new Image()
+        image.src = await captureComposite([{canvas,role:'main'}],'16:9',transitionFrame(type,.5),[],0)
+        await image.decode()
+        ctx.drawImage(image,0,0,160,90)
+        const samples=[[10,45],[150,45],[80,4],[80,85],[80,45],[5,5],[145,78]]
+        out[type]=samples.map(([x,y])=>ctx.getImageData(x,y,1,1).data[0])
+      }
+      return out
+    })
+    for(const [name,side,other] of [['wipeleft',1,0],['wiperight',0,1],['wipeup',3,2],['wipedown',2,3],['vertopen',4,1],['horzclose',3,4],
+        ['circleopen',4,5],['circleclose',5,4],['smoothright',0,1],['slideup',3,2],['wipetl',6,5]]){
+      assert.ok(result[name][side]>235 && result[name][other]<20,name+' '+result[name])
+    }
+  })
+  await test('effects-text-coverage-in-browser', async () => {
+    await page.evaluate(() => window.ed.getState().setInspectorTab('video'))
+    await page.locator('.inspector-disclosure').filter({hasText:/^蒙版$/}).click()
+    await page.locator('.inspector-section').filter({hasText:'钢笔'}).getByRole('button', {name:'文字',exact:true}).click()
+    await page.getByLabel('文字蒙版内容').fill('出发')
+    await page.locator('[data-text-mask="出发"]').first().waitFor({ timeout:15000 })
+    // Isolate the compositing layer and measure the actual CSS mask after Chromium paints it.
+    const style = await page.addStyleTag({ content:
+      '[data-text-mask="出发"] {background:white!important;z-index:99999!important} [data-text-mask] > * {visibility:hidden!important} ' +
+      '.vc-picture > :not(:has([data-text-mask="出发"])) {visibility:hidden!important} ' +
+      'div:has(> [data-text-mask="出发"]) {background:black!important} div:has(> [data-text-mask="出发"]) > :not([data-text-mask]) {visibility:hidden!important}' })
+    try {
+      const layer = page.locator('[data-text-mask="出发"]').first()
+      const coverage = async () => {
+        const img = await layer.screenshot()
+        return page.evaluate(async src => {
+          const source = new Image()
+          source.src='data:image/png;base64,'+src
+          await source.decode()
+          const canvas=document.createElement('canvas')
+          canvas.width=source.width; canvas.height=source.height
+          const ctx=canvas.getContext('2d')
+          ctx.drawImage(source,0,0)
+          const data=ctx.getImageData(0,0,canvas.width,canvas.height).data
+          let sum=0
+          for(let i=0;i<data.length;i+=4) sum+=data[i]/255
+          return sum*4/data.length
+        },img.toString('base64'))
+      }
+      const cover = () => page.evaluate(async () => {
+        const { captureComposite } = await import('/src/components/coverComposite.ts')
+        const { transitionFrame } = await import('/src/utils/transitions.ts')
+        const clip = window.ed.getState().project.clips[0]
+        const canvas = document.createElement('canvas')
+        canvas.width = 320; canvas.height = 180
+        const ctx = canvas.getContext('2d')
+        ctx.fillStyle = '#fff'
+        ctx.fillRect(0,0,320,180)
+        const img = new Image()
+        img.src = await captureComposite([{canvas, role:'main', hit:{clip,clipLocalTime:0}}], '16:9', transitionFrame(), [], 0)
+        await img.decode()
+        ctx.drawImage(img,0,0,320,180)
+        const rgba = ctx.getImageData(0,0,320,180).data
+        let sum = 0
+        for (let i=0;i<rgba.length;i+=4) sum += rgba[i]/255
+        return sum*4/rgba.length
+      })
+      const plain = await coverage()
+      const plainCover = await cover()
+      assert.ok(Math.abs(plain - plainCover)<.015, 'cover ' + plainCover + ' preview ' + plain)
+      assert.ok(plain>.015 && plain<.5, 'coverage '+plain)
+      await page.evaluate(() => window.ed.getState().updateClipMask('A',{invert:true}))
+      await settle()
+      assert.ok(Math.abs(plain + await coverage() - 1)<.025)
+      assert.ok(Math.abs(plainCover + await cover() - 1)<.01)
+      await page.evaluate(() => window.ed.getState().updateClipMask('A', {type:'pen', invert:false, feather:0,
+        points:[[.1,.2],[.6,.2],[.6,.8],[.1,.8]].map(([x,y]) => ({x,y,dx:0,dy:0}))}))
+      assert.ok(Math.abs(.30 - await cover()) < .005)
+      await page.evaluate(() => window.ed.getState().updateClipMask('A',{invert:true}))
+      assert.ok(Math.abs(.70 - await cover()) < .005)
+    } finally { await style.evaluate(el => el.remove()) }
+  })
+  await test('effects-gl-color-and-precise-rgb', async () => {
+    const output = await page.evaluate(async () => {
+      const { WebGLLutRenderer } = await import('/src/utils/webglLut.ts')
+      const canvas = document.createElement('canvas')
+      const renderer = new WebGLLutRenderer(canvas)
+      const source = document.createElement('canvas')
+      source.width = 96
+      source.height = 32
+      const ctx = source.getContext('2d')
+      for (const [i,c] of ['red','#00ff00','#808080'].entries()) {
+        ctx.fillStyle = c
+        ctx.fillRect(i*32,0,32,32)
+      }
+      const image = new Image()
+      image.src = source.toDataURL()
+      await image.decode()
+      const gl = canvas.getContext('webgl')
+      if (!gl) throw new Error('WebGL unavailable in test browser')
+      const read = (patch) => {
+        renderer.renderFrame(image, { ...window.ed.getState().project.clips[0].color, ...patch }, false, false, .5)
+        const pixels = new Uint8Array(96*4)
+        gl.readPixels(0,16,96,1,gl.RGBA,gl.UNSIGNED_BYTE,pixels)
+        return [16,48,80].map(x => Array.from(pixels.slice(4*x,4*x+3)))
+      }
+      const v = [read({}), read({selective_curves:{hue_sat:[{x:0,y:0},{x:.2,y:.5},{x:.8,y:.5}]}}),
+        read({tone_curve_r:[{x:0,y:0},{x:.4,y:.4},{x:.5,y:.95},{x:.6,y:.6},{x:1,y:1}]}),read({})]
+      renderer.dispose()
+      return v
+    })
+    assert.ok(output[0][0][0] >= 250, JSON.stringify(output))
+    assert.ok(output[1][0].every(x => Math.abs(x-128)<5), JSON.stringify(output))
+    assert.deepEqual(output[1].slice(1), output[0].slice(1))
+    assert.ok(output[2][2][0] > 225)
+    assert.deepEqual(output[3], output[0])
+  })
+  await test('effects-selective-drag-reset', async () => {
+    await page.evaluate(() => window.ed.getState().setInspectorTab('color'))
+    const editor = page.getByLabel('分色曲线控制点')
+    await editor.scrollIntoViewIfNeeded()
+    const r = await editor.boundingBox()
+    const at = (x,y) => [r.x+r.width*x/260, r.y+r.height*y/130]
+    await drag(at(90,60), at(90,88))
+    const get = () => page.evaluate(() => window.ed.getState().project.clips[0].color.selective_curves)
+    assert.ok((await get()).hue_sat[2].y < .3)
+    await press('Control+z')
+    assert.deepEqual(await get(), {})
+    await press('Control+y')
+    await page.getByLabel('重置当前分色曲线').click()
+    assert.deepEqual(await get(), {})
+  })
   await test('keys-open-no-implicit-selection', async () => {
     await page.evaluate(() => window.ed.getState().openProject('editor-lab'))
     assert.deepEqual((await snapshot()).selection, [[], [], []])
@@ -373,12 +1079,82 @@ try {
     assert.equal(s.overlay.find((c) => c[0] === 'B')?.[1], 6)
     assert.equal(s.undo, 1)
   })
+  await test('drag-playhead-empty-and-cross-track', async () => {
+    await page.mouse.move(...await point('T1', 5))
+    await page.mouse.down()
+    try {
+      await settle()
+      assert.equal((await snapshot()).playhead, 5)
+      await page.mouse.move(...await point('V2', 6.4), { steps: 5 })
+      await settle()
+      const during = await snapshot()
+      assert.deepEqual([during.playhead, during.skim, during.mode], [6.4, null, 'timeline'])
+      await page.mouse.move(...await point('A1', 1.6), { steps: 6 })
+      await settle()
+      assert.equal((await snapshot()).playhead, 1.6)
+    } finally { await page.mouse.up() }
+    await page.mouse.move(...await point('V1', 8))
+    await settle()
+    const after = await snapshot()
+    assert.deepEqual([after.playhead, after.skim, after.undo], [1.6, 8, 0])
+  }, { skimmerEnabled: true, previewMode: 'source', sourcePreviewAssetId: 'A' })
+  await test('drag-playhead-through-clips', async () => {
+    const before = await snapshot()
+    for (const lane of ['V1', 'V2', 'A1', 'T1']) {
+      await drag(await point(lane, 2), await point(lane, 2.8))
+      assert.deepEqual(await snapshot(), { ...before, playhead: 2.8 }, lane)
+      await page.evaluate(() => window.ed.getState().setPlayhead(2))
+    }
+  }, { trackLocks: { A1: true } })
+  await test('drag-playhead-click-through', async () => {
+    for (const [lane, tab] of [['A1', 'audio'], ['T1', 'subtitle'], ['V1', 'video']]) {
+      await page.mouse.click(...await point(lane, 2))
+      await settle()
+      assert.equal(await page.evaluate(() => window.ed.getState().inspectorTab), tab)
+    }
+    assert.equal((await snapshot()).playhead, 2)
+  })
+  await test('drag-playhead-zoom-scroll-and-bounds', async () => {
+    const scroll = page.locator('.tl-scroll')
+    await scroll.evaluate(el => { el.scrollLeft = 600 })
+    await settle()
+    const left = (await scroll.boundingBox()).x
+    const [, y] = await point('V2', 0)
+    const [, rulerY] = await point('ruler', 0)
+    await drag([left + 200, y], [left + 401, y])
+    assert.equal((await snapshot()).playhead, 5)
+    await drag([left + 403, y], [left + 600, rulerY])
+    assert.equal((await snapshot()).playhead, 6)
+    await scroll.evaluate(el => { el.scrollLeft = 0 })
+    await drag([left + 100, rulerY], [left - 20, y])
+    assert.equal((await snapshot()).playhead, 0)
+  }, { pxPerSec: 200 })
+  await test('drag-playhead-outside-and-back', async () => {
+    const [x] = await point('A1', 8)
+    await page.mouse.move(...await point('A1', 5))
+    await page.mouse.down()
+    try {
+      await page.mouse.move(x, 50, { steps: 4 })
+      await settle()
+      assert.equal((await snapshot()).playhead, 8)
+      await page.mouse.move(...await point('V1', 3))
+    } finally { await page.mouse.up() }
+    await settle()
+    assert.equal((await snapshot()).playhead, 3)
+  })
   await test('drag-marquee-only-overlay', async () => {
-    await drag(await point('V2', 3.75), await point('V2', 1.5))
+    await marquee(await point('V2', 3.75), await point('V2', 1.5))
     assert.deepEqual((await snapshot()).selection, [['overlay'], [], []])
+    assert.equal((await snapshot()).playhead, 2)
+  })
+  await test('drag-marquee-additive', async () => {
+    await marquee(await point('V2', 3.75), await point('V2', 1.5), 'Control')
+    const s = await snapshot()
+    assert.deepEqual(s.selection, [['A', 'overlay'], [], []])
+    assert.equal(s.playhead, 2)
   })
   await test('drag-marquee-multitrack', async () => {
-    await drag(await point('T1', 3.75), await point('A1', 1.5))
+    await marquee(await point('T1', 3.75), await point('A1', 1.5))
     const s = await snapshot()
     assert.deepEqual(
       s.selection.map((ids) => ids.sort()),
@@ -478,7 +1254,7 @@ try {
   await test(
     'drag-marquee-locked',
     async () => {
-      await drag(await point('T1', 3.75), await point('A1', 1.5))
+      await marquee(await point('T1', 3.75), await point('A1', 1.5))
       const s = await snapshot()
       assert.deepEqual(s.selection, [['A'], ['sub'], []])
     },
@@ -609,7 +1385,7 @@ try {
     assert.equal(s.undo, 1)
   })
   await test('drag-magnetic-multitrack', async () => {
-    await drag(await point('T1', 3.75), await point('A1', 1.5))
+    await marquee(await point('T1', 3.75), await point('A1', 1.5))
     await drag(await point('V1', 1.25), await point('V1', 6.1))
     const s = await snapshot()
     assert.deepEqual(
@@ -795,6 +1571,110 @@ try {
     assert.equal(s.enabled[0], false)
     await press('Control+z')
     assert.deepEqual((await snapshot()).main.map(c => c[1]), [0, 8])
+  })
+  await test('multicam-monitor', async () => {
+    const ffmpeg = process.env.FFMPEG || [
+      join(root, '.conda_env/Library/bin/ffmpeg.exe'), join(root, '.conda_env/bin/ffmpeg'),
+    ].find(existsSync) || 'ffmpeg'
+    const videos = [...'ABCDEFGHI'].map((_, i) => execFileSync(ffmpeg, [
+      '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=224x126:rate=25:duration=10',
+      '-f', 'lavfi', '-i', 'sine=duration=10', '-vf', 'hue=h=' + (i * 39), '-c:v', 'libx264',
+      '-crf', '30', '-g', '8', '-pix_fmt', 'yuv420p', '-c:a', 'aac',
+      '-movflags', 'frag_keyframe+empty_moov', '-f', 'mp4', 'pipe:1',
+    ], { windowsHide: true, maxBuffer: 4000000 }).toString('base64'))
+    await page.route('**/sound/sync-group', async route => {
+      const { secondary_ids: ids } = route.request().postDataJSON()
+      await route.fulfill({ contentType: 'application/x-ndjson', body: ids.map((id, i) => JSON.stringify({
+        id, sync: { first: (i+1)/4, last: 10, rate: 1, offset: -(i+1)/4,
+          correlation: 0.75, residual_ms: 1, anchors: 6 },
+      })).join('\n') })
+    })
+    await page.setViewportSize({ width: 1100, height: 700 })
+    await page.evaluate(videos => {
+      const { project: p } = window.ed.getState()
+      const assets = videos.map((s, i) => {
+        const id = 'ABCDEFGHI'[i]
+        return { ...p.assets[0], id, duration: 10, name: 'Cam ' + id + '.mp4',
+          proxy_url: URL.createObjectURL(new Blob([Uint8Array.from(atob(s), c => c.charCodeAt(0))], { type: 'video/mp4' })) }
+      })
+      window.ed.setState({ project: { ...p, assets, clips: [{ ...p.clips[0], source_start: 1,
+        source_end: 9, speed: 1.25 }], subtitles: [], bgm_clips: [] }, leftTab: 'audio' })
+    }, videos)
+    await page.getByText('多机位 ·', { exact: false }).first().click()
+    await page.getByRole('button', { name: '全选', exact: true }).first().click()
+    await page.getByRole('button', { name: /分析共同波形/ }).click()
+    await page.getByRole('button', { name: /打开多机位监看 · 9 路/ }).click()
+    const monitor = page.getByRole('dialog', { name: '多机位监看' })
+    const pick = name => monitor.getByRole('button', { name: '切到机位 ' + name })
+    await page.waitForFunction(() => {
+      const views = Array.from(document.querySelectorAll('.vc-cameras video'))
+      return views.length === 9 && views.every((v,i) => v.muted && v.readyState >= 2 &&
+        Math.abs(v.currentTime - (3.5 - i/4)) < 0.025 && !v.seeking)
+    }, undefined, { timeout: 12000 })
+    if (process.env.VLOGCUT_MONITOR_SCREENSHOT) {
+      // Seek completion may precede compositing the decoded frames.
+      await settle()
+      await page.screenshot({ path: process.env.VLOGCUT_MONITOR_SCREENSHOT })
+    }
+    assert.ok(await monitor.evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight))
+    await pick('B').click()
+    assert.equal((await snapshot()).overlay.length, 1)
+    await press('9')
+    assert.equal(await pick('I').getAttribute('aria-pressed'), 'true')
+    assert.deepEqual((await snapshot()).overlay[0].slice(1), [2, 1.5, 7])
+    await press('Control+z')
+    assert.equal(await pick('B').getAttribute('aria-pressed'), 'true')
+    await press('Control+Shift+z')
+    assert.equal(await pick('I').getAttribute('aria-pressed'), 'true')
+    await press('ArrowRight')
+    assert.equal((await snapshot()).playhead, 2.04)
+    await press('Space')
+    await page.waitForFunction(() => window.ed.getState().playhead > 2.32)
+    await press('3')
+    assert.ok(await page.evaluate(() => window.ed.getState().isPlaying), 'cut stopped the transport')
+    const cutTime = (await snapshot()).playhead
+    await page.waitForFunction(t => window.ed.getState().playhead > t + 0.25, cutTime)
+    await press('Space')
+    assert.equal(await pick('C').getAttribute('aria-pressed'), 'true')
+    assert.ok(await page.evaluate(() => window.ed.getState().project.clips.slice(1).every(c =>
+      c.track === 'V2' && c.sync_master_id === 'A' && !c.overlay_audio_enabled)))
+    await press('1')
+    assert.equal(await pick('A').getAttribute('aria-pressed'), 'true')
+    assert.deepEqual((await snapshot()).main, [['A', 0, 1, 9]])
+    await monitor.getByRole('slider').press('Home')
+    await settle()
+    assert.ok(await pick('I').isDisabled())
+    await monitor.locator('.vc-camera-tile').last().getByRole('button', { name: /定位至/ }).click()
+    assert.equal((await snapshot()).playhead, 0.8)
+    await press('Escape')
+    await monitor.waitFor({ state: 'detached' })
+    assert.equal(await page.locator('.vc-cameras video').count(), 0)
+    const previous = await snapshot()
+    // Keep the real UI and handlers but simulate an unbuilt proxy and a
+    // locked V2. Neither a click nor a numeric shortcut may add a cut.
+    await page.evaluate(() => {
+      const { project } = window.ed.getState()
+      window.urls = project.assets.map(a => a.proxy_url)
+      window.ed.setState({ project: { ...project,
+        assets: project.assets.map(a => a.id === 'B' ? { ...a, proxy_url: null } : a) } })
+    })
+    await page.getByRole('button', { name: /打开多机位监看/ }).click()
+    await monitor.getByText('缺少代理，请在素材库重建').waitFor()
+    assert.ok(await pick('B').isDisabled())
+    await press('2')
+    assert.deepEqual((await snapshot()).overlay, previous.overlay)
+    await page.waitForFunction(() => !document.querySelector('button[aria-label="切到机位 C"]').disabled)
+    await page.evaluate(() => {
+      const { project } = window.ed.getState()
+      window.ed.setState({ trackLocks: { V2: true }, project: { ...project, track_locks: { V2: true } } })
+    })
+    await monitor.getByText('请先解锁并显示 V2 轨道').waitFor()
+    assert.ok(await pick('C').isDisabled())
+    await press('3')
+    assert.deepEqual((await snapshot()).overlay, previous.overlay)
+    await press('Escape')
+    await monitor.waitFor({ state: 'detached' })
+    await page.evaluate(() => window.urls.forEach(url => URL.revokeObjectURL(url)))
   })
   if (!count) throw new Error('No matching editor tests: ' + process.argv[2])
   if (errors.length) console.error(errors)

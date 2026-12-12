@@ -125,7 +125,8 @@ def launch(exe, profile, expected_name):
                         check("error" not in reply and "exceptionDetails" not in reply["result"], str(reply))
                         return reply["result"]["result"].get("value")
 
-            wait_for(lambda: evaluate(f"{NAME_INPUT}?.value") == expected_name, f"project {expected_name}", proc, 60)
+            if expected_name is not None:
+                wait_for(lambda: evaluate(f"{NAME_INPUT}?.value") == expected_name, f"project {expected_name}", proc, 60)
             yield proc, evaluate
             check(proc.wait(timeout=20) == 0, f"Bad exit code {proc.returncode}")
     finally:
@@ -411,7 +412,7 @@ def exercise(exe, temp, listener):
 
         storage.mutate_project(active_id, add_offline_clip)
         with launch(exe, temp / "profile9", recovered_name) as (proc, evaluate):
-            evaluate("""document.querySelector('button[aria-label="导入剪映"]').click()""")
+            evaluate("""document.querySelector('button[aria-label="导出至剪映"]').click()""")
             wait_for(lambda: evaluate(
                 "document.querySelector('[data-draft-check]')?.textContent.includes('原片缺失')"
             ), "draft preflight", proc, 10)

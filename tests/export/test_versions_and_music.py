@@ -10,7 +10,7 @@ from PIL import Image
 
 from tests.helpers import add_local_asset_to_project, ffprobe_json, isolated_project
 import main
-from models import ExportMp4Request, StickerClip, SubtitleSegment, VoiceoverClip
+from models import BgmClip, ExportMp4Request, StickerClip, SubtitleSegment, VoiceoverClip
 from routers import music
 from services.export_check import inspect_export, render_tracks
 from services.media import render_export_mp4
@@ -22,6 +22,36 @@ def settings(**kw):
 
 
 class TimelineDelivery(unittest.TestCase):
+    def test_short_music_loops_to_tail_after_trim_speed_and_range(self):
+        with isolated_project() as (p,d,_):
+            p.normalize_loudness = False
+            p.text_overlays = []
+            img = d/"media"/"bg.png"
+            Image.new("RGB",(128,72),"blue").save(img)
+            add_local_asset_to_project(p,img)
+            p.clips[0].source_end = 14
+            src = d/"media"/"music.wav"
+            # Only the cut at 0.25..0.75s contains music. At 2x the loop is 0.25s.
+            tone = np.zeros(48000)
+            tone[12000:24000] = .38*np.sin(2*np.pi*440*np.arange(12000)/48000)
+            sf.write(str(src),tone,48000)
+            p.bgm_clips = [BgmClip(id="music",name="music",file_path=str(src),audio_url="",
+                timeline_start=.5,source_start=.25,source_end=.75,duration=1,speed=2,
+                loop=True,ducking_enabled=False,fade_in=0,fade_out=0,volume=1)]
+            result = render_export_mp4(p,settings(export_format="wav",range_start=12.5,range_end=14))
+            pcm,rate = sf.read(result["mp4_path"])
+            self.assertEqual(rate,48000)
+            self.assertAlmostEqual(len(pcm)/rate,1.5,delta=.002)
+            # The last six repeats should have distinct loud and silent halves.
+            for cycle in range(6):
+                start = cycle*12000
+                self.assertGreater(np.std(pcm[start+1000:start+3900]),.15)
+                self.assertLess(np.std(pcm[start+8200:start+11000]),.01)
+            p.bgm_clips[0].loop = False
+            result = render_export_mp4(p,settings(export_format="wav",range_start=12.5,range_end=14))
+            pcm,_ = sf.read(result["mp4_path"])
+            self.assertLess(np.std(pcm),.001)
+
     def test_switch_during_translation_and_protect_intervening_edits(self):
         with isolated_project() as (p, d, _):
             p.subtitles = [SubtitleSegment(id=str(i), timeline_start=i, timeline_end=i+0.8, text=f"台词{i}") for i in range(3)]

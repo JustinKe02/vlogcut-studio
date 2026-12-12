@@ -4,9 +4,11 @@ import type {
 } from '../types'
 import {
   audioDuration, clipDuration, clipHasSpeedCurve, computeSnapTime, evaluateAudioVolume,
-  evaluateClipTransform, evaluateSpeedCurveAt, frameTime, mapSubtitlesToTimeline,
+  evaluateClipTransform, evaluateSpeedCurveAt, frameTime, getTimelineDuration, mapSubtitlesToTimeline,
   sourceOffsetToTimelineOffset, timelineOffsetToSourceInfo,
 } from './timeline'
+import { sliceRegion } from './effectRegions'
+import { timelineBeats } from './musicTiming'
 import { evaluateMaskAtLocalTime } from './maskKeyframes'
 
 export const kinds = ['clip', 'bgm', 'vo', 'sub', 'ov', 'adj', 'fx', 'stk'] as const
@@ -65,6 +67,58 @@ export function selectedRanges(project: ProjectState, state: SelectionState) {
   return timelineRanges(project).filter(item => selected.has(key(item)))
 }
 
+// Groups belong to one sequence. A type prefix prevents e.g. imported captions
+// and clips with the same id from becoming linked accidentally.
+export function matchingGroups(p: ProjectState, refs: ItemRef[]) {
+  if (!p.timeline_groups?.length || !refs.length) return []
+  const ids = new Set(refs.map(key))
+  return p.timeline_groups.filter(g => g.members.some(r => ids.has(key(r))))
+}
+
+export function expandGroups(p: ProjectState, refs: ItemRef[], locks: Locks) {
+  const groups = matchingGroups(p, refs)
+  if (!groups.length) return refs
+  const editable = new Set(timelineRanges(p).filter(r => !locks[r.track]).map(key))
+  const selected = new Map(refs.map(r => [key(r), r]))
+  for (const group of groups) {
+    if (group.members.every(r => editable.has(key(r)))) {
+      for (const r of group.members) if (!selected.has(key(r))) selected.set(key(r), r)
+    } else {
+      for (const r of group.members) selected.delete(key(r))
+    }
+  }
+  return [...selected.values()]
+}
+
+export function cleanGroups(p: ProjectState) {
+  if (!p.timeline_groups?.length) return
+  const available = new Set<string>()
+  const collect = (kind: ItemKind, items?: { id: string }[]) => {
+    for (const item of items ?? []) available.add(kind + ':' + item.id)
+  }
+  collect('clip', p.clips)
+  collect('bgm', p.bgm_clips)
+  collect('vo', p.voiceover_clips)
+  collect('sub', p.subtitles.filter(s => !s.deleted))
+  collect('adj', p.adjustment_clips)
+  collect('ov', p.text_overlays)
+  collect('fx', p.effect_clips)
+  collect('stk', p.sticker_clips)
+  p.timeline_groups = p.timeline_groups.flatMap(g => {
+    const members = g.members.filter(r => available.delete(key(r)))
+    return members.length > 1 ? [{ ...g, members }] : []
+  })
+}
+
+export function regroup(p: ProjectState, refs: ItemRef[], dissolve: boolean) {
+  const old = new Set(matchingGroups(p, refs))
+  p.timeline_groups = (p.timeline_groups ?? []).filter(g => !old.has(g))
+  if (!dissolve) p.timeline_groups.push({
+    id: uid('group'), members: refs.map(({ kind, id }) => ({ kind, id })),
+  })
+  return p
+}
+
 export function snapCandidates(project: ProjectState, playhead: number, exclude: ItemRef[] = []) {
   const skip = new Set(exclude.map(key))
   const points = new Set<number>([0, playhead, ...(project.markers ?? []).map(m => m.time)])
@@ -74,12 +128,10 @@ export function snapCandidates(project: ProjectState, playhead: number, exclude:
       points.add(item.end)
     }
   }
+  const end = getTimelineDuration(project.clips,project)
   for (const b of project.bgm_clips) {
     if (b.disabled || skip.has(key({ kind: 'bgm', id: b.id }))) continue
-    for (const beat of b.beat_markers ?? []) {
-      const t = (beat - b.source_start) / (b.speed || 1)
-      if (t >= 0 && t <= audioDuration(b)) points.add(b.timeline_start + t)
-    }
+    for (const time of timelineBeats(b,end)) points.add(time)
   }
   return [...points]
 }
@@ -167,41 +219,56 @@ export function sliceAudio<T extends BgmClip | VoiceoverClip>(item: T, from: num
   }
 }
 
-function subtitleAt(s: SubtitleSegment, start: number, end: number): SubtitleSegment {
+export function subtitleAt(s: SubtitleSegment, start: number, end: number): SubtitleSegment {
+  const original = s.timeline_start ?? s.source_start
+  const span = (s.timeline_end ?? s.source_end) - original
+  const retime = (t:number) => span <= 0 ? start : start + (end-start) * (t-original)/span
   return { ...s, timeline_start: start, timeline_end: end,
-    ...(!s.asset_id ? { source_start: start, source_end: end } : {}) }
+    ...(!s.asset_id ? { source_start:start, source_end:end, words: (s.words ?? []).map(w => ({
+      ...w,start:retime(w.start),end:retime(w.end),
+    })) } : {}) }
 }
 
 export type CutMode = 'split' | 'left' | 'right'
 export function cutTimeline(p: ProjectState, refs: ItemRef[], at: number, mode: CutMode, locks: Locks, all = false) {
-  const selected = new Set(refs.map(key))
-  const hits = timelineRanges(p).filter(r => at > r.start + epsilon && at < r.end - epsilon)
+  const ranges = timelineRanges(p)
+  const hits = ranges.filter(r => at > r.start + epsilon && at < r.end - epsilon)
   // A missed or locked selection must never redirect a destructive operation to V1.
   const primary = [...hits].reverse().find(r => r.track === 'V1') ?? (hits.length === 1 ? hits[0] : null)
-  const targets = hits.filter(r => !locks[r.track] && (all || (selected.size ? selected.has(key(r)) : r === primary)))
+  const requested = all ? hits : refs.length ? refs : primary ? [primary] : []
+  const selected = new Set(expandGroups(p, requested, locks).map(key))
+  const frame = 1 / (p.fps || 30)
+  const minimum: Record<ItemKind,number> = { clip:frame, bgm:frame, vo:frame, sub:.061, ov:.3, adj:.2, fx:.2, stk:.2 }
+  const compounds = new Set(p.clips.filter(c => c.is_compound).map(c => c.id))
+  const blocked = hits.filter(r => locks[r.track] || (r.kind === 'clip' && compounds.has(r.id)) ||
+    (mode !== 'left' && at-r.start+epsilon < minimum[r.kind]) ||
+    (mode !== 'right' && r.end-at+epsilon < minimum[r.kind]))
+  // If any intersected member cannot be cut, preserve the entire group.
+  for (const group of matchingGroups(p, blocked)) for (const ref of group.members) selected.delete(key(ref))
+  for (const ref of blocked) selected.delete(key(ref))
+  const targets = hits.filter(r => selected.has(key(r)))
   const byId = new Map(targets.map(r => [key(r), r]))
   const result: ItemRef[] = []
+  const splitIds = new Map<string, ItemRef>()
   let removedLeft = 0
-  const edit = <T extends { id: string }>(kind: ItemKind, items: T[], min: number, slice: (item: T, r: ItemRange) => [T, T]) =>
+  const edit = <T extends { id: string }>(kind: ItemKind, items: T[], slice: (item: T, r: ItemRange) => [T, T]) =>
     items.flatMap(item => {
       const r = byId.get(key({ kind, id: item.id }))
-      if (!r || (mode !== 'left' && at - r.start + epsilon < min) ||
-          (mode !== 'right' && r.end - at + epsilon < min)) return [item]
-      if ('is_compound' in item && item.is_compound) return [item]
+      if (!r) return [item]
       const [left, right] = slice(item, r)
       if (mode === 'left' && r.track === 'V1' && p.magnet_enabled !== false) removedLeft = at - r.start
       const id = mode === 'split' ? right.id : item.id
+      if (mode === 'split') splitIds.set(key(r), { kind, id })
       result.push({ kind, id })
       return mode === 'split' ? [left, right] : [{ ...(mode === 'left' ? right : left), id }]
     })
-  const frame = 1 / (p.fps || 30)
   const originalClips = p.clips
-  p.clips = edit('clip', p.clips, frame, (c, r) => {
+  p.clips = edit('clip', p.clips, (c, r) => {
     if (mode === 'split') return splitVideo(c, at - r.start)
     return [sliceVideo(c, 0, at - r.start), sliceVideo(c, at - r.start, r.end - r.start)]
   })
   function audio<T extends BgmClip | VoiceoverClip>(kind: 'bgm' | 'vo', items: T[]) {
-    return edit(kind, items, frame, (c, r) => {
+    return edit(kind, items, (c, r) => {
       const left = sliceAudio(c, 0, at - r.start)
       const right = sliceAudio(c, at - r.start, r.end - r.start)
       if (mode === 'split') { left.fade_out = 0; right.fade_in = 0 }
@@ -211,17 +278,19 @@ export function cutTimeline(p: ProjectState, refs: ItemRef[], at: number, mode: 
   p.bgm_clips = audio('bgm', p.bgm_clips)
   if (p.voiceover_clips) p.voiceover_clips = audio('vo', p.voiceover_clips)
   function timed<T extends Timed>(kind: ItemKind, items: T[]) {
-    const min = kind === 'ov' ? 0.3 : 0.2
-    return edit(kind, items, min, (c, r) => [
-      { ...c, duration: Math.max(min, at - r.start) },
-      { ...c, id: uid(kind), timeline_start: at, duration: Math.max(min, r.end - at) },
+    const min = minimum[kind]
+    return edit(kind, items, (c, r) => [
+      { ...c, duration: Math.max(min, at - r.start),
+        ...('effect_type' in c ? { region:sliceRegion(c.region,0,at-r.start) } : {}) },
+      { ...c, id: uid(kind), timeline_start: at, duration: Math.max(min, r.end - at),
+        ...('effect_type' in c ? { region:sliceRegion(c.region,at-r.start,r.end-r.start) } : {}) },
     ])
   }
   if (p.text_overlays) p.text_overlays = timed('ov', p.text_overlays)
   if (p.adjustment_clips) p.adjustment_clips = timed('adj', p.adjustment_clips)
   if (p.effect_clips) p.effect_clips = timed('fx', p.effect_clips)
   if (p.sticker_clips) p.sticker_clips = timed('stk', p.sticker_clips)
-  p.subtitles = edit('sub', p.subtitles, 0.061, (s, r) => {
+  p.subtitles = edit('sub', p.subtitles, (s, r) => {
     // Transcript segments may be mapped multiple times. Split their source range, preserving the binding.
     if (s.asset_id && s.timeline_start == null) {
       const c = originalClips.find(c => c.track === 'V1' && !c.disabled && c.asset_id === s.asset_id &&
@@ -234,6 +303,18 @@ export function cutTimeline(p: ProjectState, refs: ItemRef[], at: number, mode: 
     }
     return [subtitleAt(s, r.start, at), { ...subtitleAt(s, at, r.end), id: uid('sub') }]
   })
+  if (splitIds.size && p.timeline_groups?.length) {
+    // After a split the two halves are independent. Keep the uncut members
+    // on the side of the edit where they actually occur.
+    const rightSide = new Set(ranges.filter(r => r.start >= at - epsilon).map(key))
+    p.timeline_groups = p.timeline_groups.flatMap(group => {
+      if (!group.members.some(r => splitIds.has(key(r)))) return [group]
+      const left = group.members.filter(r => !rightSide.has(key(r)))
+      const right = group.members.flatMap(r => rightSide.has(key(r)) ? [r] : splitIds.get(key(r)) ?? [])
+      return [{ id: group.id, members: left }, { id: uid('group'), members: right }]
+        .filter(g => g.members.length >= 2)
+    })
+  }
   return { result, removedLeft }
 }
 
@@ -338,6 +419,7 @@ export function copyItems(p: ProjectState, items: ItemRange[], cut = false) {
   const include = (kind: ItemKind) => (item: { id: string }) => ids.has(key({ kind, id: item.id }))
   const data = {
     projectId: p.id, cut, origin: Math.min(...items.map(i => i.start)), tracks: [...new Set(items.map(i => i.track))],
+    groups: (p.timeline_groups ?? []).filter(g => g.members.every(r => ids.has(key(r)))),
     clips: p.clips.filter(include('clip')).sort((a, b) => a.timeline_start - b.timeline_start),
     bgm_clips: p.bgm_clips.filter(include('bgm')),
     voiceover_clips: p.voiceover_clips?.filter(include('vo')) ?? [],
@@ -347,7 +429,7 @@ export function copyItems(p: ProjectState, items: ItemRange[], cut = false) {
     text_overlays: p.text_overlays?.filter(include('ov')) ?? [],
     subtitles: items.filter(i => i.kind === 'sub').map(i => {
       const source = p.subtitles.find(s => s.id === i.id)!
-      return subtitleAt({ ...source, asset_id: '', words: [] }, i.start, i.end)
+      return subtitleAt({ ...source, asset_id: '', words: source.asset_id ? [] : source.words }, i.start, i.end)
     }),
   }
   return structuredClone(data)
@@ -360,9 +442,12 @@ export function pasteItems(p: ProjectState, source: TimelineClipboard, at: numbe
   const data = structuredClone(source)
   const delta = at - data.origin
   const refs: ItemRef[] = []
+  const remap = new Map<string, ItemRef>()
   function move<T extends { id: string; timeline_start: number }>(kind: ItemKind, items: T[]) {
     for (const item of items) {
+      const previous = item.id
       item.id = uid(kind)
+      remap.set(kind + ':' + previous, { kind, id: item.id })
       item.timeline_start += delta
       refs.push({ kind, id: item.id })
     }
@@ -424,8 +509,13 @@ export function pasteItems(p: ProjectState, source: TimelineClipboard, at: numbe
   ;(p.text_overlays ??= []).push(...move('ov', data.text_overlays))
   for (const s of data.subtitles) {
     const id = uid('sub')
+    remap.set('sub:' + s.id, { kind: 'sub', id })
     refs.push({ kind: 'sub', id })
     p.subtitles.push(subtitleAt({ ...s, id }, s.source_start + delta, s.source_end + delta))
+  }
+  for (const group of data.groups ?? []) {
+    const members = group.members.flatMap(r => remap.get(key(r)) ?? [])
+    if (members.length > 1) (p.timeline_groups ??= []).push({ id: uid('group'), members })
   }
   return refs
 }

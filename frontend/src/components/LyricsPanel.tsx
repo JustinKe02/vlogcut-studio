@@ -103,7 +103,7 @@ export function LyricsPanel({ project, mapped }: { project: ProjectState; mapped
       {!lines.length ? (
         <div className="space-y-2 p-3 overflow-y-auto">
           <strong className="text-sm text-white">导入自己的歌词</strong>
-          <p className="text-zinc-400 leading-5">LRC 按时间标签排布。纯文本每行一句，可匹配时间线已有转写，也可边听边打点。工程只在点「写入」后改变。</p>
+          <p className="text-zinc-400 leading-5">LRC 按时间标签排布，增强 LRC 保留逐词打点。纯文本每行一句，可匹配时间线已有转写，也可边听边打点。工程只在点「写入」后改变。</p>
           <input ref={file} type="file" accept=".txt,.lrc" className="hidden" onChange={async e => {
             const chosen = e.target.files?.[0]
             e.target.value = ''
@@ -152,11 +152,11 @@ export function LyricsPanel({ project, mapped }: { project: ProjectState; mapped
                 const song = music.find(b => b.id === e.target.value)
                 if (!song) return
                 try {
-                  const updated = lyricsForMusic(lines, song)
+                  const updated = lyricsForMusic(lines, song, duration)
                   setLines(updated)
                   setProjected(true)
                   setFocus(0)
-                  setMessage(`已按音乐剪辑和变速校时，保留 ${updated.length} 句。循环音乐只匹配首轮。`)
+                  setMessage(`已按音乐剪辑和变速校时，保留 ${updated.length} 句。${song.loop ? '已按当前片长重复歌词。' : ''}`)
                 } catch (e) { setMessage(String(e)) }
               }}>
                 <option value="">按音乐校时并裁去片段外歌词…</option>
@@ -175,12 +175,18 @@ export function LyricsPanel({ project, mapped }: { project: ProjectState; mapped
               return <button key={idx} ref={idx === focus ? activeRow : undefined} className={`flex gap-2 items-center text-left rounded p-1.5 w-full ${idx === focus ? 'bg-cyan-500/15 text-cyan-200' : 'bg-[#1d2026]'}`}
                 onClick={() => { setFocus(idx); if (l.start !== null) seek(l.start) }}>
                 <span>{idx + 1}</span><span className="truncate flex-1">{l.text}</span>
+                {!!l.stamps?.length && <small className="text-teal-300">逐词</small>}
                 <span className={l.start == null ? 'text-amber-300' : 'text-zinc-400'}>{l.origin} {l.start?.toFixed(2)}</span>
               </button>
             })}
           </div>
           <div className="p-2 space-y-1.5 border-t border-[#343944] max-h-[54%] overflow-y-auto">
-            <input aria-label="当前句歌词" className={field + ' w-full'} value={current.text} onChange={e => adjust(focus, { text: e.target.value })} />
+            <input aria-label="当前句歌词" className={field + ' w-full'} value={current.text} onChange={e => adjust(focus, { text: e.target.value, stamps:undefined })} />
+            {current.stamps?.length && current.start !== null ? <div className="flex flex-wrap gap-1">
+              {current.stamps.map((w,i) => <button key={i} className={button} onClick={() => seek(current.start!+w.offset)}
+                title={'跳转至 '+(current.start!+w.offset).toFixed(3)+' 秒'}>{w.word}</button>)}
+              <span className="text-zinc-400">改写正文会改用按字计时</span>
+            </div> : null}
             <div className="flex gap-1 items-center">
               起始 <input aria-label="起始秒" className={field + ' flex-1'} type="number" step="0.05" min={0}
                 value={current.start ?? ''} onChange={e => adjust(focus, { start: e.target.value === '' ? null : Number(e.target.value) })}/>
@@ -192,7 +198,7 @@ export function LyricsPanel({ project, mapped }: { project: ProjectState; mapped
             <input aria-label="本句重点词" className={field + ' w-full'} placeholder="本句重点词，用逗号分开，优先于逐字高亮"
               value={current.terms} maxLength={160} onChange={e => adjust(focus, { terms: e.target.value })}/>
             <div className="flex gap-1 items-center justify-between">
-              <label><input type="checkbox" checked={karaoke} onChange={e => setKaraoke(e.target.checked)} /> 按句长逐字高亮</label>
+              <label><input type="checkbox" checked={karaoke} onChange={e => setKaraoke(e.target.checked)} /> 逐词高亮（无打点时按字计时）</label>
               <button className={action} disabled={!!error || track === undefined} onClick={apply}>
                 {track !== undefined ? `写入独立轨 T${track + 1}` : '没有空闲字幕轨'}
               </button>

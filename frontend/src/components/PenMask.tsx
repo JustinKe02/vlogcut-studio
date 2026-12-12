@@ -1,4 +1,5 @@
-import React from 'react'
+import React, { useEffect, useState } from 'react'
+import { api } from '../api/client'
 import type { MaskSettings, PenPoint } from '../types'
 import { evaluateMaskAtLocalTime } from '../utils/maskKeyframes'
 
@@ -19,9 +20,14 @@ function pathData(points: PenPoint[]) {
 export function penLayer(mask: MaskSettings | undefined, localTime: number, zIndex: number,
   aspect: string | undefined, enabled = true): React.CSSProperties {
   if (!enabled || mask?.type !== 'pen') return {display:'contents'}
+  const url = penMaskUrl(mask, localTime, aspect)
+  return url ? { position:'absolute', inset:0, zIndex, maskImage:'url("'+url+'")', maskSize:'100% 100%' } : { display:'contents' }
+}
+
+function penMaskUrl(mask: MaskSettings, localTime: number, aspect?: string) {
   const ev = evaluateMaskAtLocalTime(mask, localTime)
   const path = pathData(ev.points || [])
-  if (!path) return {display:'contents'}
+  if (!path) return undefined
   const ratio = aspect === '9:16' ? 9/16 : aspect === '4:3' ? 4/3 : 16/9
   const blur = 150*ev.feather
   const outside = ev.invert ? 'M-1000 -1000H2000V2000H-1000Z ' : ''
@@ -29,7 +35,76 @@ export function penLayer(mask: MaskSettings | undefined, localTime: number, zInd
       blur / Math.max(1,ratio) + ' ' + blur * Math.min(1,ratio) + '"/></filter>' : ''
   const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000" viewBox="0 0 1000 1000" preserveAspectRatio="none">' +
     filter + '<path fill="white" fill-rule="evenodd" ' + (blur ? 'filter="url(#f)" ' : '') + 'd="' + outside + path + '"/></svg>'
-  return {position:'absolute', inset:0, zIndex, maskImage:'url("data:image/svg+xml,'+encodeURIComponent(svg)+'")', maskSize:'100% 100%'}
+  return 'data:image/svg+xml,' + encodeURIComponent(svg)
+}
+
+type Glyph = Awaited<ReturnType<typeof api.textMask>>
+const glyphCache = new Map<string, Glyph>()
+
+// The backend renders only the glyph once. Seeking and moving handles never
+// require a network round trip, and the video decoder stays mounted underneath.
+export function MaskLayer({ mask, time, z, aspect, enabled = true, children }: {
+  mask?: MaskSettings; time: number; z: number; aspect?: string; enabled?: boolean; children: React.ReactNode
+}) {
+  const text = enabled && mask?.type === 'text' ? (mask.text ?? '旅行').trim() : ''
+  const family = mask?.text_font || 'Microsoft YaHei'
+  const bold = mask?.text_bold ?? true
+  const key = JSON.stringify([text, family, bold])
+  const [ready, setReady] = useState<{ key: string; glyph?: Glyph }>()
+  useEffect(() => {
+    if (!text || glyphCache.has(key)) return
+    let live = true
+    const timer = window.setTimeout(() => {
+      void api.textMask(text, family, bold).then(glyph => {
+        if (!glyph.width || !glyph.png || !glyph.height) throw new Error()
+        if (glyphCache.size >= 16) glyphCache.delete(glyphCache.keys().next().value!)
+        glyphCache.set(key, glyph)
+        if (live) setReady({ key, glyph })
+      }).catch(() => { if (live) setReady({ key }) })
+    }, 90)
+    return () => { live = false; clearTimeout(timer) }
+  }, [text, family, bold, key])
+  if (!enabled || mask?.type !== 'text') return <div style={penLayer(mask, time, z, aspect, enabled)}>{children}</div>
+  const glyph = glyphCache.get(key) ?? (ready?.key === key ? ready.glyph : undefined)
+  if (!glyph) return <div style={{ position:'absolute', inset:0, zIndex:z, visibility:'hidden' }}>
+    {children}
+    {(!text || ready?.key === key) && <span role="alert" className="visible text-amber-300">请检查文字蒙版内容或字体</span>}
+  </div>
+  const url = 'url("' + textMaskUrl(glyph, mask, time, aspect) + '")'
+  return <div data-text-mask={text} style={{
+    position:'absolute', inset:0, zIndex:z, maskSize:'100% 100%', maskRepeat:'no-repeat',
+    maskImage:mask.invert ? 'linear-gradient(white,white),' + url : url, maskComposite: mask.invert ? 'exclude' : 'add',
+  }}>{children}</div>
+}
+
+function textMaskUrl(glyph: Glyph, mask: MaskSettings, time: number, aspect?: string) {
+  const ev = evaluateMaskAtLocalTime(mask, time)
+  const ratio = aspect === '9:16' ? 9/16 : aspect === '4:3' ? 4/3 : 16/9
+  const w = 1000 * Math.max(1, ratio), h = 1000 * Math.max(1, 1 / ratio)
+  const scale = ev.size * Math.min(w/glyph.width, h/glyph.height)
+  const gw = glyph.width * scale, gh = glyph.height * scale
+  const filter = ev.feather ? '<filter id="blur" filterUnits="userSpaceOnUse" x="0" y="0" width="100%" height="100%">' +
+    '<feGaussianBlur stdDeviation="' + (150*ev.feather) + '"/></filter>' : ''
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
+    ${filter}<g ${filter ? 'filter="url(#blur)"' : ''}><image href="data:image/png;base64,${glyph.png}"
+    transform="translate(${ev.center_x*w} ${ev.center_y*h}) rotate(${-ev.angle})" x="${-gw/2}" y="${-gh/2}"
+    width="${gw}" height="${gh}"/></g></svg>`
+  return 'data:image/svg+xml,' + encodeURIComponent(svg)
+}
+
+// Regular shape masks are baked by WebGL. Pen and text masks are in canvas
+// coordinates, so apply them after moving the clip, exactly as in the player.
+export function captureMask(mask: MaskSettings | undefined, time: number, aspect?: string) {
+  if (mask?.type === 'pen') {
+    const url = penMaskUrl(mask, time, aspect)
+    if (!url) throw new Error('请先完成钢笔蒙版')
+    return { url, invert: false }
+  }
+  if (mask?.type !== 'text') return
+  const key = JSON.stringify([(mask.text ?? '旅行').trim(), mask.text_font || 'Microsoft YaHei', mask.text_bold ?? true])
+  const glyph = glyphCache.get(key)
+  if (!glyph) throw new Error('文字蒙版尚未就绪，请稍后重试')
+  return { url: textMaskUrl(glyph, mask, time, aspect), invert: mask.invert }
 }
 
 type PenProps = {

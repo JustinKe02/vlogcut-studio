@@ -267,7 +267,71 @@
 .inspection-badges > button { min-width: 24px; min-height: 24px; display: grid; place-items: center; }
 .inspection-strip { flex-wrap: wrap; gap: 3px; font-variant-numeric: tabular-nums; }
 .inspection-strip > div > span { background: none; color: #d7e2e8; border: 0; }
-.inspection-meta { min-width: 0; }
+.inspection-meta {
+  min-width: 0;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  padding: 8px 10px 10px;
+  gap: 5px;
+}
+.inspection-open, .inspection-summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.inspection-open {
+  justify-content: space-between;
+  font-size: var(--vc-body, 13px);
+  color: var(--inspect-text);
+  font-weight: 500;
+  text-align: left;
+  min-height: 24px;
+  border-radius: 4px;
+}
+.inspection-open:hover { color: var(--inspect-active); }
+.inspection-open > span:last-child {
+  flex: none;
+  font-size: 12px;
+  color: var(--inspect-muted);
+  font-variant-numeric: tabular-nums;
+}
+.inspection-summary {
+  min-height: 22px;
+  font-size: 12px;
+  color: #bdc7d4;
+  margin-bottom: 3px;
+}
+.inspection-risk {
+  display: inline-flex;
+  gap: 3px;
+  align-items: center;
+  background: #3c3120;
+  color: #f6cc8b;
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 5px;
+}
+.inspection-risk svg { flex: none; }
+.inspection-risk[data-severity=danger] { color: #ffb5bc; background: #46262f; }
+.inspection-summary .inspection-risk { flex: none; max-width: 55%; }
+.inspection-notes {
+  display: grid;
+  gap: 7px;
+  font-size: var(--vc-body, 13px);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.inspection-notes strong { color: var(--inspect-active); font-weight: 500; }
+.inspection-notes .inspection-tags { font-size: 12px; color: #b9c4d3; }
+.inspection-notes > div { display: flex; flex-wrap: wrap; gap: 5px; }
+.inspection-log {
+  font-variant-numeric: tabular-nums;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.inspection-log time { display: block; }
 .inspection-actions button { min-height: 28px; border-radius: 6px; font-size: 12px; }
 .inspection-noresults {
   display: flex;

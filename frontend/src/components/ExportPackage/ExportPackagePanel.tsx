@@ -5,12 +5,11 @@ import {
   Clapperboard,
   FileText,
   FolderOpen,
-  HardDrive,
-  Loader2,
   Package,
   ShieldCheck,
   Sparkles,
 } from 'lucide-react'
+import { ExportFooter } from '../ExportFooter'
 import { api } from '../../api/client'
 import { useEditorStore } from '../../store/editorStore'
 import { useInspectionStore } from '../../store/inspectionStore'
@@ -18,7 +17,6 @@ import type { ExportCopyMode, SelectionManifest } from '../../types'
 import {
   isTauriDesktop,
   pickNativeDirectory,
-  revealInExplorer,
 } from '../../utils/nativeBridge'
 
 function todayStamp(): string {
@@ -45,12 +43,12 @@ const COPY_MODE_OPTIONS: Array<{
     id: 'standard_mp4',
     title: '剪映友好标准 MP4',
     badge: '高兼容',
-    desc: '统一转码为 H.264 + AAC 标准 MP4，彻底消除相机 VFR/特殊编码兼容问题',
+    desc: '统一转码为 H.264 + AAC 标准 MP4，改善可变帧率和特殊编码素材的兼容性',
   },
   {
     id: 'reference_only',
     title: '仅生成清单与缩略图',
-    badge: '零磁盘占用',
+    badge: '省空间',
     desc: '不拷贝视频本体，只输出 selection_manifest.json、HTML 报告与缩略图索引',
   },
 ]
@@ -78,7 +76,7 @@ export const ExportPackagePanel: React.FC = () => {
   const [registerInJianying, setRegisterInJianying] = useState(true)
 
   const [submitting, setSubmitting] = useState(false)
-  const [activeTaskId, setActiveTaskId] = useState<string | null>(null)
+  const [error, setError] = useState('')
   const [syncResult, setSyncResult] = useState<{
     package_dir?: string
     manifest_path?: string
@@ -97,9 +95,7 @@ export const ExportPackagePanel: React.FC = () => {
 
   if (!project) return null
 
-  const activeTask = activeTaskId ? tasks.find((t) => t.id === activeTaskId) ?? null : null
-  const isBusy =
-    submitting || activeTask?.status === 'running' || activeTask?.status === 'queued'
+  const activeTask = tasks.find(t => t.kind === 'export' && t.project_id === project.id)
 
   const taskFiles =
     activeTask?.result && typeof activeTask.result.files === 'object' && activeTask.result.files
@@ -146,7 +142,7 @@ export const ExportPackagePanel: React.FC = () => {
   const handleExport = async () => {
     setSubmitting(true)
     setSyncResult(null)
-    setActiveTaskId(null)
+    setError('')
     try {
       if (!await flushPendingSave() || useEditorStore.getState().project?.id !== project.id ||
           useEditorStore.getState().saveStatus !== 'saved')
@@ -173,7 +169,6 @@ export const ExportPackagePanel: React.FC = () => {
 
       if (res && typeof res.id === 'string' && res.status) {
         pushTaskUpdate(res)
-        setActiveTaskId(res.id)
         if (res.status === 'done') {
           showToast('精选素材包已导出完成', 'success')
         } else {
@@ -191,18 +186,19 @@ export const ExportPackagePanel: React.FC = () => {
         showToast('精选素材包已导出完成', 'success')
       }
     } catch (e) {
-      showToast(`导出精选素材包失败: ${String(e)}`, 'error')
+      setError(`导出精选素材包失败，${String(e)}`)
     } finally {
       setSubmitting(false)
     }
   }
 
   return (
-    <div className="space-y-3.5">
+    <>
+    <div className="vc-export-body space-y-3.5">
       {/* Selection count overview */}
       <div className="rounded-lg bg-[#121316] border border-[#262A35] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
         <div className="flex items-center gap-2 text-zinc-300">
-          <Package className="w-4 h-4 text-[#00D4DA]" />
+          <Package className="w-4 h-4 text-[var(--vc-mint)]" />
           <span>
             当前保留 <span className="font-mono font-bold text-emerald-300">{selection?.keep_count ?? 0}</span> ·
             待定 <span className="font-mono font-bold text-amber-300">{selection?.maybe_count ?? 0}</span> ·
@@ -218,12 +214,13 @@ export const ExportPackagePanel: React.FC = () => {
       {/* Package Name & Output Dir */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
         <div>
-          <label className="block text-[11px] text-zinc-400 mb-1">素材包文件夹名称</label>
+          <label htmlFor="vc-package-name" className="block text-[11px] text-zinc-400 mb-1">素材包文件夹名称</label>
           <input
+            id="vc-package-name"
             value={packageName}
             onChange={(e) => setPackageName(e.target.value)}
             placeholder="Vlog_Selection_2026-12-06"
-            className="w-full bg-[#121316] border border-[#2D313B] focus:border-[#00D4DA] rounded-md px-2.5 py-1.5 text-xs text-zinc-100 outline-none"
+            className="w-full bg-[#121316] border border-[#2D313B] focus:border-[var(--vc-mint)] rounded-md px-2.5 py-1.5 text-xs text-zinc-100 outline-none"
           />
         </div>
         <div>
@@ -238,10 +235,11 @@ export const ExportPackagePanel: React.FC = () => {
             ).map((opt) => (
               <button
                 key={opt.id}
+                aria-pressed={orderMode === opt.id}
                 onClick={() => setOrderMode(opt.id)}
                 className={`py-1.5 rounded text-[11px] border transition ${
                   orderMode === opt.id
-                    ? 'bg-[#00D4DA]/20 border-[#00D4DA] text-[#00D4DA] font-semibold'
+                    ? 'bg-[var(--vc-tint)] border-[var(--vc-mint)] text-[var(--vc-mint)] font-semibold'
                     : 'bg-[#121316] border-[#2A2D35] text-zinc-400 hover:text-zinc-200'
                 }`}
               >
@@ -253,11 +251,13 @@ export const ExportPackagePanel: React.FC = () => {
       </div>
 
       <div>
-        <label className="block text-[11px] text-zinc-400 mb-1">
-          输出根目录（留空则保存至当前工程 exports/selection_packages）
+        <label htmlFor="vc-package-dir" className="block text-[11px] text-zinc-400 mb-1">
+          输出根目录（留空保存在工程的 exports 文件夹）
         </label>
         <div className="flex gap-1.5">
           <input
+            id="vc-package-dir"
+            aria-label="素材包输出根目录"
             value={outputDir}
             onChange={(e) => setOutputDir(e.target.value)}
             placeholder={
@@ -265,7 +265,7 @@ export const ExportPackagePanel: React.FC = () => {
                 ? `${systemInfo.projects_dir}\\${project.id}\\exports`
                 : '默认工程导出目录'
             }
-            className="flex-1 bg-[#121316] border border-[#2D313B] focus:border-[#00D4DA] rounded-md px-2.5 py-1.5 text-[11px] font-mono text-zinc-200 outline-none"
+            className="flex-1 bg-[#121316] border border-[#2D313B] focus:border-[var(--vc-mint)] rounded-md px-2.5 py-1.5 text-[11px] font-mono text-zinc-200 outline-none"
           />
           {isTauriDesktop() && (
             <button
@@ -286,20 +286,21 @@ export const ExportPackagePanel: React.FC = () => {
           {COPY_MODE_OPTIONS.map((m) => (
             <button
               key={m.id}
+              aria-pressed={copyMode === m.id}
               onClick={() => setCopyMode(m.id)}
               className={`p-2.5 rounded-lg border text-left transition ${
                 copyMode === m.id
-                  ? 'bg-[#00D4DA]/15 border-[#00D4DA]'
+                  ? 'bg-[var(--vc-tint)] border-[var(--vc-mint)]'
                   : 'bg-[#121316] border-[#2A2D35] hover:border-[#3A4050]'
               }`}
             >
               <div className="flex items-center justify-between gap-1">
                 <span className="text-xs font-semibold text-zinc-100">{m.title}</span>
-                <span className="text-[9.5px] px-1 py-0.5 rounded bg-[#1E2330] text-[#00D4DA]">
+                <span className="text-[11px] px-1 py-0.5 rounded bg-[#1E2330] text-[var(--vc-mint)]">
                   {m.badge}
                 </span>
               </div>
-              <div className="text-[10px] text-zinc-400 mt-1 leading-relaxed">{m.desc}</div>
+              <div className="text-[11px] text-zinc-400 mt-1 leading-relaxed">{m.desc}</div>
             </button>
           ))}
         </div>
@@ -322,7 +323,7 @@ export const ExportPackagePanel: React.FC = () => {
               type="checkbox"
               checked={includePhotos}
               onChange={(e) => setIncludePhotos(e.target.checked)}
-              className="accent-[#00D4DA]"
+              className="accent-[var(--vc-mint)]"
             />
             <span>包含精选照片</span>
           </label>
@@ -331,7 +332,7 @@ export const ExportPackagePanel: React.FC = () => {
               type="checkbox"
               checked={exportRetainedAudio}
               onChange={(e) => setExportRetainedAudio(e.target.checked)}
-              className="accent-[#00D4DA]"
+              className="accent-[var(--vc-mint)]"
             />
             <span>导出保留原声音频</span>
           </label>
@@ -343,18 +344,19 @@ export const ExportPackagePanel: React.FC = () => {
               type="checkbox"
               checked={alsoExportJianying}
               onChange={(e) => setAlsoExportJianying(e.target.checked)}
-              className="accent-[#00D4DA]"
+              className="accent-[var(--vc-mint)]"
             />
-            <Clapperboard className="w-3.5 h-3.5 text-[#00D4DA] shrink-0" />
+            <Clapperboard className="w-3.5 h-3.5 text-[var(--vc-mint)] shrink-0" />
             <span>附带导出可选剪映草稿（独立容错，失败不影响素材包）</span>
           </label>
           {alsoExportJianying && (
             <div className="pl-5 grid grid-cols-1 sm:grid-cols-2 gap-2 items-center">
               <input
+                aria-label="附带剪映草稿名称"
                 value={jyDraftName}
                 onChange={(e) => setJyDraftName(e.target.value)}
                 placeholder="剪映草稿名称"
-                className="bg-[#181B22] border border-[#2D3240] rounded px-2 py-1 text-[11px] text-zinc-100 outline-none focus:border-[#00D4DA]"
+                className="bg-[#181B22] border border-[#2D3240] rounded px-2 py-1 text-[11px] text-zinc-100 outline-none focus:border-[var(--vc-mint)]"
               />
               <label className="flex items-center gap-1.5 text-[11px] text-emerald-300 cursor-pointer">
                 <input
@@ -371,7 +373,7 @@ export const ExportPackagePanel: React.FC = () => {
       </div>
 
       {/* Output Directory Structure Hint */}
-      <div className="rounded-lg bg-[#101216] border border-[#222630] px-3 py-2 text-[10.5px] text-zinc-400 flex items-start gap-2">
+      <div className="rounded-lg bg-[#101216] border border-[#222630] px-3 py-2 text-[11px] text-zinc-400 flex items-start gap-2">
         <FileText className="w-3.5 h-3.5 text-zinc-500 shrink-0 mt-0.5" />
         <div className="leading-relaxed">
           导出目录结构：
@@ -382,34 +384,9 @@ export const ExportPackagePanel: React.FC = () => {
         </div>
       </div>
 
-      {/* Live Progress */}
-      {activeTask && (activeTask.status === 'running' || activeTask.status === 'queued') && (
-        <div className="rounded-lg bg-[#121316] border border-[#00D4DA]/40 p-3 space-y-2">
-          <div className="flex items-center justify-between text-xs">
-            <span className="flex items-center gap-1.5 text-zinc-100">
-              <Loader2 className="w-4 h-4 animate-spin text-[#00D4DA]" />
-              {activeTask.message || activeTask.title}
-            </span>
-            <span className="font-mono text-[#00D4DA]">{Math.round(activeTask.progress)}%</span>
-          </div>
-          <div className="h-1.5 bg-[#23262F] rounded-full overflow-hidden">
-            <div
-              className="h-full bg-[#00D4DA] transition-all"
-              style={{ width: `${Math.max(4, activeTask.progress)}%` }}
-            />
-          </div>
-        </div>
-      )}
-
-      {activeTask?.status === 'error' && (
-        <div className="rounded-lg bg-rose-950/50 border border-rose-500/40 p-2.5 text-xs text-rose-200">
-          导出失败：{activeTask.error || activeTask.message}
-        </div>
-      )}
-
       {/* Export Result Summary */}
       {finalResult && (
-        <div className="rounded-lg bg-emerald-950/30 border border-emerald-500/40 p-3 space-y-2 text-[11px]">
+        <div data-export-result tabIndex={-1} className="rounded-lg bg-emerald-950/30 border border-emerald-500/40 p-3 space-y-2 text-[11px]">
           <div className="flex items-center justify-between">
             <span className="flex items-center gap-1.5 font-semibold text-emerald-300 text-xs">
               <CheckCircle2 className="w-4 h-4" />
@@ -428,7 +405,7 @@ export const ExportPackagePanel: React.FC = () => {
           )}
           {finalResult.jianying_handoff && (
             <div
-              className={`rounded px-2 py-1 text-[10.5px] flex items-start gap-1.5 ${
+              className={`rounded px-2 py-1 text-[11px] flex items-start gap-1.5 ${
                 finalResult.jianying_handoff.ok === false
                   ? 'bg-amber-500/15 border border-amber-500/35 text-amber-200'
                   : 'bg-cyan-500/15 border border-cyan-500/35 text-cyan-200'
@@ -451,43 +428,19 @@ export const ExportPackagePanel: React.FC = () => {
               </span>
             </div>
           )}
-          <div className="flex flex-wrap gap-2 pt-1">
-            {finalResult.package_dir && (
-              <button
-                onClick={async () => {
-                  const ok = await revealInExplorer(finalResult.package_dir!)
-                  if (!ok) {
-                    try {
-                      await navigator.clipboard.writeText(finalResult.package_dir!)
-                      showToast('已复制素材包路径到剪贴板', 'info')
-                    } catch {
-                      showToast(`素材包位于: ${finalResult.package_dir}`, 'info')
-                    }
-                  }
-                }}
-                className="px-3 py-1.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/50 text-emerald-200 font-medium flex items-center gap-1.5"
-              >
-                <FolderOpen className="w-3.5 h-3.5" />
-                <span>{isTauriDesktop() ? '在资源管理器中打开素材包' : '复制素材包路径'}</span>
-              </button>
-            )}
-          </div>
         </div>
       )}
-
-      {/* Action Button */}
-      <button
-        onClick={handleExport}
-        disabled={isBusy}
-        className="w-full py-2.5 rounded-lg bg-[#00D4DA] hover:bg-[#22E5EA] disabled:opacity-50 text-[#090B0E] font-bold text-xs flex items-center justify-center gap-2 shadow-md shadow-cyan-500/20 transition"
-      >
-        {isBusy ? (
-          <Loader2 className="w-4 h-4 animate-spin" />
-        ) : (
-          <HardDrive className="w-4 h-4" />
-        )}
-        <span>{isBusy ? '正在生成精选素材包...' : '立即导出精选素材包'}</span>
-      </button>
     </div>
+    <ExportFooter
+      task={syncResult ? undefined : activeTask}
+      completed={Boolean(syncResult)}
+      path={finalResult?.package_dir}
+      summary={COPY_MODE_OPTIONS.find(o => o.id === copyMode)!.title}
+      action="导出精选素材包"
+      submitting={submitting}
+      error={error}
+      onSubmit={handleExport}
+    />
+    </>
   )
 }

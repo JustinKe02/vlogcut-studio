@@ -70,7 +70,10 @@ export type KeyframeEasing = 'linear' | 'ease_in_out' | 'ease_in' | 'ease_out'
 
 export type RelightMode = 'portrait' | 'backlight' | 'studio'
 
+export type SelectiveChannel = 'hue_hue' | 'hue_sat' | 'hue_lum' | 'lum_sat' | 'sat_sat'
+
 export interface ColorSettings {
+  selective_curves?: Partial<Record<SelectiveChannel, ToneCurvePoint[]>>
   lut_id: string | null
   lut_enabled: boolean
   lut_intensity: number
@@ -175,7 +178,7 @@ export interface ChaptersResult {
   tags: string[]
 }
 
-export type MaskType = 'none' | 'linear' | 'circle' | 'rect' | 'mirror' | 'pen'
+export type MaskType = 'none' | 'linear' | 'circle' | 'rect' | 'mirror' | 'pen' | 'text'
 
 export interface PenPoint { x: number; y: number; dx: number; dy: number }
 
@@ -191,6 +194,9 @@ export interface MaskKeyframe {
 }
 
 export interface MaskSettings {
+  text?: string
+  text_font?: string
+  text_bold?: boolean
   points?: PenPoint[]
   type: MaskType
   center_x: number
@@ -277,8 +283,24 @@ export type EffectType =
   | 'rgb_split'
   | 'flash'
   | 'retro_vignette'
+  | 'mosaic'
+  | 'region_blur'
+  | 'spotlight'
+  | 'mono'
+  | 'sepia'
+  | 'glow'
+  | 'quad'
+
+export interface EffectRegion {
+  pos_x: number
+  pos_y: number
+  width: number
+  height: number
+  keyframes: OverlayTrackKeyframe[]
+}
 
 export interface EffectClip {
+  region?: EffectRegion | null
   id: string
   name: string
   effect_type: EffectType
@@ -349,6 +371,22 @@ export type TransitionType =
   | 'dissolve'
   | 'smoothleft'
   | 'pixelize'
+  | 'wipeup'
+  | 'wipedown'
+  | 'slideup'
+  | 'slidedown'
+  | 'smoothright'
+  | 'smoothup'
+  | 'smoothdown'
+  | 'circleclose'
+  | 'vertopen'
+  | 'vertclose'
+  | 'horzopen'
+  | 'horzclose'
+  | 'wipetl'
+  | 'wipetr'
+  | 'wipebl'
+  | 'wipebr'
 
 export interface TransitionSettings {
   type: TransitionType
@@ -558,6 +596,11 @@ export interface SubtitleStyle {
   italic?: boolean
 }
 
+export interface TimelineGroup {
+  id: string
+  members: { kind: 'clip' | 'bgm' | 'vo' | 'sub' | 'ov' | 'adj' | 'fx' | 'stk'; id: string }[]
+}
+
 export interface TimelineSequence extends Partial<Pick<ProjectState,
   'aspect_ratio' | 'fps' | 'normalize_loudness' | 'magnet_enabled' | 'track_locks' | 'track_hidden'
   | 'track_muted' | 'track_solo' | 'track_volumes' | 'track_pans' | 'master_volume'
@@ -572,6 +615,7 @@ export interface TimelineSequence extends Partial<Pick<ProjectState,
   effect_clips?: EffectClip[]
   sticker_clips?: StickerClip[]
   markers?: TimelineMarker[]
+  timeline_groups?: TimelineGroup[]
   subtitles: SubtitleSegment[]
   video_track_count?: number
   audio_track_count?: number
@@ -598,6 +642,7 @@ export interface ProjectState {
   effect_clips?: EffectClip[]
   sticker_clips?: StickerClip[]
   markers?: TimelineMarker[]
+  timeline_groups?: TimelineGroup[]
   subtitles: SubtitleSegment[]
   video_track_count?: number
   audio_track_count?: number

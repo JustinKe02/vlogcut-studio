@@ -2,6 +2,7 @@ import type { useEditorStore } from '../store/editorStore'
 import { sourceMonitorDuration, stepFrame } from './previewTiming'
 import { findActiveV1AtTime, getTimelineDuration } from './timeline'
 import { selectedRanges, selectionRefs } from './timelineEdits'
+import { shortcutLabel, type ShortcutProfile } from './shortcutProfiles'
 
 type Editor = ReturnType<typeof useEditorStore.getState>
 interface Workspace {
@@ -122,7 +123,7 @@ export const SHORTCUT_GROUPS: { title: string; items: Shortcut[] }[] = [
   {
     title: '选择与剪切',
     items: [
-      ['A', '选择工具，支持框选、跨轨拖动和边缘裁剪', st => st.setToolMode('select')],
+      ['A', '选择工具，拖动红线或空轨定位，Shift 拖动框选，Ctrl 拖动追加框选', st => st.setToolMode('select')],
       ['B', '剃刀工具，单击片段分割', st => st.setToolMode('razor')],
       ['Shift + A', '向右全选，按住 Shift 点击时仅选当前轨道', st => st.setToolMode('select_forward')],
       ['Alt + A', '向左全选，按住 Shift 点击时仅选当前轨道', st => st.setToolMode('select_backward')],
@@ -133,6 +134,8 @@ export const SHORTCUT_GROUPS: { title: string; items: Shortcut[] }[] = [
       ['W', '向右裁剪，删除剪辑点右侧的部分', st => st.trimRightAtPlayhead()],
       ['Delete / Backspace', '删除未锁定的选中项', st => st.deleteAllSelectedItems()],
       ['V', '禁用或恢复选中视频片段', st => { if (st.selectedClipId) st.toggleClipDisabled(st.selectedClipId) }],
+      ['Ctrl + G', '创建组合，跨轨一起选择、拖动和复制', st => st.groupSelection()],
+      ['Ctrl + Shift + G', '解除组合，保留各片段的位置', st => st.groupSelection(true)],
       ['Alt + G', '创建复合片段', compound],
       ['Alt + Shift + G', '解除复合片段', compound],
     ],
@@ -155,6 +158,11 @@ export const SHORTCUT_GROUPS: { title: string; items: Shortcut[] }[] = [
       ['Enter', '将预剪范围内的素材添加到 V1 主轨', st => {
         if (st.sourcePreviewAssetId) st.addAssetToTimeline(st.sourcePreviewAssetId, 'V1', st.sourceIn, st.sourceOut)
       }, 'source'],
+      ['Ctrl + Alt + R', '显示或隐藏预览标尺，拖出参考线', st => st.updateMonitorView({rulers:!st.monitorView.rulers}), 'editor'],
+      ['Ctrl + ;', '显示或隐藏参考线', st => st.updateMonitorView({guides:!st.monitorView.guides}), 'editor'],
+      ['Alt + Shift + + / Alt + Shift + -', '放大或缩小预览', (st, _, e) => st.zoomMonitor(e.code === 'Minus' || ['-', '_'].includes(e.key) ? -1 : 1), 'editor'],
+      ['Alt + Shift + Z', '预览适应窗口', st => st.zoomMonitor(0), 'editor'],
+      ['中键拖动', '平移放大后的画面，按住 Ctrl 滚轮缩放预览'],
       ['Ctrl + Shift + F / ~', '切换全屏预览，~ 需按住 Shift', st => st.setPreviewFullscreen(!st.previewFullscreen), 'editor'],
     ],
   },
@@ -168,6 +176,15 @@ export const SHORTCUT_GROUPS: { title: string; items: Shortcut[] }[] = [
       ['Enter', '在字幕文本框的光标处拆分字幕'],
       ['Shift + Enter', '在字幕文本框内换行'],
       ['M / Ctrl + J', '在播放头处添加时间线标记', st => st.addMarkerAtPlayhead()],
+      ['Alt + M', '添加异色标记', st => st.addMarkerAtPlayhead(undefined, '#38BDF8')],
+      ['Shift + M', '下一个标记', st => st.jumpToMarker(1)],
+      ['Alt + Shift + M', '上一个标记', st => st.jumpToMarker(-1)],
+      ['Alt + Shift + K', '在播放头处添加画面关键帧', st => {
+        if (st.selectedClipId) st.addKeyframeAtPlayhead(st.selectedClipId)
+        else st.showToast('请先选择视频片段', 'info')
+      }],
+      ['Ctrl + .', '音量增加 0.1 dB', st => st.nudgeVolume(0.1)],
+      ['Ctrl + ,', '音量降低 0.1 dB', st => st.nudgeVolume(-0.1)],
       ['P', '切换主轨磁吸', st => st.toggleMagnet()],
       ['N', '切换拖动时自动吸附', st => st.toggleSnap()],
       ['`', '切换主轨联动，按 Esc 下方的反引号键', st => st.toggleLink()],
@@ -176,7 +193,7 @@ export const SHORTCUT_GROUPS: { title: string; items: Shortcut[] }[] = [
       ['Ctrl + + / Ctrl + -', '放大或缩小时间线', (st, _, e) => st.setPxPerSec(st.pxPerSec * (e.key === '-' ? 0.8 : 1.25))],
       ['Alt + 拖动', '拖动复制片段，保留原片段及剪贴板内容'],
       ['Ctrl + 滚轮', '以指针位置为中心缩放时间线'],
-      ['Shift + 滚轮', '横向滚动时间线'],
+      ['Shift + 滚轮 / Alt + 滚轮', '横向滚动时间线'],
     ],
   },
   {
@@ -199,20 +216,24 @@ export const SHORTCUT_GROUPS: { title: string; items: Shortcut[] }[] = [
         w.importMedia()
       }, 'editor'],
       ['Ctrl + S', '立即保存工程', (_, w) => w.save(), 'global'],
-      ['Ctrl + E', '打开导出窗口', (st, w) => st.openExportModal(w.inspecting ? 'package' : 'mp4'), 'global'],
+      ['Ctrl + E', '时间轴导出成片，素材初检导出精选素材包', (st, w) => st.openExportModal(w.inspecting ? 'package' : 'mp4'), 'global'],
       ['?', '打开快捷键速查', st => st.setShortcutsModalOpen(true), 'global'],
       ['Escape', '关闭弹窗、退出预剪或工具、取消选择', escape, 'global'],
     ],
   },
 ]
 
-const shortcuts = new Map<string, Shortcut>()
-for (const group of SHORTCUT_GROUPS) {
-  for (const item of group.items) {
-    if (!item[2]) continue
-    for (const key of item[0].split(' / ')) shortcuts.set(key.toLowerCase().replace(/\s/g, ''), item)
+function bindings(profile: ShortcutProfile) {
+  const shortcuts = new Map<string, Shortcut>()
+  for (const group of SHORTCUT_GROUPS) {
+    for (const item of group.items) {
+      if (!item[2]) continue
+      for (const key of shortcutLabel(profile, item[0]).split(' / ')) shortcuts.set(key.toLowerCase().replace(/\s/g, ''), item)
+    }
   }
+  return shortcuts
 }
+const byProfile = { vlogcut: bindings('vlogcut'), fcp: bindings('fcp') }
 
 const displayKey: Record<string, string> = {
   ArrowLeft: '←', ArrowRight: '→', ArrowUp: '↑', ArrowDown: '↓', ' ': 'space', '=': '+',
@@ -236,16 +257,17 @@ export function handleEditorShortcut(e: KeyboardEvent, st: Editor, workspace: Wo
   // Shift produces punctuation itself on a US keyboard. Other modified letters
   // must match exactly: Alt+Q or Shift+W may never fall through to destructive trims.
   const key = e.code === 'Backquote' ? (e.shiftKey ? '~' : '`')
+    : e.altKey && e.shiftKey && (e.code === 'Minus' || e.key === '_') ? '-'
     : e.shiftKey && e.key === '/' ? '?' : displayKey[e.key] ?? e.key.toLowerCase()
-  const shift = e.shiftKey && !['?', '~', '+'].includes(key)
+  const shift = e.shiftKey && !['?', '~'].includes(key) && (key !== '+' || e.altKey)
   const chord = (e.ctrlKey || e.metaKey ? 'ctrl+' : '') + (e.altKey ? 'alt+' : '') + (shift ? 'shift+' : '') + key
-  const item = shortcuts.get(chord)
+  const item = byProfile[st.shortcutProfile ?? 'vlogcut'].get(chord)
   if (!item) return
   const [, , run, scope = 'timeline'] = item
   if (workspace.inspecting && scope !== 'global') return
   if (scope === 'source' && st.previewMode !== 'source') return
   e.preventDefault()
   if (scope === 'timeline' && st.previewMode !== 'timeline') return
-  if (e.repeat && run !== navigate && key !== '+' && key !== '-') return
+  if (e.repeat && run !== navigate && !['+', '-', '.', ','].includes(key)) return
   run?.(st, workspace, e)
 }

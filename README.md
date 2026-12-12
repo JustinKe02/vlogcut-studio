@@ -1,5 +1,7 @@
 # VlogCut Studio — 本地离线个人 Vlog AI 素材初检与智能粗剪桌面工作台 (Rust + Tauri v2)
 
+**[个人剪辑与 4K 交付](docs/个人剪辑与4K交付.md)**　从镜头组合、关键帧和字幕，到一次另建七种画幅、逐版预检和勾选导出。日常分享用 1080P，留存最高 4K。指南列出各画幅的实际输出尺寸。
+
 **[Windows 安装、引擎重连和多机位监看](docs/Windows安装与多机位监看.md)**　安装自检会实际生成代理和带声音的成片。编辑期间本地引擎退出时，可保留当前窗口重试保存。多机位同步后，可同时监看 2 至 9 路画面，直接点击画面或按数字键切镜。
 
 **[草稿恢复与剪辑交付](docs/草稿恢复与剪辑交付-2026-12-12.md)**　原工程找不到时可另存恢复副本。中文粗剪支持“一分半”和“只用海边镜头”等限制。[人声精修](docs/人声精修.md)新增齿音抑制和音高调整。缓存可分工程预览清理，向剪映交接前可检查缺失素材和效果差异。
@@ -57,7 +59,7 @@
 
 - **启动桌面版**　首次使用解压后的 Windows 发行包，请按[安装指南](docs/Windows安装与多机位监看.md)运行 `Setup-Windows.cmd`。之后双击安装目录中的 `VlogCut Studio.exe`。
 - **重新编译桌面版**　从源码构建时先准备 Node.js、Rust 和 Tauri 构建环境，运行 `npm --prefix frontend ci` 安装前端依赖，再运行 `build_desktop.bat` 完成前端打包、Rust Release 编译与桌面程序替换。
-- **生成 Windows x64 压缩包**　完成构建后在仓库根目录执行 `.\.conda_env\python.exe -B scripts\package_windows.py v2026.12.12-local.1`，按需替换版本标签。脚本检查 EXE 与前端资源是否一致，打包程序、已跟踪的后端源码、安装脚本、使用说明和音效等资源。新增的后端模块须先纳入 Git 跟踪。压缩包和校验文件在 `release\`。脚本会回读校验，遇到同名不同内容会停止，且不会上传到 GitHub。
+- **生成 Windows x64 压缩包**　完成构建后在仓库根目录执行 `.\.conda_env\python.exe -B scripts\package_windows.py v2026.12.12-local.3`，按需替换版本标签。若程序还在运行，可在 Cargo Release 编译后加 `--from-build`，直接读取 `src-tauri/target/release` 下的程序和 DLL。脚本会校验前端与程序是否匹配，打包清单内的后端源码、资源与使用说明，并将压缩包及校验文件写入 `release\`。同名不同内容会停止。此命令仅在本地生成文件。
 
 ---
 

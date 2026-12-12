@@ -5,6 +5,7 @@ type Props = {
   projectFps: number
   patch: (patch: Partial<DeliverySettings>) => void
   gpuLabel: string
+  wide?: boolean
 }
 
 const sizes = { '480p':'480P', '720p':'720P', '1080p':'1080P', '2k':'2K · 1440P', '4k':'4K · 2160P', original:'原始尺寸 · 最高 4K' }
@@ -13,7 +14,7 @@ const codecs = {
   prores:'ProRes 422 HQ · MOV', dnxhr:'DNxHR · MXF',
 }
 
-export function DeliveryPanel({ value:s, projectFps, patch, gpuLabel }: Props) {
+export function DeliveryPanel({ value:s, projectFps, patch, gpuLabel, wide }: Props) {
   const fmt = s.export_format
   const video = videoFormat(fmt)
   const mezzanine = s.codec === 'prores' || s.codec === 'dnxhr'
@@ -37,7 +38,9 @@ export function DeliveryPanel({ value:s, projectFps, patch, gpuLabel }: Props) {
         <label>分辨率
           <select aria-label="导出分辨率" value={s.resolution}
             onChange={e => patch({ resolution:e.target.value as DeliverySettings['resolution'] })}>
-            {Object.entries(sizes).map(([k,v]) => <option key={k} value={k}>{v}</option>)}
+            {Object.entries(sizes).map(([k,v]) => <option key={k} value={k}>
+              {wide && (k==='2k' || k==='4k') ? k.toUpperCase() : v}
+            </option>)}
           </select>
         </label>
         <label>帧率

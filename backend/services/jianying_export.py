@@ -39,11 +39,8 @@ def _hex_to_rgb_unit(hex_color: str) -> Tuple[float, float, float]:
 
 
 def _aspect_to_canvas(aspect_ratio: str) -> Tuple[int, int]:
-    if aspect_ratio == "9:16":
-        return 1080, 1920
-    if aspect_ratio == "4:3":
-        return 1440, 1080
-    return 1920, 1080
+    from services.export_settings import dimensions
+    return dimensions(aspect_ratio, "1080p")
 
 
 def _build_crop_tuple(clip: TimelineClip) -> Optional[Tuple[float, float, float, float]]:
@@ -397,7 +394,7 @@ def export_to_jianying_draft(
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     raw_name = req.draft_name or project.name or "VlogCut草稿"
     safe_draft_name = re.sub(r'[\\/:*?"<>|]+', "_", raw_name).strip() or "VlogCut草稿"
-    draft_name = f"{safe_draft_name}_{ts}"
+    draft_name = f"{safe_draft_name}_{ts}_{uuid.uuid4().hex[:8]}"
 
     w, h = _aspect_to_canvas(project.aspect_ratio)
     fps = int(round(project.fps or 30))
@@ -406,7 +403,7 @@ def export_to_jianying_draft(
         progress_cb(5, f"正在初始化剪映草稿「{draft_name}」({w}×{h})...")
 
     df = draft.DraftFolder(str(root_dir))
-    script = df.create_draft(draft_name, w, h, fps=fps, maintrack_adsorb=magnet_enabled, allow_replace=True)
+    script = df.create_draft(draft_name, w, h, fps=fps, maintrack_adsorb=magnet_enabled, allow_replace=False)
 
     v1_ref = script.append_track(draft.TrackSpec(draft.TrackType.video, "V1_主视频轨"))
 

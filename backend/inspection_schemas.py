@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
-from models import SubtitleSegment
+from models import CanvasAspect, SubtitleSegment
 
 US_PER_SEC = 1_000_000
 
@@ -481,7 +481,7 @@ class ReorderSelectionRequest(BaseModel):
 class GenerateEditPlanRequest(BaseModel):
     story_mode: bool = False
     story_brief: str = Field(default="", max_length=500)
-    target_aspect: Literal["auto", "16:9", "9:16"] = "auto"
+    target_aspect: Literal["auto", CanvasAspect] = "auto"
     avoid_sensitive: bool = False
     duration_mode: Literal["content", "target"] | None = None
     music_id: str = Field(default="auto", pattern=r"^(auto|none|[0-9a-f]{64})$")

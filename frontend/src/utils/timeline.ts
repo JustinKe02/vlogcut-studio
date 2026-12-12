@@ -1,3 +1,4 @@
+import { ease } from './motion'
 import type {
   AdjustmentClip,
   AudioEqPreset,
@@ -721,18 +722,10 @@ export function evaluateClipTransform(clip: TimelineClip, clipLocalTime: number)
     const b = sorted[i + 1]
     if (clipLocalTime >= a.time && clipLocalTime <= b.time) {
       const span = Math.max(0.0001, b.time - a.time)
-      const rawT = (clipLocalTime - a.time) / span
-      const easing = a.easing || 'ease_in_out'
-      let t = rawT
-      if (easing === 'linear') {
-        t = rawT
-      } else if (easing === 'ease_in') {
-        t = rawT * rawT
-      } else if (easing === 'ease_out') {
-        t = 1 - (1 - rawT) * (1 - rawT)
-      } else {
-        t = rawT < 0.5 ? 2 * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 2) / 2
-      }
+      // Subtracting an overlay's start can place an exact frame just below
+      // the next key. Use the same tolerance as the renderer for hold curves.
+      const rawT = b.time - clipLocalTime <= 1e-9 ? 1 : (clipLocalTime - a.time) / span
+      const t = ease(rawT,a.easing,a.bezier)
       return {
         ...base,
         scale: a.scale + (b.scale - a.scale) * t,

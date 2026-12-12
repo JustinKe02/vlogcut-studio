@@ -1,4 +1,4 @@
-export type AspectRatio = '16:9' | '9:16' | '4:3'
+export type AspectRatio = '16:9' | '9:16' | '4:3' | '3:4' | '1:1' | '4:5' | '2.35:1'
 export type AudioMode = 'original' | 'vocals_only' | 'background_only' | 'custom'
 export type FitMode = 'contain' | 'cover' | 'blur_bg'
 export type DeviceType = 'dji_action5_log' | 'phone_log' | 'standard'
@@ -66,7 +66,7 @@ export interface ToneCurvePoint {
 }
 
 export type HdrToneMapMode = 'none' | 'hlg_to_709' | 'pq_to_709'
-export type KeyframeEasing = 'linear' | 'ease_in_out' | 'ease_in' | 'ease_out'
+export type KeyframeEasing = 'linear' | 'ease_in_out' | 'ease_in' | 'ease_out' | 'hold' | 'bezier'
 
 export type RelightMode = 'portrait' | 'backlight' | 'studio'
 
@@ -224,6 +224,7 @@ export interface ClipKeyframe {
   rotation: number
   opacity: number
   easing?: KeyframeEasing
+  bezier?: [number,number,number,number] | null
 }
 
 export interface TtsVoice {
@@ -237,7 +238,7 @@ export interface CropSettings {
   bottom: number
   left: number
   right: number
-  ratio: 'free' | '16:9' | '9:16' | '4:3' | '3:4' | '1:1' | '2.35:1'
+  ratio: 'free' | AspectRatio
 }
 
 export type ClipAnimInType =
@@ -1194,7 +1195,7 @@ export interface EditPlan {
     action_lut?: boolean
     auto_subtitles?: boolean
     refine_moments?: boolean
-    target_aspect?: 'auto' | '16:9' | '9:16'
+    target_aspect?: 'auto' | AspectRatio
     analysis_count?: number
     deep_count?: number
   }
@@ -1417,7 +1418,7 @@ export interface GenerateEditPlanRequest {
   auto_subtitles?: boolean
   story_mode?: boolean
   story_brief?: string
-  target_aspect?: 'auto' | '16:9' | '9:16'
+  target_aspect?: 'auto' | AspectRatio
   avoid_sensitive?: boolean
   refine_moments?: boolean
   vlog_mode?: VlogMode

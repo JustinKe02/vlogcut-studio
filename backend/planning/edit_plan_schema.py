@@ -16,6 +16,7 @@ from inspection_schemas import (
     SceneSegment,
 )
 from models import MediaAsset, ProjectState
+from services.export_settings import ASPECTS
 
 __all__ = [
     "EditPlan",
@@ -88,7 +89,7 @@ def validate_edit_plan(
         if not isinstance(evidence, dict):
             return ["[ERROR] 缺少镜头依据，请重新生成故事粗剪。"]
         aspect = plan.project_settings.get("target_aspect")
-        if aspect not in ("auto", "16:9", "9:16"):
+        if aspect not in ("auto", *ASPECTS):
             issues.append("[ERROR] 故事粗剪画幅无效。")
     assets_by_id: Dict[str, MediaAsset] = {a.id: a for a in (project.assets or [])}
 

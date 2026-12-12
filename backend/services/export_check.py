@@ -68,8 +68,24 @@ def available_path(path: Path) -> Path:
     return result
 
 
+def batch_targets(project: ProjectState, options: ExportMp4Request, sequence_ids=None):
+    """Resolve the same output labels, order and filenames for preflight and rendering."""
+    names = {seq.id: seq.name for seq in project.sequences}
+    names[project.active_sequence_id] = project.active_sequence_name or project.name
+    for sid in dict.fromkeys(sequence_ids or names):
+        if sid not in names:
+            raise ValueError(f"找不到指定时间线 {sid}")
+        prefix = options.filename or project.name
+        stem = re.sub(r"\.(mp4|mov|mxf|mp3|wav|flac|m4a|gif)$", "", prefix, flags=re.I)
+        yield sid, names[sid], options.model_copy(update={
+            "sequence_id": sid, "filename": f"{stem}_{names[sid]}",
+        })
+
+
 def inspect_export(project: ProjectState, req: ExportMp4Request) -> dict:
-    p = render_tracks(project.for_sequence(req.sequence_id))
+    # Only the resolved timeline is needed by the renderer. Avoid copying all
+    # other versions for every row of a multi-version preflight.
+    p = render_tracks(project.for_sequence(req.sequence_id).model_copy(update={"sequences": []}))
     errors, warnings = [], []
     target = output_path(p, req)
     free = None

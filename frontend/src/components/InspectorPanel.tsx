@@ -1,3 +1,4 @@
+import { aspectNumber, canvasRatios, canvasLabels } from '../utils/canvasAspect'
 import { starterPen } from './PenMask'
 import { BeatTools } from './BeatTools'
 import { ensureTimelineSaved } from '../store/editorStore'
@@ -45,7 +46,6 @@ import type {
   FilterPreset,
   FitMode,
   HdrToneMapMode,
-  KeyframeEasing,
   MaskType,
   RelightMode,
   TextFontPreset,
@@ -131,7 +131,10 @@ function neutralColor(): ColorSettings {
   }
 }
 
-function InspectorSection({ title, action, expanded = false, remember, children }: {
+const MotionGraph = React.lazy(()=>import('./MotionGraph').then(m=>({default:m.MotionGraph})))
+
+function InspectorSection({ title, action, expanded = false, remember, jump, children }: {
+  jump?: object | null
   title: string
   action?: React.ReactNode
   expanded?: boolean
@@ -148,8 +151,18 @@ function InspectorSection({ title, action, expanded = false, remember, children 
     return expanded
   })
   const panelId = React.useId()
+  const section = React.useRef<HTMLElement>(null)
+  React.useLayoutEffect(()=>{
+    if (!jump) return
+    setOpen(true)
+    const handle=requestAnimationFrame(()=>{
+      section.current?.scrollIntoView({block:'start'})
+      if (useEditorStore.getState().inspectorFocus===jump) useEditorStore.setState({inspectorFocus:null})
+    })
+    return ()=>cancelAnimationFrame(handle)
+  },[jump])
   return (
-    <section className="inspector-section">
+    <section className="inspector-section" ref={section}>
       <div className="inspector-section-heading">
         <button className="inspector-disclosure" aria-expanded={open} aria-controls={panelId} onClick={() => {
           if (remember) {
@@ -293,12 +306,10 @@ export const InspectorPanel: React.FC = () => {
     updateClipAnimation,
     toggleClipOverlayAudio,
     addKeyframeAtPlayhead,
-    updateClipKeyframe,
     applySlowZoomKeyframes,
     applyPhotoKenBurns,
     updateImageClipDuration,
     openCropModal,
-    deleteKeyframe,
     clearKeyframes,
     applyColorToSameDevice,
     updateClipSpeed,
@@ -318,6 +329,8 @@ export const InspectorPanel: React.FC = () => {
   const [activeHslColor, setActiveHslColor] = useState<string>('orange')
   const [stabStrength, setStabStrength] = useState<'mild' | 'medium' | 'strong'>('medium')
   const [speedTab, setSpeedTab] = useState<'normal' | 'curve'>('normal')
+  const inspectFocus=useEditorStore(s=>s.inspectorFocus)
+  React.useLayoutEffect(()=>{ if (inspectFocus?.section==='speed') setSpeedTab('curve') },[inspectFocus])
   const [mattingMode, setMattingMode] = useState<'transparent' | 'bokeh' | 'green_screen'>('transparent')
   const [bokehBlur, setBokehBlur] = useState<number>(24)
   const [refClipId, setRefClipId] = useState<string>('')
@@ -1138,7 +1151,8 @@ export const InspectorPanel: React.FC = () => {
                   <div className={isBgm ? 'grid grid-cols-2 gap-1.5' : 'grid grid-cols-1 gap-1.5'}>
                     <button
                       onClick={() => {
-                        const local = Math.max(0, Math.min(effDur, playhead - item.timeline_start))
+                        const elapsed = Math.max(0,playhead-item.timeline_start)
+                        const local = isBgm && selectedBgm!.loop && effDur>0 ? elapsed%effDur : Math.min(effDur,elapsed)
                         if (isBgm) addBgmVolumeKeyframe(selectedBgm!.id, local, selectedBgm!.volume)
                         else addVoiceoverVolumeKeyframe(selectedVo!.id, local, selectedVo!.volume)
                       }}
@@ -1243,11 +1257,10 @@ export const InspectorPanel: React.FC = () => {
               </label>
               <div className="inspector-form-row">
                 <span>画布比例</span>
-                <div className="inspector-choice">
-                  {(['16:9', '9:16', '4:3'] as const).map(r => (
-                    <button key={r} onClick={() => setAspectRatio(r)} aria-pressed={project.aspect_ratio === r}>{r}</button>
-                  ))}
-                </div>
+                <select aria-label="工程画布比例" value={project.aspect_ratio}
+                  onChange={e=>setAspectRatio(e.target.value as typeof project.aspect_ratio)}>
+                  {canvasRatios.map(r=><option key={r} value={r}>{r} {canvasLabels[r]}</option>)}
+                </select>
               </div>
               <div className="inspector-form-row">
                 <span>帧率</span>
@@ -1895,15 +1908,7 @@ export const InspectorPanel: React.FC = () => {
                   return
                 }
                 const srcRatio = asset.width > 0 && asset.height > 0 ? asset.width / asset.height : 4 / 3
-                const map: Record<Exclude<CropSettings['ratio'], 'free'>, number> = {
-                  '16:9': 16 / 9,
-                  '9:16': 9 / 16,
-                  '4:3': 4 / 3,
-                  '3:4': 3 / 4,
-                  '1:1': 1,
-                  '2.35:1': 2.35,
-                }
-                const tgt = map[ratio]
+                const tgt = aspectNumber(ratio)
                 if (srcRatio > tgt) {
                   const keepW = tgt / srcRatio
                   const side = Math.round(Math.min(0.45, Math.max(0, (1 - keepW) / 2)) * 10000) / 10000
@@ -1943,7 +1948,9 @@ export const InspectorPanel: React.FC = () => {
                           { id: '16:9', label: '16:9 横屏' },
                           { id: '9:16', label: '9:16 竖屏' },
                           { id: '4:3', label: '4:3 相机' },
-                          { id: '3:4', label: '3:4 小红书' },
+                          { id: '3:4', label: '3:4 竖图' },
+                          { id: '4:5', label: '4:5 竖图' },
+                          { id: '2.35:1', label: '2.35:1 宽银幕' },
                           { id: '1:1', label: '1:1 正方' },
                           { id: 'free', label: '还原原图' },
                         ] as const
@@ -2139,7 +2146,7 @@ export const InspectorPanel: React.FC = () => {
               </div>
             </InspectorSection>
 
-            <InspectorSection title={`关键帧动画 (${clip.keyframes?.length || 0})`} expanded action={
+            <InspectorSection jump={inspectFocus?.section==='motion' ? inspectFocus:null} title={`关键帧动画 (${clip.keyframes?.length || 0})`} expanded action={
               !!clip.keyframes?.length && <button onClick={() => clearKeyframes(clip.id)}>清空</button>
             }>
               <div className="grid grid-cols-2 gap-1.5">
@@ -2158,40 +2165,13 @@ export const InspectorPanel: React.FC = () => {
                   缓慢推进
                 </button>
               </div>
-              {(clip.keyframes?.length || 0) > 0 && (
-                <div className="space-y-1 pt-1">
-                  {clip.keyframes!.map((kf) => (
-                    <div key={kf.id} className="flex items-center justify-between gap-1 bg-[#121318] border border-[#30353f] rounded px-1.5 py-0.5 text-[10px]">
-                      <button
-                        onClick={() => setPlayhead(clip.timeline_start + kf.time)}
-                        className="font-mono text-zinc-200 hover:underline truncate"
-                      >
-                        ◆ {kf.time.toFixed(1)}s ({Math.round(kf.scale * 100)}%)
-                      </button>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <select
-                          value={kf.easing || 'linear'}
-                          onChange={(e) =>
-                            updateClipKeyframe(clip.id, kf.id, { easing: e.target.value as KeyframeEasing })
-                          }
-                          title="关键帧缓动曲线"
-                          className="bg-[#1A1D26] border border-[#2F3545] rounded px-1 py-0.2 text-[9px] text-zinc-200 outline-none"
-                        >
-                          <option value="linear">线性</option>
-                          <option value="ease_in_out">缓入缓出</option>
-                          <option value="ease_in">缓入</option>
-                          <option value="ease_out">缓出</option>
-                        </select>
-                        <button onClick={() => deleteKeyframe(clip.id, kf.id)} className="text-zinc-500 hover:text-red-400">×</button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
+              <React.Suspense fallback={<p className="inspector-note">加载关键帧曲线…</p>}>
+                <MotionGraph key={clip.id} clip={clip} fps={project.fps} playhead={playhead}/>
+              </React.Suspense>
             </InspectorSection>
 
             {/* Speed: Normal & Visual Curve Speed Editor + Optical Flow */}
-            <InspectorSection title="变速" expanded action={
+            <InspectorSection jump={inspectFocus?.section==='speed' ? inspectFocus:null} title="变速" expanded action={
               <span className="inspector-note">{clipHasSpeedCurve(clip) ? '曲线生效' : `${clip.speed.toFixed(2)}×`}</span>
             }>
               <div className="inspector-choice">
@@ -2543,15 +2523,7 @@ export const InspectorPanel: React.FC = () => {
                     return
                   }
                   const srcRatio = asset && asset.height > 0 ? asset.width / asset.height : 16 / 9
-                  const tgtMap: Record<Exclude<CropSettings['ratio'], 'free'>, number> = {
-                    '16:9': 16 / 9,
-                    '9:16': 9 / 16,
-                    '4:3': 4 / 3,
-                    '3:4': 3 / 4,
-                    '1:1': 1,
-                    '2.35:1': 2.35,
-                  }
-                  const tgt = tgtMap[ratio]
+                  const tgt = aspectNumber(ratio)
                   if (srcRatio > tgt) {
                     const keepW = tgt / srcRatio
                     const side = Math.min(0.45, Math.max(0, (1 - keepW) / 2))
@@ -2582,7 +2554,7 @@ export const InspectorPanel: React.FC = () => {
                       </div>
                     </div>
                     <div className="grid grid-cols-4 gap-1">
-                      {(['free', '16:9', '9:16', '4:3', '3:4', '1:1', '2.35:1'] as const).map((r) => (
+                      {(['free', ...canvasRatios] as const).map((r) => (
                         <button
                           key={r}
                           onClick={() => applyCropPreset(r)}

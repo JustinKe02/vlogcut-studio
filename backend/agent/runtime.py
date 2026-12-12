@@ -23,6 +23,7 @@ from inspection_schemas import (
 )
 from planning.timeline_planner import generate_edit_plan
 from services.storage import load_project
+from services.export_settings import ASPECTS
 
 # ---------------- Bilingual Synonym & Quality Maps ---------------- #
 _TOPIC_SYNONYMS: Dict[str, List[str]] = {
@@ -165,7 +166,10 @@ def _story_options(instruction: str) -> dict:
         lines.append(match[0])
         return f"\x00{len(lines)-1}\x00"
     instruction = _QUOTED.sub(protect, instruction)
-    aspect = ("9:16" if re.search(r"竖(?:屏|版|向)|9[:：]16", instruction) else
+    explicit = re.search(r"(?<![\d.:：])(" + "|".join(map(re.escape,ASPECTS)) + r")(?![\d:：])",
+                         instruction.replace("：",":"))
+    aspect = (explicit[1] if explicit else "1:1" if "正方形" in instruction else
+              "9:16" if re.search(r"竖(?:屏|版|向)|9[:：]16", instruction) else
               "16:9" if re.search(r"横(?:屏|版|向)|16[:：]9", instruction) else "auto")
     refine = bool(re.search(r"精定位|精选瞬间|捕捉瞬间|短事件", instruction))
     story = bool(re.search(r"故事|导剪|主题|分镜", instruction))

@@ -1,3 +1,4 @@
+import { aspectNumber } from '../utils/canvasAspect'
 import { ViewMenu, MonitorViewport } from './MonitorView'
 import { snapPosition } from '../utils/monitorView'
 import { EffectBox } from './EffectRegionEditor'
@@ -1251,7 +1252,7 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
     (Object.values(trackSolo).some(Boolean) && !trackSolo.V1_AUDIO))
   const transitionVisual = useMemo(() => transitionFrame(
     activeClip?.transition_in?.type, transition?.progress, Boolean(transition?.outgoing),
-    project?.aspect_ratio === '9:16' ? 9/16 : project?.aspect_ratio === '4:3' ? 4/3 : 16/9,
+    aspectNumber(project?.aspect_ratio),
   ), [transition, activeClip, project?.aspect_ratio])
   const pixelSize = transitionVisual.pixelSize
 
@@ -2017,75 +2018,52 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
     setSplitPos((e.clientX - rect.left) / Math.max(1, rect.width))
   }
 
-  const startCanvasMove = (e: React.MouseEvent, clip = interactiveClip) => {
-    if (!clip || e.button !== 0 || trackLocks[clip.track] || draggingSplit || splitCompare ||
-      !project?.clips.some((c) => c.id === clip.id)) return
+  const transformAtPreviewTime = (clip: TimelineClip) =>
+    evaluateClipTransform(clip, Math.max(0, effectiveTime - clip.timeline_start))
+
+  const beginCanvasDrag = (e: React.MouseEvent, clip: TimelineClip) => {
+    // Capture the visible pose once, before the first move writes a keyframe.
+    const pose = transformAtPreviewTime(clip)
     e.stopPropagation()
     setIsPlaying(false)
     selectClip(clip.id)
-    setCanvasDrag({
+    return {
       clipId: clip.id,
       track: clip.track,
-      mode: 'move',
       startX: e.clientX,
       startY: e.clientY,
-      origPosX: clip.transform.pos_x,
-      origPosY: clip.transform.pos_y,
-      origScale: clip.transform.scale,
-      origRotation: clip.transform.rotation || 0,
-    })
+      origPosX: pose.pos_x,
+      origPosY: pose.pos_y,
+      origScale: pose.scale,
+      origRotation: pose.rotation,
+    }
+  }
+
+  const startCanvasMove = (e: React.MouseEvent, clip = interactiveClip) => {
+    if (!clip || e.button !== 0 || trackLocks[clip.track] || draggingSplit || splitCompare ||
+      !project?.clips.some((c) => c.id === clip.id)) return
+    setCanvasDrag({ ...beginCanvasDrag(e, clip), mode: 'move' })
   }
 
   const startCanvasScale = (e: React.MouseEvent, clip = interactiveClip, scaleDirection = 1) => {
     if (!clip || e.button !== 0 || !canEditClip) return
-    e.stopPropagation()
-    setIsPlaying(false)
-    selectClip(clip.id)
-    setCanvasDrag({
-      clipId: clip.id,
-      track: clip.track,
-      scaleDirection,
-      mode: 'scale',
-      startX: e.clientX,
-      startY: e.clientY,
-      origPosX: clip.transform.pos_x,
-      origPosY: clip.transform.pos_y,
-      origScale: clip.transform.scale,
-      origRotation: clip.transform.rotation || 0,
-    })
+    setCanvasDrag({ ...beginCanvasDrag(e, clip), mode: 'scale', scaleDirection })
   }
 
   const startCanvasRotate = (e: React.MouseEvent, clip = interactiveClip) => {
     if (!clip || !stageRef.current || e.button !== 0 || !canEditClip) return
-    e.stopPropagation()
-    setIsPlaying(false)
-    selectClip(clip.id)
     const rect = stageRef.current.getBoundingClientRect()
     const cx = rect.left + rect.width / 2
     const cy = rect.top + rect.height / 2
     const startAngle = (Math.atan2(e.clientY - cy, e.clientX - cx) * 180) / Math.PI
     setCanvasDrag({
-      clipId: clip.id,
-      track: clip.track,
+      ...beginCanvasDrag(e, clip),
       mode: 'rotate',
-      startX: e.clientX,
-      startY: e.clientY,
-      origPosX: clip.transform.pos_x,
-      origPosY: clip.transform.pos_y,
-      origScale: clip.transform.scale,
-      origRotation: clip.transform.rotation || 0,
       centerX: cx,
       centerY: cy,
       startAngle,
     })
   }
-
-  const aspectCls =
-    project?.aspect_ratio === '9:16'
-      ? 'aspect-[9/16] h-full max-h-full'
-      : project?.aspect_ratio === '4:3'
-        ? 'aspect-[4/3] max-h-full max-w-full'
-        : 'aspect-video w-full max-w-full max-h-full'
 
   const focusedClipForBadges = interactiveClip ?? activeClip
   const audioModeBadge =
@@ -2147,12 +2125,14 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
   const v1Rot = v1Eff?.rotation ?? 0
   const v1Op = (v1Eff?.opacity ?? 1) * v1Anim.opacity
 
+  const interactivePose = interactiveClip === activeClip ? v1Eff
+    : interactiveClip ? transformAtPreviewTime(interactiveClip) : null
   const isTransformModified =
-    interactiveClip &&
-    (Math.abs(interactiveClip.transform.pos_x) > 0.01 ||
-      Math.abs(interactiveClip.transform.pos_y) > 0.01 ||
-      Math.abs(interactiveClip.transform.rotation || 0) > 0.5 ||
-      Math.abs(interactiveClip.transform.scale - 1) > 0.02)
+    interactivePose &&
+    (Math.abs(interactivePose.pos_x) > 0.01 ||
+      Math.abs(interactivePose.pos_y) > 0.01 ||
+      Math.abs(interactivePose.rotation) > 0.5 ||
+      Math.abs(interactivePose.scale - 1) > 0.02)
 
   return (
     <section
@@ -2320,8 +2300,8 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
               })
             }
           }}
-          className={`vc-picture relative bg-black overflow-hidden flex items-center justify-center ${aspectCls}`}
-          style={{'--frame-aspect':project?.aspect_ratio === '9:16' ? 9/16 : project?.aspect_ratio === '4:3' ? 4/3 : 16/9} as React.CSSProperties}
+          className="vc-picture relative bg-black overflow-hidden flex items-center justify-center"
+          style={{'--frame-aspect':aspectNumber(project?.aspect_ratio)} as React.CSSProperties}
         >
           {/* Off-screen V1 Media Elements */}
           <video
@@ -2572,9 +2552,9 @@ export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
                 <div className="w-6 h-6 rounded-full bg-[#111318]/90 border-2 border-[#5ce5cb] text-[#5ce5cb] flex items-center justify-center text-[11px] font-bold shadow-lg group-hover:scale-110 transition">
                   ↻
                 </div>
-                {canvasDrag?.mode === 'rotate' && (
+                {canvasDrag?.mode === 'rotate' && interactivePose && (
                   <span className="mt-1 px-1.5 py-0.5 rounded bg-black/85 border border-[#5ce5cb]/60 text-[10px] font-mono text-[#5ce5cb]">
-                    {(interactiveClip.transform.rotation || 0).toFixed(1)}°
+                    {interactivePose.rotation.toFixed(1)}°
                   </span>
                 )}
               </div>

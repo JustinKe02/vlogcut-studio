@@ -36,6 +36,7 @@ from services.color_lut_baker import bake_color_settings_to_cube, needs_baked_co
 from services.media import _run_cmd, check_nvenc_support, convert_voiceover_to_wav, ff_filter_path
 from services.presets import load_user_presets, save_user_presets
 from services.storage import project_dir
+from services.transcriber import WHISPER_REPOS, cached_whisper_path
 from services.vram_manager import acquire_vram_slot, register_vram_model
 
 TTS_MODELS_DIR = MODELS_DIR / "tts"
@@ -455,18 +456,29 @@ def _has_real_weights(root: Path, exts: Tuple[str, ...] = (".bin", ".safetensors
     return found_weight, round(total_b / (1024 * 1024), 1)
 
 
-def get_offline_models_status() -> Dict[str, object]:
+def get_offline_models_status(*, speech_only: bool = False) -> Dict[str, object]:
     """Report real weight-verified local AI model readiness & sizes for the Offline Model Hub."""
     fw_dir = MODELS_DIR / "faster_whisper"
     hf_hub = MODELS_DIR / "huggingface" / "hub"
     mat_dir = MODELS_DIR / "matting"
     sep_dir = MODELS_DIR / "audio_separator"
 
-    w_small_ok, w_small_mb = _has_real_weights(fw_dir / "models--Systran--faster-whisper-small")
-    w_med_ok, w_med_mb = _has_real_weights(fw_dir / "models--Systran--faster-whisper-medium")
-    w_large_ok, w_large_mb = _has_real_weights(fw_dir / "models--mobiuslabsgmbh--faster-whisper-large-v3-turbo")
-    if not w_large_ok:
-        w_large_ok, w_large_mb = _has_real_weights(fw_dir / "models--deepdml--faster-whisper-large-v3-turbo-ct2")
+    def whisper_status(size: str) -> Tuple[bool, float]:
+        snapshot = cached_whisper_path(size, fw_dir)
+        return _has_real_weights(snapshot) if snapshot else (False, 0.0)
+
+    w_small_ok, w_small_mb = whisper_status("small")
+    w_med_ok, w_med_mb = whisper_status("medium")
+    w_large_ok, w_large_mb = whisper_status("large-v3-turbo")
+    speech = {
+        "whisper_cached": w_small_ok or w_med_ok or w_large_ok,
+        "whisper_small_cached": w_small_ok,
+        "whisper_medium_cached": w_med_ok,
+        "whisper_large_cached": w_large_ok,
+    }
+    # Clip recognition doesn't need to scan unrelated models or enumerate Windows voices.
+    if speech_only:
+        return speech
 
     demucs_ok, demucs_mb = _has_real_weights(hf_hub / "models--adefossez--HTDemucs")
     bsr_path = sep_dir / "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
@@ -498,10 +510,7 @@ def get_offline_models_status() -> Dict[str, object]:
     ]
 
     return {
-        "whisper_cached": w_small_ok or w_med_ok or w_large_ok,
-        "whisper_small_cached": w_small_ok,
-        "whisper_medium_cached": w_med_ok,
-        "whisper_large_cached": w_large_ok,
+        **speech,
         "demucs_cached": demucs_ok,
         "bs_roformer_cached": bsr_ok,
         "rvm_matting_cached": rvm_ok,
@@ -601,12 +610,9 @@ def delete_offline_model(model_key: str) -> Dict[str, object]:
     fw_dir = MODELS_DIR / "faster_whisper"
     hf_hub = MODELS_DIR / "huggingface" / "hub"
     targets: Dict[str, List[Path]] = {
-        "whisper_small": [fw_dir / "models--Systran--faster-whisper-small"],
-        "whisper_medium": [fw_dir / "models--Systran--faster-whisper-medium"],
-        "whisper_large": [
-            fw_dir / "models--mobiuslabsgmbh--faster-whisper-large-v3-turbo",
-            fw_dir / "models--deepdml--faster-whisper-large-v3-turbo-ct2",
-        ],
+        "whisper_small": [fw_dir / name for name in WHISPER_REPOS["small"]],
+        "whisper_medium": [fw_dir / name for name in WHISPER_REPOS["medium"]],
+        "whisper_large": [fw_dir / name for name in WHISPER_REPOS["large-v3-turbo"]],
         "demucs": [hf_hub / "models--adefossez--HTDemucs"],
         "bs_roformer": [MODELS_DIR / "audio_separator" / "model_bs_roformer_ep_317_sdr_12.9755.ckpt"],
         "rvm_matting": [MODELS_DIR / "matting"],

@@ -1,3 +1,4 @@
+import { aspectNumber, canvasLabels, canvasRatios } from '../utils/canvasAspect'
 import React, { useEffect, useRef, useState } from 'react'
 import {
   Activity, AlertCircle, Check, Clapperboard, Download, Film, FolderOpen, HardDrive,
@@ -30,14 +31,22 @@ export const TopBar: React.FC = () => {
   const setWorkspaceMode = useInspectionStore((s) => s.setWorkspaceMode)
 
   const [showTasks, setShowTasks] = useState(false)
-  const runningTasks = tasks.filter((t) => t.status === 'running' || t.status === 'queued')
-  const latestTask = runningTasks[0] || tasks[0]
+  const running = tasks.filter(t => t.status === 'running')
+  const queued = tasks.filter(t => t.status === 'queued')
+  const current = running[0]
+  const taskHint = [
+    current && current.title + ' ' + Math.round(current.progress) + '%',
+    queued.length > 0 && queued.length + ' 项排队中',
+  ].filter(Boolean).join(' · ')
+  const visibleTasks = showTasks ? [
+    ...running, ...queued,
+    ...tasks.filter(t => t.status !== 'running' && t.status !== 'queued').slice(0, 10),
+  ] : []
 
-  const ratios: Array<{ id: AspectRatio; label: string; icon: React.ReactNode }> = [
-    { id: '16:9', label: '16:9 横屏', icon: <Monitor className="w-3.5 h-3.5 shrink-0" /> },
-    { id: '9:16', label: '9:16 竖屏', icon: <Smartphone className="w-3.5 h-3.5 shrink-0" /> },
-    { id: '4:3', label: '4:3', icon: <Square className="w-3.5 h-3.5 shrink-0" /> },
-  ]
+  const ratios = canvasRatios.map(id=>{
+    const icon = aspectNumber(id)>1 ? Monitor : aspectNumber(id)<1 ? Smartphone : Square
+    return {id,label:id+' '+canvasLabels[id],icon:React.createElement(icon,{size:14})}
+  })
 
   const panelRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -109,8 +118,8 @@ export const TopBar: React.FC = () => {
         <WorkspaceMenu inspecting={workspaceMode==='inspect'}/>
         <div className="relative" ref={panelRef}>
           <button className="vc-btn" onClick={()=>setShowTasks(!showTasks)} aria-expanded={showTasks} aria-label="后台任务"
-            title={runningTasks.length ? latestTask.title+' '+Math.round(latestTask.progress)+'%' : '后台任务 ('+tasks.length+')'}>
-            {runningTasks.length>0 ? <><Loader2 size={16} className="animate-spin"/><span>{Math.round(latestTask.progress)}%</span></> :
+            title={taskHint || '后台任务 ('+tasks.length+')'}>
+            {taskHint ? <><Loader2 size={16} className="animate-spin"/><span>{current ? Math.round(current.progress)+'%' : '排队'}</span></> :
              <Activity size={17}/>}
           </button>
         {showTasks && (
@@ -128,10 +137,10 @@ export const TopBar: React.FC = () => {
               <div className="py-6 text-center text-xs text-zinc-500">暂无后台任务</div>
             ) : (
               <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
-                {tasks.slice(0, 10).map((t) => (
+                {visibleTasks.map((t) => (
                   <div key={t.id} className="bg-[#131418] rounded-md p-2 border border-[#24272F]">
-                    <div className="flex items-center justify-between text-[11px] mb-1">
-                      <span className="font-medium text-zinc-200 truncate pr-2">{t.title}</span>
+                    <div className="flex items-start justify-between text-[11px] mb-1">
+                      <span className="font-medium text-zinc-200 min-w-0 [overflow-wrap:anywhere] pr-2">{t.title}</span>
                       <div className="flex items-center gap-1.5 shrink-0">
                         {(t.status === 'running' || t.status === 'queued') && (
                           <button
@@ -157,7 +166,7 @@ export const TopBar: React.FC = () => {
                               ? 'text-emerald-400'
                               : t.status === 'error'
                                 ? 'text-red-400'
-                                : t.status === 'cancelled'
+                                : t.status === 'cancelled' || t.status === 'queued'
                                   ? 'text-amber-400'
                                   : 'text-[#00D4DA]'
                           }
@@ -168,11 +177,11 @@ export const TopBar: React.FC = () => {
                               ? '失败'
                               : t.status === 'cancelled'
                                 ? '已取消'
-                                : `${Math.round(t.progress)}%`}
+                                : t.status === 'queued' ? '排队中' : `${Math.round(t.progress)}%`}
                         </span>
                       </div>
                     </div>
-                    <div className="h-1 bg-[#252830] rounded-full overflow-hidden">
+                    {t.status !== 'queued' && <div className="h-1 bg-[#252830] rounded-full overflow-hidden">
                       <div
                         className={`h-full transition-all ${
                           t.status === 'error'
@@ -181,11 +190,11 @@ export const TopBar: React.FC = () => {
                               ? 'bg-emerald-400'
                               : 'bg-[#00D4DA]'
                         }`}
-                        style={{ width: `${Math.max(4, t.progress)}%` }}
+                        style={{ width: `${t.progress}%` }}
                       />
-                    </div>
+                    </div>}
                     {t.message && (
-                      <div className="text-[10px] text-zinc-400 mt-1 truncate" title={t.message}>
+                      <div className="text-[10px] text-zinc-400 mt-1 [overflow-wrap:anywhere]">
                         {t.message}
                       </div>
                     )}

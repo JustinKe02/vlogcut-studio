@@ -1,3 +1,4 @@
+import { aspectNumber, canvasRatios } from '../../utils/canvasAspect'
 import { useEffect, useMemo, useState } from 'react'
 import { api } from '../../api/client'
 import type { MusicItem } from '../../types'
@@ -140,7 +141,7 @@ export function RoughCutPlanner({ project, auditioning, stopAudition }: Props) {
             <>多帧描述有助于匹配主题。<button className="rc-link"
               onClick={() => useInspectionStore.getState().setActiveInspectTab('browser')}>去镜头浏览做深度看片</button></>}</p>}
         {form.story_mode && form.target_aspect !== 'auto' &&
-          <p>仅选{form.target_aspect === '9:16' ? '竖' : '横'}拍素材，居中裁切填满 {form.target_aspect} 新序列，边缘可能被裁掉。</p>}
+          <p>{form.target_aspect==='1:1'?'可使用横拍和竖拍素材':'仅选'+(aspectNumber(form.target_aspect)<1?'竖':'横')+'拍素材'}，居中裁切填满 {form.target_aspect} 新序列，边缘可能被裁掉。</p>}
       </div>
       <div className="rc-options">
         <label>叙事模式
@@ -161,8 +162,7 @@ export function RoughCutPlanner({ project, auditioning, stopAudition }: Props) {
           <select value={form.target_aspect} onChange={e =>
             patch({ target_aspect: e.target.value as GenerateEditPlanRequest['target_aspect'] })}>
             <option value="auto">不限方向</option>
-            <option value="16:9">横版 16:9</option>
-            <option value="9:16">竖版 9:16</option>
+            {canvasRatios.map(r=><option key={r} value={r}>{r==='1:1'?'方形':aspectNumber(r)<1?'竖版':'横版'} {r}</option>)}
           </select>
         </label>}
         <label className="rc-sequence">新序列名称

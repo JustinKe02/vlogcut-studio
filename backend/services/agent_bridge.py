@@ -55,6 +55,7 @@ RATIO_MAP: Dict[str, float] = {
     "9:16": 9.0 / 16.0,
     "4:3": 4.0 / 3.0,
     "3:4": 3.0 / 4.0,
+    "4:5": 4.0 / 5.0,
     "1:1": 1.0,
     "2.35:1": 2.35,
 }
@@ -482,8 +483,8 @@ AGENT_ACTION_CATALOG: List[Dict[str, Any]] = [
     },
     {
         "action": "set_project_settings",
-        "desc": "修改工程名、画幅比例 (16:9 / 9:16 / 4:3) 或帧率",
-        "params": {"name": "可选", "aspect_ratio": "'16:9'|'9:16'|'4:3'", "fps": "24|30|60"},
+        "desc": "修改工程名、画幅比例或帧率",
+        "params": {"name": "可选", "aspect_ratio": "|".join(RATIO_MAP), "fps": "24|25|29.97|30|50|59.94|60|120"},
     },
     {
         "action": "run_transcribe",
@@ -592,7 +593,7 @@ def _agent_audio_worker(original: ProjectState, ids: List[str], action: str, opt
         if action == "run_transcribe":
             subs = transcribe_asset(
                 asset,
-                model_size=str(options.get("model_size") or "medium"),
+                model_size=str(options.get("model_size") or "auto"),
                 language=str(options.get("language") or "zh"),
                 progress_cb=progress,
             )
@@ -664,14 +665,14 @@ def execute_agent_request(req: AgentExecuteRequest) -> Dict[str, Any]:
         if act == "set_project_settings":
             if "name" in p and p["name"]:
                 project.name = str(p["name"]).strip()
-            if "aspect_ratio" in p and p["aspect_ratio"] in ("16:9", "9:16", "4:3"):
+            if "aspect_ratio" in p and p["aspect_ratio"] in RATIO_MAP:
                 project.aspect_ratio = p["aspect_ratio"]  # type: ignore[assignment]
             if "fps" in p and p["fps"]:
                 project.fps = float(p["fps"])
             if "normalize_loudness" in p:
                 project.normalize_loudness = bool(p["normalize_loudness"])
             project_mutated = True
-            summaries.append(f"更新工程设置 ({project.aspect_ratio} / {int(project.fps)}fps)")
+            summaries.append(f"更新工程设置 ({project.aspect_ratio} / {round(project.fps,2):g} fps)")
             results.append({"action": act, "ok": True, "aspect_ratio": project.aspect_ratio, "fps": project.fps})
             continue
 

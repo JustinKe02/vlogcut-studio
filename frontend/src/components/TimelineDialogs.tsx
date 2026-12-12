@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { X } from 'lucide-react'
-import type { ProjectState, TimelineClip } from '../types'
+import { ChevronDown, X } from 'lucide-react'
+import type { AspectRatio, FitMode, ProjectState, TimelineClip } from '../types'
+import { aspectNumber, canvasLabels, canvasRatios, canvasSize } from '../utils/canvasAspect'
 import { useEditorStore } from '../store/editorStore'
 import { clipDuration } from '../utils/timeline'
 import { resolveApiUrl } from '../utils/nativeBridge'
@@ -24,6 +25,40 @@ function EditDialog({ title, children, close, save, disabled = false }: {
       </footer>
     </form>
   </dialog>
+}
+
+export function AspectVersions({project}:{project:ProjectState}) {
+  const [open,setOpen] = useState(false)
+  const [chosen,setChosen] = useState<AspectRatio[]>([])
+  const [fit,setFit] = useState<FitMode|'keep'>('keep')
+  const [subs,setSubs] = useState(true)
+  return <>
+    <button className="tl-tab-action" aria-label="另建多个画幅版本" title="另建多个画幅版本" onClick={()=>{
+      setChosen([])
+      setOpen(true)
+    }}><ChevronDown size={14}/></button>
+    {open && <EditDialog title="另建多个画幅版本" close={()=>setOpen(false)} disabled={!chosen.length}
+      save={()=>useEditorStore.getState().createAspectVersions(chosen,fit,subs)}>
+      <p>从「{project.active_sequence_name || '当前时间线'}」复制。原时间线保留，每个版本可单独调整。下方为 1080P 输出尺寸。</p>
+      <div className="tl-aspects">
+        {canvasRatios.map(r=>{
+          const {width,height}=canvasSize(r)
+          const ratio=aspectNumber(r)
+          return <button type="button" key={r} aria-label={'另建 '+r} aria-pressed={chosen.includes(r)}
+            onClick={()=>setChosen(a=>a.includes(r) ? a.filter(x=>x!==r) : [...a,r])}>
+            <i style={{width:Math.min(29,20*ratio),height:Math.min(22,29/ratio)}}/>
+            <span>{r} {canvasLabels[r]}<small>{width}×{height}</small></span>
+          </button>
+        })}
+      </div>
+      <label>主轨画面<select aria-label="新版本画面适配" value={fit} onChange={e=>setFit(e.target.value as typeof fit)}>
+        <option value="keep">沿用片段设置</option><option value="contain">完整显示</option>
+        <option value="cover">居中裁切铺满</option><option value="blur_bg">模糊背景</option>
+      </select></label>
+      <label>按画幅调整默认字幕高度<input type="checkbox" checked={subs} onChange={e=>setSubs(e.target.checked)}/></label>
+      <p>已选 {chosen.length} 个版本。贴纸、画中画和局部特效沿用原位置，请在导出前复查。</p>
+    </EditDialog>}
+  </>
 }
 
 export function EditMarker({ marker, close }: {

@@ -1,4 +1,6 @@
+import { aspectNumber } from '../utils/canvasAspect'
 import { readCaptionFile } from '../utils/captionFiles'
+import { checkSpeechModels, speechClips, speechModels, transcribeAssets, transcribeClips, useTranscription } from '../utils/transcription'
 import { MediaName } from './MediaName'
 import { resolveSubtitleStyle, subtitleTrackStyle } from '../utils/subtitleStyle'
 import { ensureTimelineSaved } from '../store/editorStore'
@@ -118,6 +120,10 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
     playhead,
     isPlaying,
     selectedClipId,
+    selectedClipIds,
+    tasks,
+    cacheModalOpen,
+    setCacheModalOpen,
     trackLocks,
     selectedSubtitleId,
     setLeftTab,
@@ -253,14 +259,24 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
   const [selectedAssetIds, setSelectedAssetIds] = useState<string[]>([])
 
   // Transcript controls + Batch Find & Replace
-  const [whisperModel, setWhisperModel] = useState<'small' | 'medium' | 'large-v3-turbo'>('medium')
-  const [whisperLang, setWhisperLang] = useState<'zh' | 'en' | 'auto'>('zh')
+  const { model, language, minSilence, available, submitting } = useTranscription()
+  const speechVisible = leftTab === 'transcript' && transcriptTool === 'speech' && !cacheModalOpen
+  const selectedSpeechClips = React.useMemo(() => project && speechVisible
+    ? speechClips(project, selectedClipIds.length ? selectedClipIds : selectedClipId ? [selectedClipId] : [])
+    : [], [project, speechVisible, selectedClipIds, selectedClipId])
+  const downloadedModel = tasks.find(t => t.kind === 'ai_model' && t.status === 'done')?.id
+  useEffect(() => {
+    if (speechVisible) void checkSpeechModels().catch(() => useTranscription.setState({ available: null }))
+  }, [speechVisible, downloadedModel])
+  const chosenModel = model === 'auto' ? available?.[0] : model
+  const modelMissing = available && (!chosenModel || !available.includes(chosenModel))
+  const speechTask = tasks.find(t => t.kind === 'transcribe' && t.status === 'running') ??
+    tasks.find(t => t.kind === 'transcribe' && t.status === 'queued')
   const [searchQuery, setSearchQuery] = useState('')
   const [showReplace, setShowReplace] = useState(false)
   const [findTxt, setFindTxt] = useState('')
   const [replaceTxt, setReplaceTxt] = useState('')
   const [silencePad, setSilencePad] = useState(0.15)
-  const [minSilence, setMinSilence] = useState(0.65)
   const [subTab, setSubTab] = useState<'tracks' | 'style' | 'overlay' | 'review' | 'lyrics'>('tracks')
   const mappedSubsAll = React.useMemo(
     () => project && leftTab === 'subtitle' ? mapSubtitlesToTimeline(project) : [],
@@ -429,22 +445,6 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
       showToast(`已启动人声/背景分离（${sepQuality === 'high' ? '高保真 BS-RoFormer' : '极速 Demucs'}）`, 'info')
     } catch (e) {
       showToast(`启动分离失败: ${String(e)}`, 'error')
-    }
-  }
-
-  const handleRunTranscribe = async (assetIds?: string[]) => {
-    const ids = assetIds ?? project.assets.filter((a) => a.has_audio).map((a) => a.id)
-    if (!ids.length) {
-      showToast('请先导入带音轨的视频素材', 'info')
-      return
-    }
-    try {
-      await ensureTimelineSaved(project)
-      const task = await api.transcribe(project.id, ids, whisperModel, whisperLang, minSilence)
-      pushTaskUpdate(task)
-      showToast(`已启动语音转文字（${whisperModel} · ${whisperLang}），如已分离将优先识别纯人声轨`, 'info')
-    } catch (e) {
-      showToast(`启动语音转文字失败: ${String(e)}`, 'error')
     }
   }
 
@@ -716,7 +716,8 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
 
   const filteredSubtitles = speakerReview.rows
 
-  const selectedAsset = project.clips.find(c=>c.id===selectedClipId)?.asset_id
+  const selectedVideo = project.clips.find(c => c.id === selectedClipId)
+  const selectedAsset = selectedVideo?.asset_id
   const protectedAssets = new Set([
     ...project.assets.filter(a=>a.ambient_protected).map(a=>a.id),
     ...project.clips.filter(c=>c.ambient_protected).map(c=>c.asset_id),
@@ -1139,7 +1140,8 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                         分离人声
                       </button>
                       <button
-                        onClick={() => handleRunTranscribe(selectedAssetIds)}
+                        disabled={submitting}
+                        onClick={() => void transcribeAssets(selectedAssetIds)}
                         className="py-0.5 rounded bg-violet-500/20 text-violet-200"
                       >
                         转文字
@@ -1512,36 +1514,58 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
               <div hidden={transcriptTool!=='speech'} className="space-y-2">
               <div className="flex items-center justify-between gap-1">
                 <span className="text-xs font-semibold text-zinc-100">语音识别</span>
-                <div className="flex items-center gap-1 shrink-0">
+                <div className="flex min-w-0 items-center gap-1">
                   <select
-                    value={whisperLang}
-                    onChange={(e) => setWhisperLang(e.target.value as 'zh' | 'en' | 'auto')}
+                    aria-label="语音识别语言" value={language}
+                    onChange={e => useTranscription.setState({ language: e.target.value as typeof language })}
                     className="bg-[#1E2025] border border-[#2E323C] rounded px-1 py-0.5 text-[10px] text-zinc-200 outline-none"
                     title="语音识别语言"
                   >
                     <option value="zh">中文</option>
-                    <option value="en">EN</option>
+                    <option value="en">英语</option>
                     <option value="auto">自动</option>
                   </select>
                   <select
-                    aria-label="识别模型" value={whisperModel}
-                    onChange={(e) => setWhisperModel(e.target.value as 'small' | 'medium' | 'large-v3-turbo')}
+                    aria-label="识别模型" value={model}
+                    onChange={e => useTranscription.setState({ model: e.target.value as typeof model })}
                     className="bg-[#1E2025] border border-[#2E323C] rounded px-1.5 py-0.5 text-[10px] text-zinc-200 outline-none"
                   >
-                    <option value="small">Small</option>
-                    <option value="medium">Medium</option>
-                    <option value="large-v3-turbo">Large-v3</option>
+                    <option value="auto">自动{available?.length ? ' · ' + speechModels[available[0]] : ''}</option>
+                    <option value="small">Small · 快速</option>
+                    <option value="medium">Medium · 精细</option>
+                    <option value="large-v3-turbo">Large-v3 Turbo</option>
                   </select>
                 </div>
               </div>
 
-              <button
-                onClick={() => handleRunTranscribe()}
-                className="w-full py-1.5 rounded-md bg-[#00D4DA] hover:bg-[#22E5EA] text-[#090B0E] font-semibold text-xs flex items-center justify-center gap-1.5 transition"
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>识别台词和停顿</span>
-              </button>
+              {modelMissing && <p className="vc-script-tip">
+                {chosenModel ? speechModels[chosenModel] + ' 未就绪。' : '本机未安装语音模型。'}
+                {available?.length ? '可切换为自动，或' : '请'}
+                <button className="text-[#00D4DA] hover:underline" onClick={() => setCacheModalOpen(true)}>打开模型中心</button>
+              </p>}
+              <div className="flex items-stretch gap-1.5">
+                <button
+                  disabled={submitting || !selectedSpeechClips.length}
+                  onClick={() => void transcribeClips(selectedSpeechClips)}
+                  title={selectedSpeechClips.length ? '只识别剪辑保留的部分，字幕分别对齐每个片段' : '请在时间线上选择一个或多个有声视频片段，可用 Ctrl+A 全选'}
+                  className="flex-1 py-1.5 rounded-md bg-[#00D4DA] hover:bg-[#22E5EA] text-[#090B0E] font-semibold text-xs"
+                >识别所选片段</button>
+                <button
+                  disabled={submitting}
+                  onClick={() => void transcribeAssets()}
+                  title="完整识别工程内所有有声素材的台词和停顿，包括未放入时间线的素材"
+                  className="vc-script-action flex-1"
+                >识别全部素材</button>
+              </div>
+              {selectedClipIds.length > 1 && <p className="vc-script-tip">
+                已选 {selectedClipIds.length} 段视频，可识别 {selectedSpeechClips.length} 段。
+                {selectedSpeechClips.length < selectedClipIds.length && '自动跳过无声、停用和复合片段。'}
+              </p>}
+              {submitting ? <p className="vc-script-tip" role="status">正在检查本地模型并保存工程…</p> :
+                speechTask && <p className="vc-script-tip [overflow-wrap:anywhere]" role="status">
+                  {speechTask.status === 'queued' ? '等待识别' : '识别中 ' + Math.round(speechTask.progress) + '%'}
+                  {speechTask.message && ' · ' + speechTask.message}
+                </p>}
 
               {/* One-Click Silence Cleanup Box (Respects Ambient Protection & Selected Scope!) */}
               <div className="bg-[#1B1D22] border border-[#2A2D35] rounded-md p-2 space-y-1.5">
@@ -1602,7 +1626,7 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                     step={0.05}
                     value={minSilence}
                     aria-label="停顿检测阈值秒数"
-                    onChange={(e) => setMinSilence(parseFloat(e.target.value))}
+                    onChange={e => useTranscription.setState({ minSilence: e.target.valueAsNumber })}
                     className="w-24"
                   />
                   <button
@@ -2434,7 +2458,7 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
               <React.Suspense fallback={<p className="p-2">加载字幕质检…</p>}><SubtitleReview
                 key={project.id + '/' + project.active_sequence_id}
                 subs={mappedSubsAll}
-                portrait={project.aspect_ratio === '9:16'}
+                portrait={aspectNumber(project.aspect_ratio)<1}
                 onJump={sub => {
                   setIsPlaying(false)
                   selectSubtitle(sub.id)

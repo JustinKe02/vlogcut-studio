@@ -14,6 +14,7 @@ from media.inspection_identity import stale_assets
 from models import MediaAsset, ProjectState
 from planning.shot_selector import eligible_shots, resolve_segment_window_us
 from services.export_check import render_tracks
+from services.export_settings import ASPECTS
 from services.storage import compute_transition_overlap
 
 
@@ -22,8 +23,12 @@ def matches_aspect(asset: MediaAsset, aspect: str) -> bool:
         return True
     if min(asset.width, asset.height) <= 0:
         return False
-    return ((aspect == "16:9" and asset.width > asset.height) or
-            (aspect == "9:16" and asset.height > asset.width))
+    ratio = ASPECTS.get(aspect)
+    if ratio is None:
+        return False
+    if ratio == 1:
+        return True
+    return (asset.width > asset.height) if ratio > 1 else (asset.height > asset.width)
 
 
 def evidence_key(seg: SceneSegment, asset: MediaAsset) -> str:
@@ -218,7 +223,7 @@ def choose_story(project: ProjectState, segments: list[SceneSegment], req: Gener
            if sub.asset_id in chosen_assets):
         warnings.append("部分源字幕尚未核对。若替换过素材，请确认台词和时间仍与原片一致。")
     if req.target_aspect != "auto":
-        ratio = 9/16 if req.target_aspect == "9:16" else 16/9
+        ratio = ASPECTS[req.target_aspect]
         if any(abs(assets[s.asset_id].width / assets[s.asset_id].height - ratio) > 0.01 for s in selected):
             warnings.append(f"部分素材将居中裁切以填满 {req.target_aspect}，可在新时间线调整构图。")
     return selected, reasons, settings, warnings

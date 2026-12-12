@@ -82,9 +82,23 @@ def run():
         assert fresh.effect_clips[0].effect_type == "spotlight"
         assert fresh.subtitles[0].secondary_text == "A new day"
         files = list((d/"exports").glob("*.mp4"))
-        assert len(files)==1
+        assert len(files)==3,files
+        assert [s.aspect_ratio for s in fresh.sequences]==['16:9','1:1','4:5']
+        assert fresh.aspect_ratio=='1:1'
+        assert fresh.sequences[2].subtitle_style.pos_y==.78
+        assert fresh.sequences[2].clips[0].transform.fit_mode=='cover'
+        by_size={}
+        for path in files:
+            with av.open(str(path)) as movie:
+                video=movie.streams.video[0]
+                by_size[(video.width,video.height)]=path
+                if video.width==480:
+                    assert sum(1 for _ in movie.decode(video=0))==150
+                    assert movie.streams.audio[0].rate==48000
+        assert set(by_size)=={(1920,1080),(480,480),(480,600)}
+        main_file=by_size[(1920,1080)]
         assert "A new day" in next((d/"exports").glob("*.vtt")).read_text("utf-8-sig")
-        with av.open(str(files[0])) as movie:
+        with av.open(str(main_file)) as movie:
             video = movie.streams.video[0]
             assert (video.width,video.height)==(1920,1080)
             assert movie.streams.audio[0].rate==48000
@@ -96,11 +110,11 @@ def run():
                 count+=1
             assert count==150,count
             assert min(np.mean(abs(a-b)) for a,b in zip(samples,samples[1:]))>15
-        with av.open(str(files[0])) as movie:
+        with av.open(str(main_file)) as movie:
             audio=np.concatenate([f.to_ndarray()[0] for f in movie.decode(audio=0)])
             assert np.std(audio[4*sr:round(4.6*sr)])>.01
         assert not list((d/"exports").glob(".*"))
-        print("PASS production bundle + API + saved draft + reload + 150 decoded frames + looped audio")
+        print("PASS production bundle + API + saved draft + 3 versions + 450 decoded frames + looped audio")
 
 
 if __name__ == "__main__":

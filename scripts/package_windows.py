@@ -1,4 +1,4 @@
-"""Build and verify a local Windows ZIP from an installed VlogCut Studio build."""
+"""Build and verify a Windows ZIP from an installed app or Cargo release output."""
 import argparse
 import hashlib
 import os
@@ -10,11 +10,16 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PREFIX = "VlogCut-Studio/"
+BUILD_BINARIES = {
+    "VlogCut Studio.exe": "src-tauri/target/release/vlogcut-studio.exe",
+    "WebView2Loader.dll": "src-tauri/target/release/WebView2Loader.dll",
+}
 REQUIRED = {
-    "VlogCut Studio.exe", "WebView2Loader.dll", "Setup-Windows.cmd", "vlogcut_cli.py",
+    *BUILD_BINARIES, "Setup-Windows.cmd", "vlogcut_cli.py",
     "backend/main.py", "backend/desktop_check.py", "backend/requirements-desktop.txt",
     "backend/services/caption_files.py", "backend/services/export_settings.py", "backend/services/video_effects.py",
-    "backend/requirements.txt", "docs/Windows安装与多机位监看.md",
+    "backend/services/motion.py", "backend/services/clip_transcription.py",
+    "backend/requirements.txt", "docs/Windows安装与多机位监看.md", "docs/个人剪辑与4K交付.md",
 }
 
 
@@ -37,23 +42,30 @@ def payload_names(tracked: list[str]) -> list[str]:
     return sorted(names)
 
 
-def payload(label: str) -> dict[str, bytes]:
+def payload(label: str, *, from_build: bool = False) -> dict[str, bytes]:
     tracked = git("ls-files", "-z", "--", "backend", "docs", "luts", "sfx").split("\0")
     files = {}
     for name in payload_names(tracked):
-        source = ROOT / name
-        if source.resolve(strict=True) != source or not source.is_file():
-            raise ValueError(f"Missing or redirected package file: {name}")
+        # Only these two source paths change. Never glob target/ or fall back to
+        # a different installation if a build artifact is missing.
+        source = ROOT / (BUILD_BINARIES.get(name, name) if from_build else name)
+        if not source.is_file() or source.resolve(strict=True) != source:
+            raise ValueError(f"Missing or redirected package file: {source}")
         data = source.read_bytes()
+        if from_build and name in BUILD_BINARIES:
+            pe = int.from_bytes(data[60:64], "little")
+            if len(data) < 1024 or data[:2] != b"MZ" or data[pe:pe+6] != b"PE\x00\x00\x64\x86":
+                raise ValueError(f"Invalid Windows x64 build artifact: {source}")
         if name.endswith(".cmd"):
             data = data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
         files[name] = data
     if not all(any(n.startswith(d) for n in files) for d in ("luts/", "sfx/", "backend/services/")):
         raise ValueError("Missing LUTs, effects or backend services")
-    assets = list((ROOT / "frontend/dist/assets").glob("*.js"))
+    asset_dir = ROOT / "frontend/dist/assets"
+    assets = list(asset_dir.glob("*.js"))
     exe = files["VlogCut Studio.exe"]
-    if not assets or any(p.name.encode() not in exe for p in assets):
-        raise ValueError("Desktop EXE and frontend/dist do not match. Run build_desktop.bat first.")
+    if not assets or any(p.name.encode() not in exe for p in [*assets, *asset_dir.glob("*.css")]):
+        raise ValueError("Desktop EXE and frontend/dist do not match. Rebuild the desktop app first.")
     revision = git("rev-parse", "HEAD")
     if git("status", "--porcelain"):
         revision += " + 本地工作区修改"
@@ -61,7 +73,8 @@ def payload(label: str) -> dict[str, bytes]:
         f"VlogCut Studio · Windows x64 · {label}\n"
         f"源码基线 {revision}\n"
         f"程序 SHA-256 {sha(exe)}\n\n"
-        "首次使用请先阅读下方安装说明。程序、后端及资源请一起更新。\n\n"
+        "首次使用请先阅读下方安装说明。程序、后端及资源请一起更新。\n"
+        "剪辑与导出操作见 docs/个人剪辑与4K交付.md。\n\n"
         + files["docs/Windows安装与多机位监看.md"].decode("utf-8")
     )
     files["README-Windows.txt"] = readme.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8-sig")
@@ -88,6 +101,8 @@ def write_zip(path: Path, files: dict[str, bytes]) -> None:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version", help="e.g. v2026.12.12-local.1")
+    parser.add_argument("--from-build", action="store_true",
+                        help="Read the EXE and DLL from src-tauri/target/release without installing them")
     parser.add_argument("--output", type=Path, default=ROOT / "release")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}", args.version):
@@ -95,7 +110,7 @@ def main():
     out = args.output.resolve()
     dest = out / f"VlogCut-Studio-{args.version}-Windows-x64.zip"
     checksum = dest.with_suffix(".zip.sha256")
-    files = payload(args.version)
+    files = payload(args.version, from_build=args.from_build)
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out) as temp:
         stage = Path(temp) / dest.name

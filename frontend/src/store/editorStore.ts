@@ -3,7 +3,11 @@ import {
   cleanGroups, expandGroups, matchingGroups, regroup, selectedRanges, selectionRefs, selectionState, subtitleAt, timelineRanges, trimVideoSource,
   type CutMode, type ItemRef, type LinkEdit, type LinkOptions, type TimelineClipboard,
 } from '../utils/timelineEdits'
+import { motionTime, moveMotionKey, sameFrame } from '../utils/motion'
+import { retimeVideo } from '../utils/timelineEdits'
+import { canvasLabels, aspectNumber } from '../utils/canvasAspect'
 import { beatCuts } from '../utils/beatCuts'
+import { useWorkspace } from './workspaceStore'
 import { parseCaptions } from '../utils/captionFiles'
 import { hasRegion, initialRegion, sliceRegion } from '../utils/effectRegions'
 import { initialView, zoomed, type MonitorView } from '../utils/monitorView'
@@ -20,6 +24,7 @@ import type {
   AgentActionLog,
   AgentSyncEvent,
   AspectRatio,
+  FitMode,
   AudioClipSettings,
   AudioKeyframe,
   BgmClip,
@@ -257,6 +262,8 @@ interface EditorStore {
   // UI controls
   setLeftTab: (tab: LeftTab) => void
   setInspectorTab: (tab: InspectorTab) => void
+  inspectorFocus: {section:'motion'|'speed'} | null
+  focusClipInspector: (section:'motion'|'speed') => void
   setToolMode: (mode: ToolMode) => void
   toggleMagnet: () => void
   setPreviewMode: (mode: PreviewMode) => void
@@ -417,6 +424,7 @@ interface EditorStore {
   switchSequence: (seqId: string) => void
   renameSequence: (seqId: string, name: string) => void
   duplicateSequence: (seqId: string, ratio?: AspectRatio) => void
+  createAspectVersions: (ratios: AspectRatio[], fit: FitMode | 'keep', reposition: boolean) => void
   deleteSequence: (seqId: string) => void
   setAssetTag: (assetId: string, tag: 'none' | 'highlight' | 'maybe' | 'reject') => void
   toggleAssetAmbientProtected: (assetId: string) => void
@@ -1332,6 +1340,17 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
 
   setLeftTab: (tab) => set({ leftTab: tab }),
   setInspectorTab: (tab) => set({ inspectorTab: tab }),
+  inspectorFocus: null,
+  focusClipInspector: (section) => {
+    const st=get()
+    const clip=st.project?.clips.find(c=>c.id===st.selectedClipId && !c.disabled)
+    if (!clip) return st.showToast('请先选择一个视频或图片片段','info')
+    const w=useWorkspace.getState()
+    if (w.panels[w.layout].hideSettings) w.setPanels({hideSettings:false})
+    if (st.selectedBgmId || st.selectedVoiceoverId || st.selectedSubtitleId || st.selectedEffectId ||
+        st.selectedOverlayId || st.selectedStickerId || st.selectedAdjustmentId) st.selectClip(clip.id)
+    set({inspectorTab:'video',inspectorFocus:{section}})
+  },
   setToolMode: (toolMode) => {
     set({ toolMode, skimmerTime: null })
     const msg =
@@ -2473,6 +2492,43 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     })
   },
 
+  createAspectVersions: (ratios, fit, reposition) => {
+    const cur = get().project
+    if (!cur || !ratios.length) return
+    const src = snapshotSequence(cur)
+    const names = new Set((cur.sequences || []).map(s => s.name))
+    names.add(src.name)
+    const fitClone = (clip: TimelineClip): TimelineClip => {
+      if (fit === 'keep') return clip
+      return {
+        ...clip, transform: { ...clip.transform, fit_mode: fit },
+        compound_children: clip.compound_children?.map(v =>
+          fitClone(v as unknown as TimelineClip) as unknown as Record<string,unknown>),
+      }
+    }
+    const versions = [...new Set(ratios)].map(ratio => {
+      const next = structuredClone(src)
+      next.id = 'seq_' + crypto.randomUUID()
+      const base = src.name + ' · ' + canvasLabels[ratio]
+      next.name = base
+      let n = 2
+      while (names.has(next.name)) next.name = base + ' ' + n++
+      names.add(next.name)
+      next.aspect_ratio = ratio
+      next.clips = next.clips.map(c=>c.track==='V1' ? fitClone(c) : c)
+      if (reposition) next.subtitle_style = {
+        ...(next.subtitle_style || cur.subtitle_style), pos_y: aspectNumber(ratio)<1 ? .78 : .88,
+      }
+      return next
+    })
+    get().mutateProject(p => {
+      const active = activateSequence(p,versions[0])
+      return {...active, sequences:[...(active.sequences || []), ...versions.slice(1)]}
+    })
+    set(afterSwitch(get().project!))
+    get().showToast('已另建 '+versions.length+' 个版本，可逐一检查构图或批量导出','success')
+  },
+
   duplicateSequence: (seqId, ratio) => {
     const cur = get().project
     if (!cur) return
@@ -2481,14 +2537,14 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     if (!src) return
     const next = structuredClone(src)
     next.id = `seq_${crypto.randomUUID()}`
-    const suffix = ratio === '9:16' ? '竖屏' : ratio === '16:9' ? '横屏' : '副本'
+    const suffix = ratio ? canvasLabels[ratio] : '副本'
     const base = `${src.name} · ${suffix}`
     next.name = base
     let n = 2
     while (cur.sequences?.some(s => s.name === next.name)) next.name = `${base} ${n++}`
     if (ratio) {
       next.aspect_ratio = ratio
-      next.subtitle_style = { ...(next.subtitle_style || cur.subtitle_style), pos_y: ratio === '9:16' ? 0.78 : 0.88 }
+      next.subtitle_style = { ...(next.subtitle_style || cur.subtitle_style), pos_y: aspectNumber(ratio)<1 ? 0.78 : 0.88 }
     }
     get().mutateProject(p => activateSequence(p, next))
     set(afterSwitch(get().project!))
@@ -2998,7 +3054,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       ...p,
       clips: p.clips.map((c) =>
         c.id === clipId
-          ? { ...c, speed: Math.max(0.25, Math.min(8.0, speed)), speed_curve_preset: 'none', speed_curve: [] }
+          ? retimeVideo(c, { speed: Math.max(0.25, Math.min(8.0, speed)), speed_curve_preset: 'none', speed_curve: [] })
           : c,
       ),
     }), false, {}),
@@ -3009,11 +3065,10 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
         ...p,
         clips: p.clips.map((c) =>
           c.id === clipId
-            ? {
-                ...c,
+            ? retimeVideo(c, {
                 speed_curve_preset: preset,
                 speed_curve: [...points].sort((a, b) => a.x - b.x),
-              }
+              })
             : c,
         ),
       }),
@@ -3124,7 +3179,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
               patch.feather !== undefined
             if (geomChanged && !patch.keyframes && prev.keyframes && prev.keyframes.length > 0 && nextMask.type !== 'none') {
               const dur = clipDuration(c)
-              const localT = Math.round(Math.max(0, Math.min(dur, playhead - c.timeline_start)) * 100) / 100
+              const localT = motionTime(playhead-c.timeline_start,dur,p.fps)
               const evalM = evaluateMaskAtLocalTime(prev, localT)
               const mergedKf: MaskKeyframe = {
                 id: `mkf_${Math.random().toString(36).slice(2, 8)}`,
@@ -3136,7 +3191,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
                 angle: patch.angle ?? evalM.angle,
                 feather: patch.feather ?? evalM.feather,
               }
-              const existingIdx = prev.keyframes.findIndex((k) => Math.abs(k.time - localT) <= 0.08)
+              const existingIdx = prev.keyframes.findIndex((k) => sameFrame(k.time,localT,p.fps))
               let nextKfs: MaskKeyframe[]
               if (existingIdx >= 0) {
                 nextKfs = prev.keyframes.map((k, idx) =>
@@ -3166,7 +3221,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       return
     }
     const dur = clipDuration(clip)
-    const localT = Math.round(Math.max(0, Math.min(dur, playhead - clip.timeline_start)) * 100) / 100
+    const localT = motionTime(playhead-clip.timeline_start,dur,project.fps)
     const cur = evaluateMaskAtLocalTime(clip.mask, localT)
     const kf: MaskKeyframe = {
       id: `mkf_${Math.random().toString(36).slice(2, 8)}`,
@@ -3182,7 +3237,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       ...p,
       clips: p.clips.map((c) => {
         if (c.id !== clipId || !c.mask) return c
-        const rest = (c.mask.keyframes || []).filter((x) => Math.abs(x.time - localT) > 0.06)
+        const rest = (c.mask.keyframes || []).filter((x) => !sameFrame(x.time,localT,p.fps))
         return { ...c, mask: { ...c.mask, keyframes: [...rest, kf].sort((a, b) => a.time - b.time) } }
       }),
     }))
@@ -3237,7 +3292,10 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     const clip = project.clips.find((c) => c.id === clipId)
     if (!clip) return
     const dur = clipDuration(clip)
-    const localT = Math.round(Math.max(0, Math.min(dur, playhead - clip.timeline_start)) * 100) / 100
+    const localT = motionTime(playhead-clip.timeline_start,dur,project.fps)
+    if (get().trackLocks[clip.track]) return get().showToast('请先解锁当前轨道','info')
+    if (clip.keyframes?.some(k=>sameFrame(k.time,localT,project.fps)))
+      return get().showToast('当前帧已有关键帧，可直接调整参数','info')
     const curTr = evaluateClipTransform(clip, localT)
     const kf: ClipKeyframe = {
       id: `kf_${Math.random().toString(36).slice(2, 8)}`,
@@ -3253,7 +3311,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       ...p,
       clips: p.clips.map((c) => {
         if (c.id !== clipId) return c
-        const rest = (c.keyframes || []).filter((x) => Math.abs(x.time - localT) > 0.06)
+        const rest = (c.keyframes || []).filter((x) => !sameFrame(x.time,localT,p.fps))
         return { ...c, keyframes: [...rest, kf].sort((a, b) => a.time - b.time) }
       }),
     }))
@@ -3266,8 +3324,9 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
         ...p,
         clips: p.clips.map((c) => {
           if (c.id !== clipId || !c.keyframes) return c
+          const time = patch.time == null ? undefined : moveMotionKey(c.keyframes,kfId,patch.time,clipDuration(c),p.fps)
           const updated = c.keyframes
-            .map((k) => (k.id === kfId ? { ...k, ...patch } : k))
+            .map((k) => (k.id === kfId ? { ...k, ...patch, time:time ?? k.time } : k))
             .sort((a, b) => a.time - b.time)
           return { ...c, keyframes: updated }
         }),
@@ -3402,9 +3461,9 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
           const nextTr = { ...c.transform, ...patch }
           if (hasAnimatableField && c.keyframes && c.keyframes.length > 0) {
             const dur = clipDuration(c)
-            const localT = Math.round(Math.max(0, Math.min(dur, playhead - c.timeline_start)) * 100) / 100
+            const localT = motionTime(playhead-c.timeline_start,dur,p.fps)
             const curEval = evaluateClipTransform(c, localT)
-            const existingIdx = c.keyframes.findIndex((k) => Math.abs(k.time - localT) <= 0.08)
+            const existingIdx = c.keyframes.findIndex((k) => sameFrame(k.time,localT,p.fps))
             const updatedKf: ClipKeyframe = {
               id: existingIdx >= 0 ? c.keyframes[existingIdx].id : `kf_${Math.random().toString(36).slice(2, 8)}`,
               time: existingIdx >= 0 ? c.keyframes[existingIdx].time : localT,
@@ -3414,6 +3473,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
               rotation: patch.rotation ?? curEval.rotation,
               opacity: patch.opacity ?? curEval.opacity,
               easing: existingIdx >= 0 ? c.keyframes[existingIdx].easing || 'ease_in_out' : 'ease_in_out',
+              bezier: existingIdx >= 0 ? c.keyframes[existingIdx].bezier : undefined,
             }
             const nextKfs =
               existingIdx >= 0
@@ -4565,7 +4625,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
         clips: p.clips.map((c) => {
           if (c.id !== clipId || !c.keyframes) return c
           const dur = clipDuration(c)
-          const clamped = Math.round(Math.max(0, Math.min(dur, newTime)) * 1000) / 1000
+          const clamped = moveMotionKey(c.keyframes,kfId,newTime,dur,p.fps)
           const updated = c.keyframes
             .map((k) => (k.id === kfId ? { ...k, time: clamped } : k))
             .sort((a, b) => a.time - b.time)
@@ -4693,7 +4753,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       ...p,
       bgm_clips: p.bgm_clips.map((b) => {
         if (b.id !== bgmId) return b
-        const prev = (b.volume_keyframes || []).filter((k) => Math.abs(k.time - t) > 0.08)
+        const prev = (b.volume_keyframes || []).filter((k) => !sameFrame(k.time,t,p.fps))
         const next = [...prev, { id, time: t, volume: v }].sort((a, b2) => a.time - b2.time)
         return { ...b, volume_keyframes: next }
       }),
@@ -4734,7 +4794,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
       ...p,
       voiceover_clips: (p.voiceover_clips || []).map((vo) => {
         if (vo.id !== voId) return vo
-        const prev = (vo.volume_keyframes || []).filter((k) => Math.abs(k.time - t) > 0.08)
+        const prev = (vo.volume_keyframes || []).filter((k) => !sameFrame(k.time,t,p.fps))
         const next = [...prev, { id, time: t, volume: v }].sort((a, b) => a.time - b.time)
         return { ...vo, volume_keyframes: next }
       }),

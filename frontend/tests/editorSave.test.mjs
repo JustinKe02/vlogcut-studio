@@ -17,6 +17,7 @@ function editor() {
   const requests = []
   const timers = new Map()
   const window = {
+    addEventListener() {},
     setTimeout(fn, ms) { timers.set(fn, ms); return fn },
     clearTimeout(fn) { timers.delete(fn) },
   }

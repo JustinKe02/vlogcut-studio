@@ -1,3 +1,4 @@
+import { aspectNumber } from '../../utils/canvasAspect'
 import { useEffect, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Film, Play, RotateCcw, Square, X } from 'lucide-react'
 import { useEditorStore } from '../../store/editorStore'
@@ -52,9 +53,9 @@ export function PlanPreview({ project, original, plan, segments, order, disabled
   const image = asset?.media_type === 'image'
   const url = image ? resolveApiUrl(asset.image_url) || thumbnails[index] : resolveApiUrl(asset?.proxy_url)
   const target = plan.project_settings.target_aspect
-  const crop = !!plan.project_settings.story_mode && (target === '9:16' || target === '16:9')
+  const crop = !!plan.project_settings.story_mode && !!target && target !== 'auto'
   const aspect = crop ? target : project.aspect_ratio
-  const ratio = aspect === '9:16' ? 9 / 16 : aspect === '4:3' ? 4 / 3 : 16 / 9
+  const ratio = aspectNumber(aspect)
 
   const stop = () => { video.current?.pause(); setPlaying(false) }
   useEffect(() => {

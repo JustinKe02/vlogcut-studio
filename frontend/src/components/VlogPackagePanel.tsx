@@ -1,3 +1,4 @@
+import { aspectNumber } from '../utils/canvasAspect'
 import React, { useEffect, useMemo, useState } from 'react'
 import { api } from '../api/client'
 import { useEditorStore } from '../store/editorStore'
@@ -71,7 +72,7 @@ export function VlogPackagePanel({ project }: { project: ProjectState }) {
   }
 
   function apply() {
-    const titles = withTitles ? packageTitles(tpl, length, project.aspect_ratio === '9:16',
+    const titles = withTitles ? packageTitles(tpl, length, aspectNumber(project.aspect_ratio)<1,
       { 标题: title, 日期: date, 地点: location }) : []
     const music = withMusic && chosen ? [soundClip(chosen, 0, length, 0, tpl.level)] : []
     const fx = hits.flatMap(h => {

@@ -40,7 +40,7 @@ function setup() {
   const module = { exports: {} }
   const frames = new Set()
   const blockNetwork = () => { throw new Error('unexpected network access') }
-  load(module, module.exports, { setTimeout, clearTimeout },
+  load(module, module.exports, { addEventListener() {}, setTimeout, clearTimeout },
     fn => { frames.add(fn); return fn }, fn => frames.delete(fn), blockNetwork)
   const { useEditorStore: editor, useInspectionStore: inspection, api } = module.exports
   const calls = []

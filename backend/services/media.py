@@ -27,6 +27,7 @@ from services.export_settings import (
     AUDIO_FORMATS, VIDEO_FORMATS, audio_args, dimensions as _target_dimensions,
     frame_rate, video_args, video_codec,
 )
+from services.motion import Motion, clip_motion, linear_expr as _build_pwl_expr
 from services.video_effects import build_effect
 from services.voice_review import measure_loudness
 from services.overlay_renderer import render_text_overlay_png
@@ -178,67 +179,6 @@ def check_ass_filter() -> bool:
     except Exception:
         _ass_filter_cache = False
     return _ass_filter_cache
-
-
-def _eval_easing(raw_t: float, easing: str) -> float:
-    t = max(0.0, min(1.0, raw_t))
-    if easing == "linear":
-        return t
-    if easing == "ease_in":
-        return t * t
-    if easing == "ease_out":
-        return 1.0 - (1.0 - t) * (1.0 - t)
-    # ease_in_out (quadratic, matching frontend timeline.ts)
-    return 2.0 * t * t if t < 0.5 else 1.0 - ((-2.0 * t + 2.0) ** 2) / 2.0
-
-
-def _sample_eased_kfs(
-    kfs,
-    getter: Callable[[object], float],
-    time_offset: float = 0.0,
-    steps_per_seg: int = 5,
-) -> List[Tuple[float, float]]:
-    """Sample keyframe segments with their easing curves into compact piecewise-linear points for FFmpeg."""
-    ordered = sorted(kfs, key=lambda k: k.time)
-    if not ordered:
-        return []
-    if len(ordered) == 1:
-        return [(time_offset + float(ordered[0].time), float(getter(ordered[0])))]
-    pts: List[Tuple[float, float]] = [(time_offset + float(ordered[0].time), float(getter(ordered[0])))]
-    for i in range(len(ordered) - 1):
-        a, b = ordered[i], ordered[i + 1]
-        ta, tb = float(a.time), float(b.time)
-        va, vb = float(getter(a)), float(getter(b))
-        easing = getattr(a, "easing", "ease_in_out") or "ease_in_out"
-        if easing == "linear" or abs(vb - va) < 1e-4 or tb - ta < 0.02:
-            pts.append((time_offset + tb, vb))
-        else:
-            for s in range(1, steps_per_seg + 1):
-                u = s / float(steps_per_seg)
-                eu = _eval_easing(u, easing)
-                pts.append((time_offset + ta + (tb - ta) * u, va + (vb - va) * eu))
-    return pts
-
-
-def _build_pwl_expr(pts: List[Tuple[float, float]], var: str = "t") -> str:
-    """Build safe FFmpeg piecewise-linear expression over time variable `var` (`t` or `T` for geq)."""
-    if not pts:
-        return "0"
-    ordered = sorted(pts, key=lambda p: p[0])
-    if len(ordered) == 1:
-        return f"{ordered[0][1]:.4f}"
-    expr = f"{ordered[-1][1]:.4f}"
-    for i in range(len(ordered) - 2, -1, -1):
-        t0, v0 = ordered[i]
-        t1, v1 = ordered[i + 1]
-        dt = max(0.001, t1 - t0)
-        slope = (v1 - v0) / dt
-        if abs(slope) < 1e-4:
-            seg = f"{v0:.4f}"
-        else:
-            seg = f"({v0:.4f}+({slope:.5f})*({var}-{t0:.4f}))"
-        expr = f"if(lt({var},{t1:.4f}),{seg},{expr})"
-    return f"if(lt({var},{ordered[0][0]:.4f}),{ordered[0][1]:.4f},{expr})"
 
 
 def _run_cmd(
@@ -1123,6 +1063,24 @@ def _build_color_filter(
     return ";".join(parts)
 
 
+def _motion_filters(pose: Motion, before_scale: List[str]) -> List[str]:
+    # rotate, geq and fade expect fixed input dimensions. Scale last, just
+    # before overlay, so the compositor receives each frame's actual size.
+    ops = []
+    if pose.opacity != "1":
+        ops.append(f"format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*({pose.opacity})'")
+    if pose.rotation != "0":
+        # Use a constant, even diagonal canvas to keep corners and center intact.
+        diagonal = "2*ceil(hypot(iw\\,ih)/2)"
+        # Explicitly clear the corners. c=none leaves old pixels in reused frames.
+        ops.append(f"format=rgba,rotate='{pose.rotation}':c=black@0:ow={diagonal}:oh={diagonal}")
+    ops.extend(before_scale)
+    if pose.scale != "1":
+        ops.append(f"scale=w='max(32,trunc(iw*({pose.scale})/2)*2)':"
+                   f"h='max(32,trunc(ih*({pose.scale})/2)*2)':eval=frame")
+    return ops
+
+
 def _build_mask_and_chromakey_filter(
     in_label: str,
     prefix: str,
@@ -1131,6 +1089,7 @@ def _build_mask_and_chromakey_filter(
     alpha_packed: bool,
     aspect_ratio_val: float,
     filters: List[str],
+    time_offset: float = 0.0,
 ) -> Tuple[str, bool]:
     """
     Shared ChromaKey + Parametric Mask (linear/circle/rect/mirror with true angle rotation
@@ -1154,17 +1113,20 @@ def _build_mask_and_chromakey_filter(
     if mask and mask.type not in ("none", "pen", "text"):
         ar = max(0.3, min(3.0, float(aspect_ratio_val)))
         kfs = sorted(list(getattr(mask, "keyframes", None) or []), key=lambda k: k.time)
-        has_kfs = len(kfs) >= 2
+        has_kfs = bool(kfs)
         if has_kfs:
-            cx_expr = _build_pwl_expr([(float(k.time), float(k.center_x)) for k in kfs], var="T")
-            cy_expr = _build_pwl_expr([(float(k.time), float(k.center_y)) for k in kfs], var="T")
-            sz_expr = _build_pwl_expr([(float(k.time), float(k.size)) for k in kfs], var="T")
+            # Both branches of alphamerge need the same PTS. Only evaluate
+            # mask keyframes in clip-local time, leaving overlay PTS intact.
+            clock = f"(T-{time_offset:.9f})" if time_offset else "T"
+            cx_expr = _build_pwl_expr([(float(k.time), float(k.center_x)) for k in kfs], var=clock)
+            cy_expr = _build_pwl_expr([(float(k.time), float(k.center_y)) for k in kfs], var=clock)
+            sz_expr = _build_pwl_expr([(float(k.time), float(k.size)) for k in kfs], var=clock)
             any_rot = any(abs(float(k.angle)) > 0.2 for k in kfs)
             px = f"((X/W-({cx_expr}))*{ar:.4f})" if ar >= 1.0 else f"(X/W-({cx_expr}))"
             py = f"(Y/H-({cy_expr}))" if ar >= 1.0 else f"((Y/H-({cy_expr}))/{ar:.4f})"
             if any_rot:
-                ca_expr = _build_pwl_expr([(float(k.time), math.cos(math.radians(float(k.angle)))) for k in kfs], var="T")
-                sa_expr = _build_pwl_expr([(float(k.time), math.sin(math.radians(float(k.angle)))) for k in kfs], var="T")
+                ca_expr = _build_pwl_expr([(float(k.time), math.cos(math.radians(float(k.angle)))) for k in kfs], var=clock)
+                sa_expr = _build_pwl_expr([(float(k.time), math.sin(math.radians(float(k.angle)))) for k in kfs], var=clock)
                 rx = f"({px}*({ca_expr})-{py}*({sa_expr}))"
                 ry = f"({px}*({sa_expr})+{py}*({ca_expr}))"
             else:
@@ -1208,7 +1170,7 @@ def _build_mask_and_chromakey_filter(
         )
         filters.append(f"{cur}format=rgba,split=2[{m_rgb}][{m_src}]")
         filters.append(
-            f"[{m_src}]setpts=PTS-STARTPTS,scale=max(32\\,iw/4):max(32\\,ih/4),format=gray,"
+            f"[{m_src}]scale=max(32\\,iw/4):max(32\\,ih/4),format=gray,"
             f"geq=lum='{val_expr}',boxblur={blur_rad}:1[{m_sm}]"
         )
         filters.append(f"[{m_sm}][{m_rgb}]scale2ref=flags=bilinear[{m_full}][{m_r2}]")
@@ -1716,9 +1678,8 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
             video_filter = _clip_video_filter(clip, asset, seek_base, target_fps, overlay=False)
             filters.append(f"[{src_i}:v]{video_filter}[{v_trim}]")
 
-            kfs = getattr(clip, "keyframes", None) or []
             anim = getattr(clip, "animation", None)
-            has_kfs = len(kfs) >= 2
+            pose = clip_motion(clip, clip_out_dur)
             filters.append(
                 _build_fit_filter(
                     f"[{v_trim}]",
@@ -1726,110 +1687,33 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
                     w,
                     h,
                     clip.transform.fit_mode,
-                    clip.transform.rotation if not has_kfs else 0.0,
+                    clip.transform.rotation if pose is None else 0.0,
                     clip.transform.scale,
                     clip.transform.flip_horizontal,
                     crop=getattr(clip.transform, "crop", None),
                     pos_x=clip.transform.pos_x,
                     pos_y=clip.transform.pos_y,
-                    apply_static_transform=not has_kfs,
+                    apply_static_transform=pose is None,
                     target_fps=target_fps,
                     clip_dur=clip_out_dur,
                     use_10bit=use_10bit,
                 )
             )
 
-            # V1 Keyframes (scale, pos_x, pos_y, rotation, opacity with easing!)
             v_kf_in = f"[{v_fit}]"
-            if has_kfs:
-                scales = [max(0.25, min(4.0, kf.scale)) for kf in kfs]
-                xs = [kf.pos_x for kf in kfs]
-                ys = [kf.pos_y for kf in kfs]
-                rots = [float(kf.rotation) for kf in kfs]
-                opas = [max(0.0, min(1.0, float(kf.opacity))) for kf in kfs]
-                any_motion = (
-                    (max(scales) - min(scales) > 0.005)
-                    or (max(xs) - min(xs) > 0.005)
-                    or (max(ys) - min(ys) > 0.005)
-                    or (max(rots) - min(rots) > 0.2)
-                    or (max(opas) - min(opas) > 0.01)
-                    or any(abs(v - 1.0) > 0.01 for v in scales)
-                    or any(abs(v) > 0.005 for v in xs + ys + rots)
-                )
-                if any_motion:
-                    s_expr = _build_pwl_expr(_sample_eased_kfs(kfs, lambda k: max(0.25, min(4.0, k.scale))))
-                    px_expr = _build_pwl_expr(_sample_eased_kfs(kfs, lambda k: k.pos_x))
-                    py_expr = _build_pwl_expr(_sample_eased_kfs(kfs, lambda k: k.pos_y))
+            if pose is not None:
+                ops = _motion_filters(pose, [])
+                if ops or pose.pos_x != "0" or pose.pos_y != "0":
                     v_bg, v_sc, v_kf = f"vkb{idx}", f"vks{idx}", f"vkf{idx}"
                     filters.append(
                         f"color=c=black:s={w}x{h}:r={frame_rate(target_fps)}:d={clip_out_dur + 0.25:.3f},format={clip_pix_fmt}[{v_bg}]"
                     )
-                    kf_chain = [
-                        f"scale=w='max(32,trunc(iw*({s_expr})/2)*2)':h='max(32,trunc(ih*({s_expr})/2)*2)':eval=frame"
-                    ]
-                    if max(abs(r) for r in rots) > 0.2:
-                        rot_expr = _build_pwl_expr(_sample_eased_kfs(kfs, lambda k: float(k.rotation) * math.pi / 180.0))
-                        kf_chain.append(f"format=rgba,rotate='{rot_expr}':c=none:ow=hypot(iw\\,ih):oh=hypot(iw\\,ih)")
-                    if min(opas) < 0.99:
-                        op_expr = _build_pwl_expr(_sample_eased_kfs(kfs, lambda k: max(0.0, min(1.0, float(k.opacity)))))
-                        kf_chain.append(f"format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*({op_expr})'")
-                    filters.append(f"[{v_fit}]{','.join(kf_chain)}[{v_sc}]")
+                    filters.append(f"[{v_fit}]{','.join(ops) or 'null'}[{v_sc}]")
                     filters.append(
-                        f"[{v_bg}][{v_sc}]overlay=x='(W-w)/2+({px_expr})*{w / 2:.1f}':y='(H-h)/2+({py_expr})*{h / 2:.1f}':shortest=1{ov_fmt}[{v_kf}]"
+                        f"[{v_bg}][{v_sc}]overlay=x='(W-w)/2+({pose.pos_x})*{w / 2:.1f}':"
+                        f"y='(H-h)/2+({pose.pos_y})*{h / 2:.1f}':shortest=1{ov_fmt}[{v_kf}]"
                     )
                     v_kf_in = f"[{v_kf}]"
-            elif anim and (
-                anim.in_type in ("zoom_in", "slide_left", "slide_right", "slide_up", "slide_down")
-                or anim.out_type in ("zoom_out", "slide_left", "slide_right", "slide_up", "slide_down")
-            ):
-                # V1 Zoom + Slide IN/OUT animations
-                v_bg, v_sc, v_kf = f"vkb{idx}", f"vks{idx}", f"vkf{idx}"
-                filters.append(
-                    f"color=c=black:s={w}x{h}:r={frame_rate(target_fps)}:d={clip_out_dur + 0.25:.3f},format={clip_pix_fmt}[{v_bg}]"
-                )
-                if anim.in_type == "zoom_in" or anim.out_type == "zoom_out":
-                    pts_s: List[Tuple[float, float]] = [(0.0, 0.84 if anim.in_type == "zoom_in" else 1.0)]
-                    if anim.in_type == "zoom_in":
-                        pts_s.append((min(anim.in_duration, clip_out_dur * 0.45), 1.0))
-                    if anim.out_type == "zoom_out":
-                        pts_s.append((max(0.05, clip_out_dur - min(anim.out_duration, clip_out_dur * 0.45)), 1.0))
-                        pts_s.append((clip_out_dur, 0.84))
-                    else:
-                        pts_s.append((clip_out_dur, 1.0))
-                    s_expr = _build_pwl_expr(pts_s)
-                    filters.append(
-                        f"[{v_fit}]scale=w='max(32,trunc(iw*({s_expr})/2)*2)':h='max(32,trunc(ih*({s_expr})/2)*2)':eval=frame[{v_sc}]"
-                    )
-                else:
-                    filters.append(f"[{v_fit}]null[{v_sc}]")
-
-                ox_e = "(W-w)/2"
-                oy_e = "(H-h)/2"
-                if anim.in_type in ("slide_left", "slide_right", "slide_up", "slide_down"):
-                    sd = max(0.1, min(anim.in_duration, clip_out_dur * 0.45))
-                    prog = f"min(1,max(0,t/{sd:.3f}))"
-                    if anim.in_type == "slide_left":
-                        ox_e = f"{ox_e}+(1-{prog})*{w}"
-                    elif anim.in_type == "slide_right":
-                        ox_e = f"{ox_e}-(1-{prog})*{w}"
-                    elif anim.in_type == "slide_up":
-                        oy_e = f"{oy_e}+(1-{prog})*{h}"
-                    elif anim.in_type == "slide_down":
-                        oy_e = f"{oy_e}-(1-{prog})*{h}"
-                if anim.out_type in ("slide_left", "slide_right", "slide_up", "slide_down"):
-                    sd = max(0.1, min(anim.out_duration, clip_out_dur * 0.45))
-                    ost = max(0.0, clip_out_dur - sd)
-                    prog = f"min(1,max(0,(t-{ost:.3f})/{sd:.3f}))"
-                    if anim.out_type == "slide_left":
-                        ox_e = f"{ox_e}-{prog}*{w}"
-                    elif anim.out_type == "slide_right":
-                        ox_e = f"{ox_e}+{prog}*{w}"
-                    elif anim.out_type == "slide_up":
-                        oy_e = f"{oy_e}-{prog}*{h}"
-                    elif anim.out_type == "slide_down":
-                        oy_e = f"{oy_e}+{prog}*{h}"
-                filters.append(f"[{v_bg}][{v_sc}]overlay=x='{ox_e}':y='{oy_e}':shortest=1{ov_fmt}[{v_kf}]")
-                v_kf_in = f"[{v_kf}]"
 
             # True 10-bit Color Grade + HSL + Curves + Wheels + Beauty
             filters.append(
@@ -1842,7 +1726,7 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
             # V1 Mask & ChromaKey + Static Opacity (composited over black)
             v1_has_mask = bool(getattr(clip, "mask", None) and clip.mask.type not in ("none", "pen", "text"))
             v1_has_ck = bool(getattr(clip, "chroma_key", None) and clip.chroma_key.enabled)
-            v1_static_op = (not has_kfs) and (float(clip.transform.opacity) < 0.99)
+            v1_static_op = pose is None and float(clip.transform.opacity) < 0.99
             if v1_has_mask or v1_has_ck or v1_static_op:
                 cur_m, _ = _build_mask_and_chromakey_filter(
                     f"[{v_col}]", f"v1m{idx}",
@@ -2089,12 +1973,11 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
             last_frame = max(first_frame, _frame_at(tl_e, target_fps) - 1)
             active_frames = f"between(n,{first_frame},{last_frame})"
             bi, b_seek = add_fast_video_input(b_asset.source_path, b_is_img, bs, be, b_asset.duration)
-            bkfs = getattr(bclip, "keyframes", None) or []
-            b_has_kfs = len(bkfs) >= 2
             banim = getattr(bclip, "animation", None)
+            b_pose = clip_motion(bclip, tl_dur, tl_s)
 
-            bw = max(64, int(w * (1.0 if b_has_kfs else bclip.transform.scale)) // 2 * 2)
-            bh = max(64, int(h * (1.0 if b_has_kfs else bclip.transform.scale)) // 2 * 2)
+            bw = max(64, int(w * (1.0 if b_pose else bclip.transform.scale)) // 2 * 2)
+            bh = max(64, int(h * (1.0 if b_pose else bclip.transform.scale)) // 2 * 2)
             b_trim, b_col, b_out = f"bvt{b_idx}", f"bvc{b_idx}", f"v_ov_{b_idx}"
 
             crop_op = ""
@@ -2157,104 +2040,41 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
                 b_src_lbl, f"b{b_idx}",
                 getattr(bclip, "mask", None), getattr(bclip, "chroma_key", None),
                 bool(getattr(b_asset, "alpha_packed", False)), ar_val, filters,
+                time_offset=tl_s,
             )
 
-            # V2..V8 Keyframes OR Static Rotation / Zoom Anim
-            if b_has_kfs:
-                bs_expr = _build_pwl_expr(_sample_eased_kfs(bkfs, lambda k: max(0.15, min(3.5, k.scale)), time_offset=tl_s))
-                b_sc_lbl = f"bvkfs{b_idx}"
-                kf_ops = [f"scale=w='max(32,trunc(iw*({bs_expr})/2)*2)':h='max(32,trunc(ih*({bs_expr})/2)*2)':eval=frame"]
-                b_rots = [float(k.rotation) for k in bkfs]
-                if max(abs(r) for r in b_rots) > 0.2:
-                    br_expr = _build_pwl_expr(_sample_eased_kfs(bkfs, lambda k: float(k.rotation) * math.pi / 180.0, time_offset=tl_s))
-                    kf_ops.append(f"format=rgba,rotate='{br_expr}':c=none:ow=hypot(iw\\,ih):oh=hypot(iw\\,ih)")
-                b_opas = [max(0.0, min(1.0, float(k.opacity))) for k in bkfs]
-                if min(b_opas) < 0.99:
-                    bo_expr = _build_pwl_expr(_sample_eased_kfs(bkfs, lambda k: max(0.0, min(1.0, float(k.opacity))), time_offset=tl_s))
-                    kf_ops.append(f"format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*({bo_expr})'")
-                filters.append(f"{b_src_lbl}{','.join(kf_ops)}[{b_sc_lbl}]")
-                b_src_lbl = f"[{b_sc_lbl}]"
-            else:
-                if banim and (banim.in_type == "zoom_in" or banim.out_type == "zoom_out"):
-                    pts_bs: List[Tuple[float, float]] = [(tl_s, 0.82 if banim.in_type == "zoom_in" else 1.0)]
-                    if banim.in_type == "zoom_in":
-                        pts_bs.append((tl_s + min(banim.in_duration, tl_dur * 0.45), 1.0))
-                    if banim.out_type == "zoom_out":
-                        pts_bs.append((max(tl_s + 0.05, tl_e - min(banim.out_duration, tl_dur * 0.45)), 1.0))
-                        pts_bs.append((tl_e, 0.82))
-                    else:
-                        pts_bs.append((tl_e, 1.0))
-                    z_expr = _build_pwl_expr(pts_bs)
-                    bz_lbl = f"bvzm{b_idx}"
-                    filters.append(
-                        f"{b_src_lbl}scale=w='max(32,trunc(iw*({z_expr})/2)*2)':h='max(32,trunc(ih*({z_expr})/2)*2)':eval=frame[{bz_lbl}]"
-                    )
-                    b_src_lbl = f"[{bz_lbl}]"
-                brot = float(getattr(bclip.transform, "rotation", 0.0) or 0.0) % 360.0
+            # Keep fade/blur on the fixed-size image, before any animated scale.
+            b_ops = []
+            if b_pose is None:
+                brot = float(bclip.transform.rotation) % 360.0
                 if abs(brot) > 0.5 and abs(brot - 360.0) > 0.5:
-                    rad = brot * math.pi / 180.0
-                    b_rot_lbl = f"bvrot{b_idx}"
-                    filters.append(
-                        f"{b_src_lbl}format=rgba,rotate={rad:.5f}:c=none:ow=rotw({rad:.5f}):oh=roth({rad:.5f})[{b_rot_lbl}]"
-                    )
-                    b_src_lbl = f"[{b_rot_lbl}]"
+                    rad = math.radians(brot)
+                    b_ops.append(f"format=rgba,rotate={rad:.5f}:c=black@0:ow=rotw({rad:.5f}):oh=roth({rad:.5f})")
 
             if banim and (banim.in_type in ("fade", "blur_in") or banim.out_type == "fade"):
-                ba_ops: List[str] = ["format=rgba"]
+                b_ops.append("format=rgba")
                 if banim.in_type in ("fade", "blur_in"):
                     bd = min(banim.in_duration, tl_dur * 0.45)
                     if banim.in_type == "blur_in":
-                        ba_ops.append(f"gblur=sigma=6:enable='between(t,{tl_s:.3f},{tl_s + bd:.3f})'")
-                    ba_ops.append(f"fade=t=in:st={tl_s:.3f}:d={bd:.3f}:alpha=1")
+                        b_ops.append(f"gblur=sigma=6:enable='between(t,{tl_s:.3f},{tl_s + bd:.3f})'")
+                    b_ops.append(f"fade=t=in:st={tl_s:.3f}:d={bd:.3f}:alpha=1")
                 if banim.out_type == "fade":
                     fd = min(banim.out_duration, tl_dur * 0.45)
-                    ba_ops.append(f"fade=t=out:st={max(tl_s, tl_e - fd):.3f}:d={fd:.3f}:alpha=1")
-                b_an_lbl = f"bvan{b_idx}"
-                filters.append(f"{b_src_lbl}{','.join(ba_ops)}[{b_an_lbl}]")
-                b_src_lbl = f"[{b_an_lbl}]"
+                    b_ops.append(f"fade=t=out:st={max(tl_s, tl_e - fd):.3f}:d={fd:.3f}:alpha=1")
 
             bmode = getattr(bclip.transform, "blend_mode", "normal") or "normal"
-            if bmode == "normal" and not b_has_kfs and bclip.transform.opacity < 0.99:
-                b_op = f"bvop{b_idx}"
-                filters.append(
-                    f"{b_src_lbl}format=rgba,colorchannelmixer=aa={bclip.transform.opacity:.3f}[{b_op}]"
-                )
-                b_src_lbl = f"[{b_op}]"
-
-            if b_has_kfs:
-                bpx_expr = _build_pwl_expr(_sample_eased_kfs(bkfs, lambda k: k.pos_x, time_offset=tl_s))
-                bpy_expr = _build_pwl_expr(_sample_eased_kfs(bkfs, lambda k: k.pos_y, time_offset=tl_s))
-                base_ox = f"(W-w)/2+({bpx_expr})*{w / 2:.1f}"
-                base_oy = f"(H-h)/2+({bpy_expr})*{h / 2:.1f}"
+            if b_pose is not None:
+                b_ops = _motion_filters(b_pose, b_ops)
+                ox = f"'(W-w)/2+({b_pose.pos_x})*{w / 2:.1f}'"
+                oy = f"'(H-h)/2+({b_pose.pos_y})*{h / 2:.1f}'"
             else:
-                base_ox = f"(W-w)/2+{int(bclip.transform.pos_x * w / 2)}"
-                base_oy = f"(H-h)/2+{int(bclip.transform.pos_y * h / 2)}"
-            ox_inner, oy_inner = base_ox, base_oy
-            if banim and banim.in_type in ("slide_left", "slide_right", "slide_up", "slide_down"):
-                sd = max(0.1, min(banim.in_duration, tl_dur * 0.45))
-                prog = f"min(1\\,max(0\\,(t-{tl_s:.3f})/{sd:.3f}))"
-                if banim.in_type == "slide_left":
-                    ox_inner = f"{ox_inner}+(1-{prog})*{w}"
-                elif banim.in_type == "slide_right":
-                    ox_inner = f"{ox_inner}-(1-{prog})*{w}"
-                elif banim.in_type == "slide_up":
-                    oy_inner = f"{oy_inner}+(1-{prog})*{h}"
-                elif banim.in_type == "slide_down":
-                    oy_inner = f"{oy_inner}-(1-{prog})*{h}"
-            if banim and banim.out_type in ("slide_left", "slide_right", "slide_up", "slide_down"):
-                sd = max(0.1, min(banim.out_duration, tl_dur * 0.45))
-                ost = max(tl_s, tl_e - sd)
-                prog = f"min(1\\,max(0\\,(t-{ost:.3f})/{sd:.3f}))"
-                if banim.out_type == "slide_left":
-                    ox_inner = f"{ox_inner}-{prog}*{w}"
-                elif banim.out_type == "slide_right":
-                    ox_inner = f"{ox_inner}+{prog}*{w}"
-                elif banim.out_type == "slide_up":
-                    oy_inner = f"{oy_inner}-{prog}*{h}"
-                elif banim.out_type == "slide_down":
-                    oy_inner = f"{oy_inner}+{prog}*{h}"
-            ox = f"'{ox_inner}'"
-            oy = f"'{oy_inner}'"
+                if bmode == "normal" and bclip.transform.opacity < 0.99:
+                    b_ops.append(f"format=rgba,colorchannelmixer=aa={bclip.transform.opacity:.3f}")
+                ox = f"'(W-w)/2+{int(bclip.transform.pos_x * w / 2)}'"
+                oy = f"'(H-h)/2+{int(bclip.transform.pos_y * h / 2)}'"
+            if b_ops:
+                filters.append(f"{b_src_lbl}{','.join(b_ops)}[bvpose{b_idx}]")
+                b_src_lbl = f"[bvpose{b_idx}]"
 
             if bclip.mask.type in ("pen", "text"):
                 filters.append(f"{v_cur}split=2[penbase{b_idx}][penlayer{b_idx}]")
@@ -2272,6 +2092,7 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
                     f"vbg1_{b_idx}", f"vbg2_{b_idx}", f"bcnv_{b_idx}", f"bplc_{b_idx}", f"bbl_{b_idx}",
                 )
                 blend_pix = "gbrp10le" if use_10bit else "gbrp"
+                blend_opacity = 1.0 if b_pose else bclip.transform.opacity
                 filters.append(f"{v_cur}split=2[{v_bg1}][{v_bg2}]")
                 filters.append(
                     f"color=c={neutral_col}:s={w}x{h}:r={frame_rate(target_fps)}:d={max(tl_e + 0.2, total_v1_dur + 0.2):.3f}[{b_canv}]"
@@ -2281,7 +2102,7 @@ def _render_to_file(project, req, progress_cb, proc_cb, cancel_check, work_tmp_d
                 )
                 filters.append(
                     f"[{v_bg2}]format={blend_pix}[{v_bg2}rgb];"
-                    f"[{v_bg2}rgb][{b_placed}]blend=all_mode={bmode}:all_opacity={bclip.transform.opacity:.3f}:shortest=1,"
+                    f"[{v_bg2}rgb][{b_placed}]blend=all_mode={bmode}:all_opacity={blend_opacity:.3f}:shortest=1,"
                     f"format={clip_pix_fmt}[{b_bl}]"
                 )
                 filters.append(

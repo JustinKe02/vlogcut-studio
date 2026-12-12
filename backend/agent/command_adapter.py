@@ -27,6 +27,7 @@ from inspection_schemas import (
     SceneSegment,
     sec_to_us,
 )
+from services.export_settings import ASPECTS
 from models import (
     AudioClipSettings,
     ColorSettings,
@@ -965,7 +966,7 @@ def _exec_apply_edit_plan(
                               bool(plan.project_settings.get("official_lut"))) if story else
                    ColorSettings(lut_id=lut_id, lut_enabled=bool(lut_id))),
             transform=TransformSettings(scale=1.0, fit_mode=(
-                "cover" if story and plan.project_settings.get("target_aspect") in ("16:9", "9:16") else "contain"
+                "cover" if story and plan.project_settings.get("target_aspect") in ASPECTS else "contain"
             )),
             transition_in=TransitionSettings(type=tr_type, duration=tr_dur),  # type: ignore[arg-type]
             overlay_audio_enabled=(entry.audio_policy != "mute_broll"),
@@ -1005,7 +1006,7 @@ def _exec_apply_edit_plan(
             fresh = TimelineSequence(
                 id=new_seq_id, name=seq_name, clips=built_clips, subtitles=captions,
                 bgm_clips=beds if story else [],
-                aspect_ratio=aspect if aspect in ("16:9", "9:16") else proj.aspect_ratio,
+                aspect_ratio=aspect if aspect in ASPECTS else proj.aspect_ratio,
                 magnet_enabled=True, track_locks={}, track_hidden={}, track_muted={},
                 track_solo={}, track_volumes={}, track_pans={}, master_volume=1.0,
                 subtitle_track_count=proj.subtitle_track_count,

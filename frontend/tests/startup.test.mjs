@@ -13,7 +13,7 @@ const bundle = await build({
 const load = compileFunction(bundle.outputFiles[0].text, ['module', 'exports', 'window', 'fetch'])
 function start(fetch) {
   const module = { exports: {} }
-  load(module, module.exports, { setTimeout(fn) { fn() }, clearTimeout() {} }, fetch)
+  load(module, module.exports, { addEventListener() {}, setTimeout(fn) { fn() }, clearTimeout() {} }, fetch)
   return { ...module.exports, state: module.exports.useEditorStore.getState }
 }
 

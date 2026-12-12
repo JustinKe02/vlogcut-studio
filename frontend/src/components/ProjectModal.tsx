@@ -1,3 +1,4 @@
+import { canvasRatios, canvasLabels } from '../utils/canvasAspect'
 import React, { useEffect, useState } from 'react'
 import { Copy, Film, FolderOpen, HardDrive, History, Plus, Search, Trash2, X } from 'lucide-react'
 import { api } from '../api/client'
@@ -117,9 +118,7 @@ export const ProjectModal: React.FC = () => {
           onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void create() }} />
         <select aria-label="新草稿画幅" value={newRatio} disabled={busy}
           onChange={e => setNewRatio(e.target.value as AspectRatio)}>
-          <option value="16:9">16:9 横屏</option>
-          <option value="9:16">9:16 竖屏</option>
-          <option value="4:3">4:3</option>
+          {canvasRatios.map(r=><option key={r} value={r}>{r} {canvasLabels[r]}</option>)}
         </select>
         <button className="vc-primary" disabled={busy} onClick={create}><Plus size={16} />新建草稿</button>
       </div>

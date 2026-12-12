@@ -77,6 +77,7 @@ try {
   })
   const apiCalls = []
   const deliveryRequests = []
+  const speechRequests = []
   await page.routeWebSocket('**/*', () => {})
   await page.route('**/*', async (route) => {
     const request = route.request()
@@ -85,6 +86,13 @@ try {
     if (!url.pathname.startsWith('/api/')) return route.continue()
     const path = url.pathname
     apiCalls.push(request.method() + ' ' + path)
+    if (path === '/api/projects/editor-lab/transcribe') {
+      speechRequests.push(request.postDataJSON())
+      return route.fulfill({ json: {
+        id: 'asr-clip', project_id: fixture.id, kind: 'transcribe', status: 'queued',
+        title: '识别片段字幕', progress: 0, updated_at: 1,
+      } })
+    }
     if (path === '/api/system/text-mask') {
       const data = execFileSync(python, ['-B', '-c',
         'from tests.helpers import *\nfrom models import MaskSettings\nfrom services.pen_mask import preview_text\nimport base64\nb,w,h=preview_text(MaskSettings.model_validate_json(sys.stdin.buffer.read()))\nprint(json.dumps(dict(png=base64.b64encode(b).decode(),width=w,height=h)))'],
@@ -99,6 +107,14 @@ try {
         })),
       }})
       const options = request.postDataJSON().options
+      if (path.endsWith('/preflight-sequences')) return route.fulfill({ json:
+        request.postDataJSON().project.sequences.map(s=>({
+          id:s.id, sequence:s.name, aspect:s.aspect_ratio, duration:12,
+          dimensions:s.aspect_ratio==='1:1' ? (options.resolution==='4k' ? '2160×2160' : '1080×1080') : '1080×1350',
+          estimated_bytes:12000000,temp_bytes:300000,available_bytes:120000000000,
+          errors:s.id==='seq_main' ? ['原片缺失，请重连'] : [],warnings:[],
+        }))
+      })
       if (path.endsWith('/preflight')) return route.fulfill({ json: {
         duration:options.range_start == null ? 12 : options.range_end-options.range_start,
         aspect:'16:9', dimensions:options.resolution === '4k' ? '3840×2160' : '1920×1080', estimated_bytes:12000000,
@@ -113,6 +129,7 @@ try {
     const data = {
       '/api/system/info': { gpu_name: 'Test', nvenc_h264: false, projects_dir: 'mock-only' },
       '/api/system/fonts': { fonts: [] },
+      '/api/models/offline-status': { whisper_small_cached: true, whisper_medium_cached: false, whisper_large_cached: false },
       '/api/sfx': { items: [] },
       '/api/presets': { glossary_terms: [], video_presets: [], subtitle_presets: [] },
       '/api/projects': [{ id: fixture.id, name: fixture.name }],
@@ -213,11 +230,6 @@ try {
     await page.mouse.up()
     await settle()
   }
-  const marquee = async (from, to, key = 'Shift') => {
-    await page.keyboard.down(key)
-    try { await drag(from, to) }
-    finally { await page.keyboard.up(key) }
-  }
   const dragAsset = async (track, time) => {
     const rect = await page.locator('.vc-thumb').nth(3).boundingBox()
     await drag([rect.x + 20, rect.y + 28], await point(track, time), 25)
@@ -228,6 +240,7 @@ try {
     try {
       await reset(override)
       deliveryRequests.length = 0
+      speechRequests.length = 0
       await fn()
       console.log('PASS', name)
     } catch (error) {
@@ -421,6 +434,60 @@ try {
     await press('Control+z')
     assert.deepEqual((await snapshot()).main.map(c => c[1]), [0.5,5,10])
   })
+  await test('motion-curve-handles-time-and-speed-shortcuts',async()=>{
+    const read=()=>page.evaluate(()=>window.ed.getState().project.clips[0].keyframes)
+    await page.evaluate(()=>window.ed.getState().setPlayhead(.4))
+    await press('Alt+Shift+k')
+    await page.evaluate(()=>window.ed.getState().setPlayhead(2.4))
+    await press('Alt+Shift+k')
+    await press('Alt+k')
+    const graph=page.locator('.vc-motion')
+    await graph.getByLabel('关键帧属性').selectOption('opacity')
+    await graph.getByLabel('关键帧不透明度').fill('42')
+    await graph.getByLabel('关键帧不透明度').press('Enter')
+    assert.equal((await read())[1].opacity,.42)
+    await graph.getByTitle('上一个关键帧').click()
+    await graph.getByLabel('关键帧缓动曲线').selectOption('bezier')
+    const handle=graph.getByLabel('控制点 1')
+    const box=await handle.boundingBox()
+    const before=(await snapshot()).undo
+    await drag([box.x+5,box.y+5],[box.x+36,box.y-46])
+    const first=(await read())[0]
+    assert.ok(first.bezier[0]>.33 && first.bezier[1]>.3)
+    assert.equal((await snapshot()).undo,before+1)
+    if (process.env.VLOGCUT_MOTION_SCREENSHOT)
+      await graph.screenshot({path:process.env.VLOGCUT_MOTION_SCREENSHOT})
+    const point=graph.getByLabel('第 1 个画面关键帧')
+    await point.press('ArrowRight')
+    assert.ok(Math.abs((await read())[0].time-.44)<.00001)
+    await page.evaluate(()=>window.ed.getState().undo())
+    assert.equal((await read())[0].time,.4)
+    await page.evaluate(()=>document.activeElement?.blur())
+    await press('Shift+b')
+    assert.equal(await page.getByRole('button',{name:'曲线变速',exact:true}).getAttribute('aria-pressed'),'true')
+    await page.evaluate(()=>window.ed.getState().updateClipSpeed('A',2))
+    assert.deepEqual((await read()).map(k=>k.time),[.2,1.2])
+  })
+  await test('motion-adjacent-frames-mask-transform-and-volume',async()=>{
+    const frames=await page.evaluate(()=>{
+      const get=window.ed.getState
+      get().mutateProject(p=>({...p,fps:60}))
+      get().updateClipMask('A',{type:'circle'})
+      for (const n of [3,4,5,4]) {
+        get().setPlayhead(n/60)
+        get().addMaskKeyframeAtPlayhead('A')
+        get().addKeyframeAtPlayhead('A')
+        get().addBgmVolumeKeyframe('bgm',n/60,.8)
+      }
+      get().updateClipTransform('A',{scale:1.4})
+      get().updateClipMask('A',{center_x:.6})
+      const p=get().project
+      return [p.clips[0].keyframes,p.clips[0].mask.keyframes,p.bgm_clips[0].volume_keyframes]
+    })
+    for(const kfs of frames) assert.deepEqual(kfs.map(k=>Math.round(k.time*60)),[3,4,5])
+    assert.equal(frames[0][1].scale,1.4)
+    assert.equal(frames[1][1].center_x,.6)
+  })
   await test('music-fit-edit-repeated-beats-and-cut', async () => {
     await page.evaluate(()=>window.ed.getState().selectBgm('bgm'))
     const music=()=>page.evaluate(()=>window.ed.getState().project.bgm_clips[0])
@@ -504,6 +571,60 @@ try {
     })
     assert.deepEqual(merged,[[0,'TEST 早',4],[1,'保留',3.5],[0,'晚',6]])
   })
+  await test('versions-multi-aspect-undo-and-subset-export', async () => {
+    await page.getByRole('button',{name:'另建多个画幅版本'}).click()
+    const modal = page.getByRole('dialog',{name:'另建多个画幅版本'})
+    const confirm = modal.getByRole('button',{name:'确定'})
+    assert.ok(await modal.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'version dialog should wrap its text')
+    assert.ok(await confirm.isDisabled())
+    assert.equal(await modal.getByRole('button',{name:/^另建 /}).count(),7)
+    for (const ratio of ['1:1','4:5']) await modal.getByLabel('另建 '+ratio,{exact:true}).click()
+    await modal.getByLabel('新版本画面适配').selectOption('cover')
+    await confirm.click()
+    await settle()
+    const read = () => page.evaluate(()=>window.ed.getState().project)
+    const p = await read()
+    assert.equal(p.aspect_ratio,'1:1')
+    assert.deepEqual(p.sequences.map(s=>s.aspect_ratio),['16:9','1:1','4:5'])
+    assert.equal(p.sequences[0].clips[0].transform.fit_mode,fixture.clips[0].transform.fit_mode)
+    assert.equal(p.sequences[2].subtitle_style.pos_y,.78)
+    assert.ok(p.clips.filter(c=>c.track==='V1').every(c=>c.transform.fit_mode==='cover'))
+    assert.deepEqual(p.clips.find(c=>c.track==='V2').transform,fixture.clips.find(c=>c.track==='V2').transform)
+    const box = await page.locator('.vc-picture').boundingBox()
+    assert.ok(Math.abs(box.width - box.height) < 1.5)
+    assert.equal((await snapshot()).undo,1)
+    await press('Control+z')
+    assert.equal((await read()).aspect_ratio,'16:9')
+    await page.evaluate(()=>window.ed.getState().redo())
+    assert.deepEqual((await read()).sequences.map(s=>s.id),p.sequences.map(s=>s.id))
+    await press('Control+e')
+    const dialog = page.locator('.vc-export-dialog')
+    await dialog.getByRole('button',{name:'分享 1080P'}).click()
+    const list = dialog.locator('.vc-export-versions')
+    await list.locator('summary').click()
+    await list.getByText(/1080×1080/).waitFor()
+    const batch = dialog.getByRole('button',{name:/批量导出所选/})
+    assert.ok(await batch.isDisabled())
+    await list.getByText('清空选择').click()
+    assert.ok(await batch.isDisabled())
+    await list.getByText('仅选可导出').click()
+    assert.match(await list.innerText(), /24.00 MB/)
+    assert.ok(await batch.isEnabled())
+    await list.getByLabel('导出版本 '+p.sequences[2].name).uncheck()
+    await dialog.getByRole('button',{name:'留存 4K'}).click()
+    assert.ok(await batch.isDisabled())
+    await list.getByText(/2160×2160/).waitFor()
+    assert.match(await list.innerText(), /12.00 MB/)
+    if (process.env.VLOGCUT_VERSIONS_SCREENSHOT) await dialog.screenshot({path:process.env.VLOGCUT_VERSIONS_SCREENSHOT})
+    await list.locator('summary').click()
+    assert.match(await batch.innerText(),/所选 1 个序列/)
+    await Promise.all([page.waitForResponse(r=>new URL(r.url()).pathname.endsWith('/export/batch-sequences')),batch.click()])
+    const req = deliveryRequests.at(-1).data
+    assert.deepEqual(req.sequence_ids,[p.sequences[1].id])
+    assert.equal(req.export_opts.resolution,'4k')
+    assert.equal(req.export_opts.range_start,null)
+    await dialog.getByLabel('关闭导出窗口').click()
+  })
   await test('delivery-selected-preflight-submit', async () => {
     await page.evaluate(() => { window.ed.getState().setTimelineIn(.6); window.ed.getState().setTimelineOut(1.4) })
     await page.mouse.click(...await point('V1',6), {button:'right'})
@@ -528,7 +649,7 @@ try {
     await dialog.getByLabel('网络播放优化').uncheck()
     await dialog.getByText(/预计成片/).waitFor()
     if (process.env.VLOGCUT_EXPORT_SCREENSHOT) await dialog.screenshot({path:process.env.VLOGCUT_EXPORT_SCREENSHOT})
-    await Promise.all([page.waitForResponse(r => r.url().endsWith('/export/mp4')), submit.click()])
+    await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname.endsWith('/export/mp4')), submit.click()])
     await settle()
     const req = deliveryRequests.at(-1)
     assert.ok(req.path.endsWith('/export/mp4'))
@@ -562,7 +683,7 @@ try {
     await dialog.getByLabel('音频质量').selectOption('128k')
     await dialog.getByLabel('音频采样率').selectOption('44100')
     await dialog.getByText(/预计成片/).waitFor()
-    await Promise.all([page.waitForResponse(r => r.url().endsWith('/export/batch-sequences')),
+    await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname.endsWith('/export/batch-sequences')),
       dialog.getByRole('button', {name:/批量导出全部/}).click()])
     await settle()
     const req = deliveryRequests.at(-1)
@@ -640,6 +761,61 @@ try {
         snapPosition(.34,'x',600,v,false),snapPosition(.097,'y',600,v,false),p.panX+.25*p.scale,p.panY-.38*p.scale]
     })
     assert.deepEqual(cases,[.43,.44,.44,1/3,.1,.25,-.38])
+  })
+  for (const track of ['V1', 'V2']) await test('motion-canvas-keyframe-drag-'+track, async () => {
+    await page.evaluate(track => {
+      const img=document.createElement('canvas')
+      img.width=512;img.height=288
+      const ctx=img.getContext('2d')
+      ctx.fillStyle='red';ctx.fillRect(0,0,512,288)
+      const p=structuredClone(window.ed.getState().project)
+      Object.assign(p.assets[0],{media_type:'image',image_url:img.toDataURL(),width:512,height:288})
+      p.clips=p.clips.slice(0,1);p.subtitles=[];p.bgm_clips=[];p.magnet_enabled=false
+      Object.assign(p.clips[0],{timeline_start:1,track,keyframes:[
+        {id:'k0',time:0,pos_x:0,pos_y:0,rotation:0,scale:1,opacity:1,easing:'linear'},
+        {id:'k2',time:2,pos_x:.4,pos_y:.2,rotation:60,scale:1.6,opacity:1,easing:'linear'},
+      ]})
+      window.ed.setState({project:p,playhead:2,magnetEnabled:false})
+    },track)
+    const read=()=>page.evaluate(()=>window.ed.getState().project.clips[0].keyframes)
+    const endpoints=await read()
+    const knob=page.locator('[title^="左右拖动自由旋转画面"]')
+    const scale=page.locator('[title^="拖动缩放当前画面（"]')
+    const resetButton=page.locator('[title="重置画布位置与缩放"]')
+    await knob.waitFor()
+    await resetButton.waitFor()
+    const pic=await page.locator('.vc-picture').boundingBox()
+    const mid=[pic.x+pic.width/2,pic.y+pic.height/2]
+    const knobRect=await knob.boundingBox()
+    const kx=knobRect.x+knobRect.width/2,ky=knobRect.y+knobRect.height/2
+    await page.mouse.move(kx,ky)
+    await page.mouse.down()
+    await settle()
+    assert.match(await knob.innerText(),/30\.0°/)
+    await page.mouse.move(kx+30,ky,{steps:5})
+    await page.mouse.up()
+    await settle()
+    const near=(a,b,eps=.01)=>assert.ok(Math.abs(a-b)<eps, a+' vs '+b)
+    const keys=await read()
+    assert.equal(keys.length,3)
+    near(keys[1].time,1)
+    near(keys[1].rotation,30+Math.atan2(30,mid[1]-ky)*180/Math.PI,1.5)
+    await drag(mid,[mid[0]+pic.width*.05,mid[1]])
+    const moved=(await read())[1]
+    near(moved.pos_x,.3)
+    near(moved.pos_y,.1)
+    const scaleRect=await scale.boundingBox()
+    const sx=scaleRect.x+scaleRect.width/2,sy=scaleRect.y+scaleRect.height/2
+    await drag([sx,sy],[sx+20,sy])
+    const scaled=(await read())[1]
+    near(scaled.scale,1.3+20/Math.max(120,pic.width*.7))
+    await resetButton.click()
+    await settle()
+    const reset=await read()
+    assert.equal(reset.length,3)
+    assert.deepEqual([reset[0],reset[2]],endpoints)
+    assert.deepEqual([reset[1].rotation,reset[1].scale,reset[1].pos_x,reset[1].pos_y],[0,1,0,0])
+    assert.equal(await resetButton.count(),0)
   })
   await test('effects-region-drag-key-split-and-cover', async () => {
     await page.evaluate(() => {
@@ -1081,7 +1257,7 @@ try {
     assert.equal(s.overlay.find((c) => c[0] === 'B')?.[1], 6)
     assert.equal(s.undo, 1)
   })
-  await test('drag-playhead-empty-and-cross-track', async () => {
+  await test('drag-playhead-line-on-empty-and-cross-track', async () => {
     await page.mouse.move(...await point('T1', 5))
     await page.mouse.down()
     try {
@@ -1099,7 +1275,7 @@ try {
     await settle()
     const after = await snapshot()
     assert.deepEqual([after.playhead, after.skim, after.undo], [1.6, 8, 0])
-  }, { skimmerEnabled: true, previewMode: 'source', sourcePreviewAssetId: 'A' })
+  }, { playhead: 5, skimmerEnabled: true, previewMode: 'source', sourcePreviewAssetId: 'A' })
   await test('drag-playhead-through-clips', async () => {
     const before = await snapshot()
     for (const lane of ['V1', 'V2', 'A1', 'T1']) {
@@ -1130,7 +1306,7 @@ try {
     await scroll.evaluate(el => { el.scrollLeft = 0 })
     await drag([left + 100, rulerY], [left - 20, y])
     assert.equal((await snapshot()).playhead, 0)
-  }, { pxPerSec: 200 })
+  }, { playhead: 4, pxPerSec: 200 })
   await test('drag-playhead-outside-and-back', async () => {
     const [x] = await point('A1', 8)
     await page.mouse.move(...await point('A1', 5))
@@ -1143,21 +1319,34 @@ try {
     } finally { await page.mouse.up() }
     await settle()
     assert.equal((await snapshot()).playhead, 3)
-  })
+  }, { playhead: 5 })
   await test('drag-marquee-only-overlay', async () => {
-    await marquee(await point('V2', 3.75), await point('V2', 1.5))
+    await drag(await point('V2', 3.75), await point('V2', 1.5))
     assert.deepEqual((await snapshot()).selection, [['overlay'], [], []])
     assert.equal((await snapshot()).playhead, 2)
   })
   await test('drag-marquee-additive', async () => {
-    await marquee(await point('V2', 3.75), await point('V2', 1.5), 'Control')
+    await page.keyboard.down('Control')
+    try { await drag(await point('V2', 3.75), await point('V2', 1.5)) }
+    finally { await page.keyboard.up('Control') }
     const s = await snapshot()
     assert.deepEqual(s.selection, [['A', 'overlay'], [], []])
     assert.equal(s.playhead, 2)
   })
   await test('drag-marquee-multitrack', async () => {
-    await marquee(await point('T1', 3.75), await point('A1', 1.5))
+    await page.mouse.move(...await point('T1', 3.75))
+    await page.mouse.down()
+    try {
+      await settle()
+      assert.equal((await snapshot()).playhead, 2)
+      await page.mouse.move(...await point('A1', 1.5), { steps: 10 })
+      await settle()
+      assert.equal(await page.locator('.tl-marquee').count(), 1)
+      assert.equal((await snapshot()).playhead, 2)
+    } finally { await page.mouse.up() }
+    await settle()
     const s = await snapshot()
+    assert.deepEqual([s.playhead, s.undo], [2, 0])
     assert.deepEqual(
       s.selection.map((ids) => ids.sort()),
       [['A', 'overlay'], ['sub'], ['bgm']],
@@ -1256,7 +1445,7 @@ try {
   await test(
     'drag-marquee-locked',
     async () => {
-      await marquee(await point('T1', 3.75), await point('A1', 1.5))
+      await drag(await point('T1', 3.75), await point('A1', 1.5))
       const s = await snapshot()
       assert.deepEqual(s.selection, [['A'], ['sub'], []])
     },
@@ -1387,7 +1576,7 @@ try {
     assert.equal(s.undo, 1)
   })
   await test('drag-magnetic-multitrack', async () => {
-    await marquee(await point('T1', 3.75), await point('A1', 1.5))
+    await drag(await point('T1', 3.75), await point('A1', 1.5))
     await drag(await point('V1', 1.25), await point('V1', 6.1))
     const s = await snapshot()
     assert.deepEqual(
@@ -1553,6 +1742,166 @@ try {
     assert.equal(s.undo, 1)
     await press('Control+z')
     assert.equal((await snapshot()).overlay.length, 1)
+  })
+  const clipMenu = page.getByRole('group', { name: '视频片段菜单' })
+  const menuButton = name => clipMenu.getByRole('button', { name, exact: true })
+  const rightClickClip = async (lane = 'V1', time = 6) => {
+    await page.mouse.click(...await point(lane, time), { button: 'right' })
+    await clipMenu.waitFor()
+  }
+  const openSpeechPanel = async () => {
+    await page.locator('button[title="文本"]').first().click()
+    const tab = page.getByRole('button', { name: '转写与停顿' })
+    if (await tab.getAttribute('aria-expanded') !== 'true') await tab.click()
+  }
+  const submitSpeech = async (button = menuButton('识别字幕')) => {
+    await button.click()
+    await page.waitForFunction(() => window.ed.getState().tasks.some(t => t.id === 'asr-clip'))
+    assert.equal(speechRequests.length, 1)
+    return speechRequests[0]
+  }
+  const assertSpeechBatch = (request, clipIds, assetIds) => {
+    assert.equal(request.clip_id, undefined)
+    assert.deepEqual(request.clip_ids?.slice().sort(), clipIds)
+    assert.deepEqual(request.asset_ids.slice().sort(), assetIds)
+  }
+  await test('menu-speech-clip-only', async () => {
+    await rightClickClip('V2', 1.6)
+    assert.deepEqual(await submitSpeech(), {
+      asset_ids: ['D'], clip_id: 'overlay', model_size: 'small', language: 'zh',
+      min_silence_sec: 0.65, detect_silence: true,
+    })
+    assert.equal((await snapshot()).undo, 0)
+    assert.ok(!await clipMenu.isVisible())
+  })
+  await test('menu-speech-select-all', async () => {
+    await press('Control+a')
+    const selected = (await snapshot()).selection
+    assert.deepEqual(selected[0].slice().sort(), ['A', 'B', 'C', 'overlay'])
+    await rightClickClip('V1', 6)
+    const hint = await menuButton('识别字幕').innerText()
+    assertSpeechBatch(await submitSpeech(), ['A', 'B', 'C', 'overlay'], ['A', 'B', 'C', 'D'])
+    assert.match(hint, /4\s*段/)
+    assert.deepEqual((await snapshot()).selection, selected)
+  })
+  await test('menu-speech-marquee-reused-source', async () => {
+    await drag(await point('T1', 3.75), await point('A1', 1.5))
+    assert.deepEqual((await snapshot()).selection.map(ids => ids.sort()), [['A', 'overlay'], ['sub'], ['bgm']])
+    await rightClickClip('V2', 1.6)
+    assertSpeechBatch(await submitSpeech(), ['A', 'overlay'], ['A'])
+  }, { project: { ...fixture, clips: fixture.clips.map(c => c.id === 'overlay' ? { ...c, asset_id: 'A' } : c) } })
+  await test('menu-speech-outside-selection', async () => {
+    await drag(await point('T1', 3.75), await point('A1', 1.5))
+    assert.deepEqual((await snapshot()).selection[0].sort(), ['A', 'overlay'])
+    await rightClickClip('V1', 6)
+    const request = await submitSpeech()
+    assert.deepEqual([request.clip_id, request.clip_ids, request.asset_ids], ['B', undefined, ['B']])
+  })
+  const mixedSpeechSelection = {
+    selectedClipId: 'B', selectedClipIds: ['B', 'A', 'C', 'overlay', 'disabled', 'compound'],
+    project: {
+      ...fixture,
+      assets: fixture.assets.map(a => a.id === 'B' ? { ...a, has_audio: false } :
+        a.id === 'C' ? { ...a, media_type: 'image' } : a),
+      clips: [...fixture.clips,
+        { ...fixture.clips[0], id: 'disabled', timeline_start: 12, disabled: true },
+        { ...fixture.clips[0], id: 'compound', timeline_start: 16, is_compound: true }],
+    },
+  }
+  await test('menu-speech-selected-silent-clip', async () => {
+    await rightClickClip('V1', 6)
+    const hint = await menuButton('识别字幕').innerText()
+    assertSpeechBatch(await submitSpeech(), ['A', 'overlay'], ['A', 'D'])
+    assert.match(hint, /2\s*段/)
+  }, mixedSpeechSelection)
+  await test('menu-speech-single-audible-in-selection', async () => {
+    await rightClickClip('V1', 6)
+    const request = await submitSpeech()
+    assert.deepEqual([request.clip_id, request.clip_ids, request.asset_ids], ['A', undefined, ['A']])
+  }, { ...mixedSpeechSelection, selectedClipIds: ['B', 'A', 'C'] })
+  await test('menu-speech-panel-mixed-selection', async () => {
+    await openSpeechPanel()
+    const submit = page.getByRole('button', { name: '识别所选片段' })
+    assert.ok(await submit.isEnabled())
+    assert.match(await page.locator('.vc-script').innerText(), /已选\s*6\s*段视频，可识别\s*2\s*段/)
+    assertSpeechBatch(await submitSpeech(submit), ['A', 'overlay'], ['A', 'D'])
+  }, mixedSpeechSelection)
+  await test('menu-speech-panel-whole-assets', async () => {
+    await press('Control+a')
+    await openSpeechPanel()
+    const request = await submitSpeech(page.getByRole('button', { name: '识别全部素材' }))
+    assert.equal(request.clip_id, undefined)
+    assert.equal(request.clip_ids, undefined)
+    assert.deepEqual(request.asset_ids.slice().sort(), ['A', 'B', 'C', 'D'])
+  }, { project: { ...fixture, clips: fixture.clips.filter(c => c.track === 'V1') } })
+  await test('menu-speech-silent-clip', async () => {
+    await page.evaluate(() => {
+      const project = structuredClone(window.ed.getState().project)
+      project.assets.find(a => a.id === 'B').has_audio = false
+      window.ed.setState({ project })
+    })
+    await rightClickClip()
+    assert.ok(await menuButton('识别字幕').isDisabled())
+    assert.match(await clipMenu.innerText(), /无可识别音轨/)
+    await press('Escape')
+    assert.ok(!await clipMenu.isVisible())
+    assert.equal(speechRequests.length, 0)
+  })
+  await test('menu-speech-settings-shared', async () => {
+    await openSpeechPanel()
+    const model = page.getByLabel('识别模型')
+    const language = page.getByLabel('语音识别语言')
+    try {
+      await model.selectOption('medium')
+      await page.getByRole('button', { name:'识别所选片段' }).click()
+      await page.waitForFunction(() => window.ed.getState().toast?.text.includes('Medium 未就绪'))
+      assert.equal(speechRequests.length, 0)
+      await model.selectOption('auto')
+      await language.selectOption('en')
+      await rightClickClip()
+      const request = await submitSpeech()
+      assert.deepEqual([request.language, request.clip_id, request.model_size], ['en', 'B', 'small'])
+    } finally {
+      await model.selectOption('auto')
+      await language.selectOption('zh')
+    }
+  })
+  await test('menu-clip-video-audio-tracks', async () => {
+    const readClip = () => page.evaluate(() => window.ed.getState().project.clips.find(c => c.id === 'B'))
+    await rightClickClip()
+    await menuButton('画面').click()
+    await menuButton('顺时针旋转 90°').click()
+    assert.equal((await readClip()).transform.rotation, 90)
+    await rightClickClip()
+    await menuButton('音频').click()
+    await menuButton('开启人声增强').click()
+    assert.equal((await readClip()).audio.voice_enhance, true)
+    await rightClickClip()
+    await menuButton('轨道').click()
+    await menuButton('将片段设为入出点范围').click()
+    assert.deepEqual((await snapshot()).range, [4, 8])
+    await rightClickClip()
+    await menuButton('画面').click()
+    await menuButton('2×').click()
+    assert.equal((await readClip()).speed, 2)
+    await press('Control+z')
+    assert.equal((await readClip()).speed, 1)
+    await rightClickClip()
+    await menuButton('轨道').click()
+    await menuButton('移至新建视频轨 (V3)').click()
+    assert.equal((await readClip()).track, 'V3')
+  })
+  await test('menu-clip-click-position', async () => {
+    await rightClickClip()
+    await menuButton('在此处添加标记').click()
+    assert.equal(await page.evaluate(() => window.ed.getState().project.markers.at(-1).time), 6)
+    await rightClickClip('V1', 5)
+    await menuButton('在此处添加字幕').click()
+    assert.deepEqual((await snapshot()).subs.at(-1).slice(1), [5, 8])
+    await rightClickClip('V1', 7)
+    await menuButton('预览原素材对应片段').click()
+    const s = await snapshot()
+    assert.deepEqual([s.mode, s.source], ['source', [3, 0, 4]])
   })
   await test('menu-paste-to-track', async () => {
     await press('Control+c')

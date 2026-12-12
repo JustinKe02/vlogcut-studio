@@ -95,6 +95,14 @@ export const ExportModal: React.FC = () => {
   const exportSelection = useEditorStore(s => s.exportSelection)
   const [burnSubtitles, setBurnSubtitles] = useState(true)
   const [exportSrt, setExportSrt] = useState(true)
+  const [batchOpen, setBatchOpen] = useState(false)
+  const [excluded, setExcluded] = useState<string[]>([])
+  const [batchCheck, setBatchCheck] = useState<{
+    project: typeof project
+    options: ExportOptions
+    rows: Awaited<ReturnType<typeof api.preflightSequences>>
+  } | null>(null)
+  const [batchError, setBatchError] = useState('')
 
   const dialog = useRef<HTMLDialogElement>(null)
   const [submitting, setSubmitting] = useState(false)
@@ -119,6 +127,8 @@ export const ExportModal: React.FC = () => {
       setMp4Name(project.name)
       patchDelivery({ fps:closestRate(project.fps) })
       setExportIoOnly(!!exportSelection)
+      setBatchOpen(false)
+      setExcluded([])
       setSubmitError('')
     }
   }, [exportModalOpen, exportModalTab, project?.id, exportSelection])
@@ -148,6 +158,21 @@ export const ExportModal: React.FC = () => {
   }), [delivery, mp4Name, project?.name, outputDir, isVideo, visual, burnSubtitles, exportSrt,
     partial, timelineIn, timelineOut])
   const check = preflight?.options === options && preflight.project === project ? preflight.report : null
+  // Keep a subset selected when the user collapses the list or changes encoding.
+  const customBatch = batchOpen || excluded.length > 0
+  const checkVersions = exportModalOpen && tab === 'mp4' && !partial && customBatch
+  useEffect(() => {
+    setBatchCheck(null)
+    setBatchError('')
+    if (!project || !checkVersions || validateDelivery(options)) return
+    let current = true
+    const timer = window.setTimeout(() => {
+      api.preflightSequences(project, options)
+        .then(rows => { if (current) setBatchCheck({project, options, rows}) })
+        .catch(e => { if (current) setBatchError(String(e)) })
+    }, 250)
+    return () => { current = false; window.clearTimeout(timer) }
+  }, [project, checkVersions, options])
 
   useEffect(() => {
     setPreflight(null)
@@ -185,13 +210,22 @@ export const ExportModal: React.FC = () => {
   const action = partial ? (exportSelection ? '导出所选片段' : '导出选区') :
     isVideo ? '导出完整视频' : '导出 ' + exportFormat.toUpperCase()
   const formatInfo = [exportFormat.toUpperCase(), ...(isVideo ? [
-    delivery.resolution === 'original' ? '原始尺寸' : delivery.resolution,
+    delivery.resolution === 'original' ? '原始尺寸' : delivery.resolution.toUpperCase(),
     delivery.fps + ' fps',
   ] : exportFormat === 'gif' ? ['15 fps'] : [delivery.audio_sample_rate/1000 + ' kHz'])].join('　')
   const canExport = !submitting && Boolean(check && !check.errors.length)
   const summary = tab === 'jianying' ? '剪映草稿 · ' + (project.active_sequence_name || '当前序列') :
     rangeLabel + ' · ' + durationLabel(duration) + ' · ' + exportFormat.toUpperCase()
   const sequences = project.sequences || []
+  const rows = batchCheck?.project === project && batchCheck.options === options ? batchCheck.rows : null
+  const selected = rows?.filter(row => !excluded.includes(row.id)) ?? []
+  const batchIds = customBatch ? selected.map(row => row.id) : sequences.map(s => s.id)
+  const batchLabel = (customBatch ? '所选 ' : '全部 ') + batchIds.length + ' 个序列'
+  const canBatch = !partial && !submitting && batchIds.length > 0 &&
+    (customBatch ? selected.every(row => !row.errors.length) : canExport)
+  const bytes = selected.reduce((sum,row) => sum + row.estimated_bytes, 0)
+  const scratch = selected.reduce((peak,row) => Math.max(peak,row.temp_bytes), 0)
+  const spaceLow = selected.some(row => row.available_bytes != null && row.available_bytes < bytes + 64 * 1024**2)
   const gpuLabel = systemInfo?.gpu_name || 'GPU'
 
   const handlePickOutputDir = async () => {
@@ -248,11 +282,11 @@ export const ExportModal: React.FC = () => {
     }
   }
 
-  const handleExportMp4 = () => submit(() => api.exportMp4(project.id, options))
+  const handleExportMp4 = () => submit(() => api.exportMp4(project.id, options, confirmedRevision(project)))
   const handleBatchExportSequences = () => {
-    if (sequences.length <= 1 || partial) return
-    return submit(() => api.exportBatchSequences(project.id, sequences.map(s => s.id), options),
-      `全部 ${sequences.length} 个序列 · ${exportFormat.toUpperCase()}`)
+    if (sequences.length <= 1 || !canBatch) return
+    return submit(() => api.exportBatchSequences(project.id, batchIds, options, confirmedRevision(project)),
+      batchLabel + ' · ' + exportFormat.toUpperCase())
   }
 
   const resultWarnings = Array.isArray(activeTask?.result?.warnings)
@@ -410,7 +444,8 @@ export const ExportModal: React.FC = () => {
                   aria-pressed={exportFormat === fmt}>{fmt.toUpperCase()}</button>)}
               </div>
 
-              <DeliveryPanel value={delivery} patch={patchDelivery} gpuLabel={gpuLabel} projectFps={project.fps} />
+              <DeliveryPanel value={delivery} patch={patchDelivery} gpuLabel={gpuLabel} projectFps={project.fps}
+                wide={project.aspect_ratio === '2.35:1'} />
 
               <div className="vc-export-subs">
                 {visual && (
@@ -467,6 +502,34 @@ export const ExportModal: React.FC = () => {
                 {check?.errors.map(e => <div key={e} className="text-rose-300 break-words">{e}</div>)}
                 {check?.warnings.map(w => <div key={w} className="text-amber-300 break-words">{w}</div>)}
               </div>
+              {sequences.length > 1 && !partial && (
+                <details className="vc-export-versions" open={batchOpen} onToggle={e => setBatchOpen(e.currentTarget.open)}>
+                  <summary>选择批量导出的版本
+                    <span>{rows ? '已选 '+selected.length+' / '+rows.length : sequences.length+' 个序列'}</span>
+                  </summary>
+                  {!rows ? <p role="status">{validateDelivery(options) || batchError || '正在逐个检查版本…'}</p> : <>
+                    <div className="vc-version-tools">
+                      <button onClick={()=>setExcluded([])}>全选</button>
+                      <button onClick={()=>setExcluded(rows.map(r=>r.id))}>清空选择</button>
+                      <button onClick={()=>setExcluded(rows.filter(r=>r.errors.length).map(r=>r.id))}>仅选可导出</button>
+                      <span>按列表顺序逐个导出</span>
+                    </div>
+                    {rows.map(row => <label key={row.id}>
+                      <input type="checkbox" checked={!excluded.includes(row.id)} aria-label={'导出版本 '+row.sequence}
+                        onChange={e=>setExcluded(e.target.checked ? excluded.filter(id=>id!==row.id) : [...excluded,row.id])}/>
+                      <span className="truncate" title={row.sequence}>{row.sequence}</span>
+                      <span>{row.aspect}　{row.dimensions}　{durationLabel(row.duration)}</span>
+                      {row.errors.map(error=><small key={error} className="text-rose-300">{error}</small>)}
+                      {row.warnings.map(warning=><small key={warning} className="text-amber-300">{warning}</small>)}
+                    </label>)}
+                    <p aria-live="polite">{selected.length
+                      ? '成片合计约 '+fileSize(bytes)+(scratch ? '　工程盘临时空间最高约 '+fileSize(scratch) : '')
+                      : '请至少选择一个版本'}
+                      {spaceLow && <span className="text-amber-300">　输出盘可用空间偏紧</span>}
+                    </p>
+                  </>}
+                </details>
+              )}
             </>
           )}
 
@@ -554,10 +617,10 @@ export const ExportModal: React.FC = () => {
           url={typeof activeTask?.result?.mp4_url === 'string' ? activeTask.result.mp4_url : undefined}
           disabled={tab === 'mp4' ? !canExport : !draftReport || draftReport.errors.length > 0}>
           {tab === 'mp4' && sequences.length > 1 && (
-            <button onClick={handleBatchExportSequences} disabled={!canExport || partial}
+            <button onClick={handleBatchExportSequences} disabled={!canBatch}
               className="vc-btn vc-export-batch"
-              title={partial ? '选择整条时间线后，可批量导出完整序列' : '依次渲染当前工程的全部时间线'}>
-              <Layers size={15} />批量导出全部 {sequences.length} 个序列
+              title={partial ? '选择整条时间线后，可批量导出完整序列' : '依次渲染'+batchLabel}>
+              <Layers size={15} />批量导出{batchLabel}
             </button>
           )}
         </ExportFooter>

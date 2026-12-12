@@ -1,10 +1,14 @@
 """One set of delivery settings for preflight, FFmpeg and post-render checks."""
 from fractions import Fraction
+from typing import get_args
+
+from models import CanvasAspect
 
 VIDEO_FORMATS = ("mp4", "mov", "mxf")
 VISUAL_FORMATS = (*VIDEO_FORMATS, "gif")
 AUDIO_FORMATS = ("mp3", "wav", "flac", "m4a")
 RESOLUTIONS = {"480p": 480, "720p": 720, "1080p": 1080, "2k": 1440, "4k": 2160}
+ASPECTS = {name: float(a)/float(b) for name in get_args(CanvasAspect) for a,b in [name.split(":")]}
 
 
 def frame_rate(value):
@@ -17,6 +21,7 @@ def frame_rate(value):
 def dimensions(aspect, resolution, project=None):
     """Follow the canvas ratio. Original follows the first visible source's short side, capped at UHD."""
     short = RESOLUTIONS.get(resolution, 1080)
+    max_long = 2 * round(short * 8 / 9)
     if resolution == "original" and project is not None:
         from services.storage import expand_compound_clips
         assets = {a.id: a for a in project.assets}
@@ -27,11 +32,13 @@ def dimensions(aspect, resolution, project=None):
             if not clip.disabled and asset and asset.height and asset.width:
                 height = asset.height // 2 if asset.alpha_packed else asset.height
                 short = max(16, min(2160, min(asset.width, height) // 2 * 2))
+                max_long = min(3840, max(asset.width, height) // 2 * 2)
                 break
-    if aspect == "4:3":
-        return 2 * round(short * 2 / 3), short
-    long = 2 * round(short * 8 / 9)
-    return (short, long) if aspect == "9:16" else (long, short)
+    ratio = ASPECTS.get(aspect, 16/9)
+    stretch = max(ratio, 1/ratio)
+    long = max(16, min(max_long, 2*round(short*stretch/2)))
+    short = max(16, min(short, 2*round(long/stretch/2)))
+    return (short, long) if ratio < 1 else (long, short)
 
 
 def container(req):

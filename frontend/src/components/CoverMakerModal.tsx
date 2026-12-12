@@ -1,3 +1,4 @@
+import { canvasSize } from '../utils/canvasAspect'
 import React, { useEffect, useRef, useState } from 'react'
 import { Download, FolderOpen, Image as ImageIcon, Save, X } from 'lucide-react'
 import { api } from '../api/client'
@@ -57,8 +58,7 @@ export const CoverMakerModal: React.FC = () => {
     const img = new Image()
     img.onload = () => {
       const ar = project?.aspect_ratio || '16:9'
-      const targetW = ar === '9:16' ? 1080 : ar === '4:3' ? 1440 : 1920
-      const targetH = ar === '9:16' ? 1920 : 1080
+      const {width:targetW,height:targetH} = canvasSize(ar)
       canvas.width = targetW
       canvas.height = targetH
 

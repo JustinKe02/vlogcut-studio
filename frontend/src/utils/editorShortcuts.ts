@@ -123,7 +123,7 @@ export const SHORTCUT_GROUPS: { title: string; items: Shortcut[] }[] = [
   {
     title: '选择与剪切',
     items: [
-      ['A', '选择工具，拖动红线或空轨定位，Shift 拖动框选，Ctrl 拖动追加框选', st => st.setToolMode('select')],
+      ['A', '选择工具，拖动红线定位，空白处左键拖动框选，Ctrl 拖动追加框选', st => st.setToolMode('select')],
       ['B', '剃刀工具，单击片段分割', st => st.setToolMode('razor')],
       ['Shift + A', '向右全选，按住 Shift 点击时仅选当前轨道', st => st.setToolMode('select_forward')],
       ['Alt + A', '向左全选，按住 Shift 点击时仅选当前轨道', st => st.setToolMode('select_backward')],
@@ -179,6 +179,8 @@ export const SHORTCUT_GROUPS: { title: string; items: Shortcut[] }[] = [
       ['Alt + M', '添加异色标记', st => st.addMarkerAtPlayhead(undefined, '#38BDF8')],
       ['Shift + M', '下一个标记', st => st.jumpToMarker(1)],
       ['Alt + Shift + M', '上一个标记', st => st.jumpToMarker(-1)],
+      ['Alt + K', '打开所选片段的关键帧曲线', st => st.focusClipInspector('motion')],
+      ['Shift + B', '打开所选片段的曲线变速', st => st.focusClipInspector('speed')],
       ['Alt + Shift + K', '在播放头处添加画面关键帧', st => {
         if (st.selectedClipId) st.addKeyframeAtPlayhead(st.selectedClipId)
         else st.showToast('请先选择视频片段', 'info')

@@ -82,7 +82,7 @@ AGENT_INSPECTION_TOOLS: List[Dict[str, Any]] = [
                 "target_duration_sec": {"type": "number", "default": 60.0},
                 "story_mode": {"type": "boolean", "default": False},
                 "story_brief": {"type": "string", "maxLength": 500, "description": "按顺序描述场景、台词和要避开的内容"},
-                "target_aspect": {"type": "string", "enum": ["auto", "16:9", "9:16"], "default": "auto"},
+                "target_aspect": {"type": "string", "enum": ["auto", "16:9", "9:16", "4:3", "3:4", "4:5", "1:1", "2.35:1"], "default": "auto"},
                 "duration_mode": {"type": "string", "enum": ["content", "target"], "description": "故事模式默认按内容，最长15分钟。指定目标时长时可选target。"},
                 "music_id": {"type": "string", "default": "auto", "description": "自动配乐 auto、仅原声 none 或本地曲库 ID"},
                 "action_lut": {"type": "boolean", "default": True},

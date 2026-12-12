@@ -38,7 +38,7 @@ def estimate_bytes(p, req, seconds, total_seconds, subtitle_count, clips):
     width, height = dimensions(p.aspect_ratio, req.resolution, p)
     scale = width * height / (1920 * 1080)
     if req.export_format == 'gif':
-        size = 640 * 360 * (256/81 if p.aspect_ratio == '9:16' else 1) * 15 * .62 * seconds
+        size = min(width,640)**2 * (height/width) * 15 * .62 * seconds
     else:
         if video_codec(req) in ('prores', 'dnxhr'):
             mbps = 220 * scale * req.fps / 30

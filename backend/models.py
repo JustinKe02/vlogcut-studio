@@ -151,7 +151,18 @@ class ClipKeyframe(BaseModel):
     pos_y: float = 0.0
     rotation: float = 0.0
     opacity: float = 1.0
-    easing: Literal["linear", "ease_in_out", "ease_in", "ease_out"] = "ease_in_out"
+    easing: Literal["linear", "ease_in_out", "ease_in", "ease_out", "hold", "bezier"] = "ease_in_out"
+    bezier: Optional[tuple[float, float, float, float]] = None
+
+    @field_validator("bezier")
+    @classmethod
+    def valid_handles(cls, value):
+        if value is not None and any(not 0 <= v <= 1 for v in value):
+            raise ValueError("缓动控制点应在 0 到 1 之间")
+        return value
+
+
+CanvasAspect = Literal["16:9", "9:16", "4:3", "3:4", "1:1", "4:5", "2.35:1"]
 
 
 class CropSettings(BaseModel):
@@ -159,7 +170,7 @@ class CropSettings(BaseModel):
     bottom: float = Field(default=0.0, ge=0.0, le=0.45)
     left: float = Field(default=0.0, ge=0.0, le=0.45)
     right: float = Field(default=0.0, ge=0.0, le=0.45)
-    ratio: Literal["free", "16:9", "9:16", "4:3", "3:4", "1:1", "2.35:1"] = "free"
+    ratio: Literal["free", CanvasAspect] = "free"
 
 
 class ClipAnimation(BaseModel):
@@ -490,7 +501,7 @@ class TimelineGroup(BaseModel):
 
 class TimelineSequence(BaseModel):
     # None marks pre-versioned timelines: inherit the project's saved values once.
-    aspect_ratio: Optional[Literal["16:9", "9:16", "4:3"]] = None
+    aspect_ratio: Optional[CanvasAspect] = None
     fps: Optional[float] = None
     normalize_loudness: Optional[bool] = None
     magnet_enabled: Optional[bool] = None
@@ -526,7 +537,7 @@ class ProjectState(BaseModel):
     created_at: str
     updated_at: str
     revision: int = 0
-    aspect_ratio: Literal["16:9", "9:16", "4:3"] = "16:9"
+    aspect_ratio: CanvasAspect = "16:9"
     fps: float = 30.0
     normalize_loudness: bool = True
     magnet_enabled: bool = True
@@ -589,7 +600,7 @@ class ExtractAudioRequest(BaseModel):
 
 class CreateProjectRequest(BaseModel):
     name: str = "未命名 Vlog 草稿"
-    aspect_ratio: Literal["16:9", "9:16", "4:3"] = "16:9"
+    aspect_ratio: CanvasAspect = "16:9"
 
 
 class ImportLocalPathsRequest(BaseModel):
@@ -604,8 +615,10 @@ class SeparateRequest(BaseModel):
 
 
 class TranscribeRequest(BaseModel):
-    asset_ids: List[str]
-    model_size: Literal["small", "medium", "large-v3-turbo"] = "medium"
+    asset_ids: List[str] = Field(default_factory=list)
+    clip_id: Optional[str] = Field(default=None, min_length=1)
+    clip_ids: Optional[List[str]] = None
+    model_size: Literal["auto", "small", "medium", "large-v3-turbo"] = "auto"
     language: Optional[str] = "zh"
     detect_silence: bool = True
     min_silence_sec: float = 0.65

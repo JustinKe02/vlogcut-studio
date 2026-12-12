@@ -1,3 +1,4 @@
+import { aspectNumber } from '../utils/canvasAspect'
 import React, { useEffect, useState } from 'react'
 import { api } from '../api/client'
 import type { MaskSettings, PenPoint } from '../types'
@@ -28,7 +29,7 @@ function penMaskUrl(mask: MaskSettings, localTime: number, aspect?: string) {
   const ev = evaluateMaskAtLocalTime(mask, localTime)
   const path = pathData(ev.points || [])
   if (!path) return undefined
-  const ratio = aspect === '9:16' ? 9/16 : aspect === '4:3' ? 4/3 : 16/9
+  const ratio = aspectNumber(aspect)
   const blur = 150*ev.feather
   const outside = ev.invert ? 'M-1000 -1000H2000V2000H-1000Z ' : ''
   const filter = blur ? '<filter id="f" x="-1" y="-1" width="3" height="3"><feGaussianBlur stdDeviation="' +
@@ -79,7 +80,7 @@ export function MaskLayer({ mask, time, z, aspect, enabled = true, children }: {
 
 function textMaskUrl(glyph: Glyph, mask: MaskSettings, time: number, aspect?: string) {
   const ev = evaluateMaskAtLocalTime(mask, time)
-  const ratio = aspect === '9:16' ? 9/16 : aspect === '4:3' ? 4/3 : 16/9
+  const ratio = aspectNumber(aspect)
   const w = 1000 * Math.max(1, ratio), h = 1000 * Math.max(1, 1 / ratio)
   const scale = ev.size * Math.min(w/glyph.width, h/glyph.height)
   const gw = glyph.width * scale, gh = glyph.height * scale

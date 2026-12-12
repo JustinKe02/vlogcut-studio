@@ -8,6 +8,7 @@ import {
   sourceOffsetToTimelineOffset, timelineOffsetToSourceInfo,
 } from './timeline'
 import { sliceRegion } from './effectRegions'
+import { sliceMotion } from './motion'
 import { timelineBeats } from './musicTiming'
 import { evaluateMaskAtLocalTime } from './maskKeyframes'
 
@@ -165,7 +166,7 @@ export function sliceVideo(c: TimelineClip, from: number, to: number): TimelineC
   const end = src(to)
   const result: TimelineClip = {
     ...c, source_start: start, source_end: end, timeline_start: Math.max(0, c.timeline_start + from),
-    keyframes: sliceKeys(c.keyframes, from, to, time => ({
+    keyframes: sliceMotion(c.keyframes, from, to, time => ({
       ...evaluateClipTransform(c, time), id: uid('kf'), time,
     })),
   }
@@ -187,6 +188,18 @@ export function sliceVideo(c: TimelineClip, from: number, to: number): TimelineC
     ]
   }
   return result
+}
+
+/** Keep transform and mask keys attached to the same source frame when retiming. */
+export function retimeVideo(c: TimelineClip, changes: Partial<TimelineClip>): TimelineClip {
+  const updated={...c,...changes}
+  if (c.is_compound || (!c.keyframes?.length && !c.mask?.keyframes?.length)) return updated
+  const mapKey=<T extends {time:number}>(k:T):T=>({
+    ...k,time:sourceOffsetToTimelineOffset(updated,timelineOffsetToSourceInfo(c,k.time).sourceOffset),
+  })
+  if (c.keyframes?.length) updated.keyframes=c.keyframes.map(mapKey)
+  if (c.mask?.keyframes?.length) updated.mask={...c.mask,keyframes:c.mask.keyframes.map(mapKey)}
+  return updated
 }
 
 export function trimVideoSource(c: TimelineClip, start: number, end: number) {

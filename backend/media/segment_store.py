@@ -865,11 +865,13 @@ class SegmentStore:
             return default
 
     # ---------------- Subtitle -> Transcript sync ---------------- #
-    def sync_subtitles_to_transcripts(self, project: ProjectState) -> int:
+    def sync_subtitles_to_transcripts(self, project: ProjectState, *, only_asset_id: Optional[str] = None) -> int:
         """
         Convert `project.subtitles` into `TranscriptSegmentItem`s, link each to
         its best-overlapping `SceneSegment` by source time, update
         `SceneSegment.has_speech` and `transcript_snippet`, and persist both.
+        Background recognition updates just one asset at a time. Other callers
+        can omit only_asset_id to refresh the full project.
         Returns the total number of synced TranscriptSegmentItems.
         """
         subs_by_asset: Dict[str, List[Any]] = {}
@@ -877,16 +879,17 @@ class SegmentStore:
             if getattr(sub, "deleted", False):
                 continue
             aid = str(getattr(sub, "asset_id", "") or "").strip()
-            if not aid:
+            if not aid or (only_asset_id is not None and aid != only_asset_id):
                 continue
             subs_by_asset.setdefault(aid, []).append(sub)
 
-        all_segments = self.list_segments(sort_by="source_start_us")
+        all_segments = self.list_segments(asset_id=only_asset_id, sort_by="source_start_us")
         segs_by_asset: Dict[str, List[SceneSegment]] = {}
         for seg in all_segments:
             segs_by_asset.setdefault(seg.asset_id, []).append(seg)
 
-        target_asset_ids = set(subs_by_asset.keys()) | {a.id for a in (project.assets or [])}
+        target_asset_ids = ({only_asset_id} if only_asset_id is not None else
+                            set(subs_by_asset) | {a.id for a in (project.assets or [])})
         total_synced = 0
         segments_to_update: List[SceneSegment] = []
         now_str = _now_iso()

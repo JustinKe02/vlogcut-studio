@@ -1,7 +1,7 @@
+import { aspectNumber } from '../utils/canvasAspect'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { LoopTrail } from './BeatTools'
 import {
-  AlignHorizontalJustifyStart,
   ArrowLeft,
   ArrowLeftFromLine,
   ArrowLeftToLine,
@@ -59,7 +59,8 @@ import { useEditorStore, type MultiTrackDragSnapshot } from '../store/editorStor
 import { copyItems, expandGroups, linkLabels, linkedDeletion, matchingGroups, selectedRanges, selectionRefs, sliceAudio, snapCandidates, snapPlacement, type ItemKind, type ItemRef, type TimelineClipboard } from '../utils/timelineEdits'
 import { sliceRegion } from '../utils/effectRegions'
 import { shortcutLabel } from '../utils/shortcutProfiles'
-import { EditMarker, ReplaceClip } from './TimelineDialogs'
+import { AspectVersions, EditMarker, ReplaceClip } from './TimelineDialogs'
+import { ClipContextMenu } from './ClipContextMenu'
 import { MediaName } from './MediaName'
 import { TimelineTools, TrackOptions, useTimelinePreferences } from './TimelineControls'
 import { fitZoom, MAX_ZOOM, rulerInterval } from '../utils/timelineView'
@@ -199,7 +200,7 @@ export const Timeline: React.FC = () => {
     toolMode,
     magnetEnabled,
     linkEnabled, linkOptions, toggleLinkType, selectItems, editAtTime,
-    clipboard, pasteClip, cutSelectedItems, closeGapAt, closeAllGaps, groupSelection, shortcutProfile,
+    clipboard, pasteClip, closeGapAt, closeAllGaps, groupSelection, shortcutProfile,
     skimmerEnabled,
     skimmerTime,
     snapEnabled,
@@ -261,27 +262,19 @@ export const Timeline: React.FC = () => {
     trimLeftAtPlayhead,
     trimRightAtPlayhead,
     freezeFrameAtPlayhead,
-    copySelectedClip,
-    copiedAttributes,
-    copyClipAttributes,
-    setPasteAttributesModalOpen,
     autoBeatCutClips,
     duplicateClip,
-    deleteClip,
     toggleClipDisabled,
     moveV1Clip,
     createCompoundClip,
-    uncompoundClip,
     trimClip,
     updateClipAudio,
     updateClipTransform,
-    updateClipTrack,
     updateClipTransition,
     updateClipKeyframeTime,
     addAssetToTimeline,
     addVideoTrack,
     removeVideoTrack,
-    moveOverlayClip,
     addAudioTrack,
     removeAudioTrack,
     moveBgmClip,
@@ -291,7 +284,6 @@ export const Timeline: React.FC = () => {
     moveVoiceoverClip,
     updateVoiceover,
     deleteVoiceover,
-    extractClipAudioToTrack,
     addAdjustmentClip,
     updateAdjustmentClip,
     deleteAdjustmentClip,
@@ -349,7 +341,7 @@ export const Timeline: React.FC = () => {
   const [toolMenuPos, setToolMenuPos] = useState<{ x: number; y: number } | null>(null)
   const [editingSeqId, setEditingSeqId] = useState<string | null>(null)
   const [editingSeqName, setEditingSeqName] = useState('')
-  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; clipId: string } | null>(null)
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; at: number; clipId: string } | null>(null)
   const [markerEdit, setMarkerEdit] = useState<{ id: string; label: string; color: string } | null>(null)
   const [replaceId, setReplaceId] = useState<string | null>(null)
   const keys = (binding: string) => shortcutLabel(shortcutProfile, binding).replace(/ /g, '')
@@ -1114,7 +1106,12 @@ export const Timeline: React.FC = () => {
   const isMarqueeActive = marquee !== null
   useEffect(() => {
     if (!isMarqueeActive) return
+    const cancel = () => {
+      marqueeRef.current = null
+      setMarquee(null)
+    }
     const onMove = (e: MouseEvent) => {
+      if (!(e.buttons & 1)) return cancel()
       const el = scrollRef.current
       if (!el || !marqueeRef.current) return
       const rect = el.getBoundingClientRect()
@@ -1124,10 +1121,10 @@ export const Timeline: React.FC = () => {
       marqueeRef.current = next
       setMarquee(next)
     }
-    const onUp = () => {
+    const onUp = (e: MouseEvent) => {
+      if (e.button !== 0) return
       const m = marqueeRef.current
-      marqueeRef.current = null
-      setMarquee(null)
+      cancel()
       const st = useEditorStore.getState()
       if (!m || !st.project) return
       const el = scrollRef.current
@@ -1149,9 +1146,11 @@ export const Timeline: React.FC = () => {
     }
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', onUp)
+    window.addEventListener('blur', cancel)
     return () => {
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
+      window.removeEventListener('blur', cancel)
     }
   }, [isMarqueeActive])
 
@@ -1404,11 +1403,12 @@ export const Timeline: React.FC = () => {
       if (groupIds.has('clip:' + clipId)) selectItems([{ kind: 'clip', id: clipId }])
       else selectClip(clipId)
     }
-    const menuW = 242
-    const menuH = 630
-    const x = Math.min(e.clientX, window.innerWidth - menuW - 12)
+    const menuW = 262
+    const menuH = 618
+    const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 12))
     const y = Math.max(12, Math.min(e.clientY - 20, window.innerHeight - menuH - 12))
-    setContextMenu({ x, y, clipId })
+    setItemContextMenu(null)
+    setContextMenu({ x, y, clipId, at: clientXToTime(e.clientX) })
   }
 
   const totalSelectedCount =
@@ -1744,13 +1744,14 @@ export const Timeline: React.FC = () => {
           <span>新建</span>
         </button>
         <button
-          onClick={() => duplicateSequence(activeSeqId, project.aspect_ratio === '9:16' ? '16:9' : '9:16')}
+          onClick={() => duplicateSequence(activeSeqId, aspectNumber(project.aspect_ratio)<1 ? '16:9' : '9:16')}
           className="tl-tab-action"
           title="复制为独立版本，分别保存画幅、字幕位置、音量和轨道开关"
         >
           <Ratio size={15} />
-          <span>{project.aspect_ratio === '9:16' ? '另建横屏版' : '另建竖屏版'}</span>
+          <span>{aspectNumber(project.aspect_ratio)<1 ? '另建横屏版' : '另建竖屏版'}</span>
         </button>
+        <AspectVersions project={project}/>
         <div className="tl-context">
           {totalSelectedCount > 1 && (
             <div className="tl-count">
@@ -1948,7 +1949,7 @@ export const Timeline: React.FC = () => {
               onClick={() => setToolMode('select')}
               aria-pressed={toolMode !== 'razor'}
               title={toolMode === 'select_forward' ? `向右全选 (${keys('Shift + A')})，单击返回选择`
-                : toolMode === 'select_backward' ? `向左全选 (${keys('Alt + A')})，单击返回选择` : '选择工具 (A) · 拖动红线或轨道空白处定位，Shift 拖动框选，Ctrl 拖动追加框选'}
+                : toolMode === 'select_backward' ? `向左全选 (${keys('Alt + A')})，单击返回选择` : '选择工具 (A) · 拖动红线定位，空白处单击定位、拖动框选，Ctrl 拖动追加框选'}
             >
               {toolMode === 'select_forward' ? (
                 <ArrowRightFromLine className="w-3 h-3" />
@@ -2508,15 +2509,11 @@ export const Timeline: React.FC = () => {
             const node = target.closest<HTMLElement>('[data-item-kind]')
             const ref = node ? { kind: node.dataset.itemKind as ItemKind, id: node.dataset.itemId! } : undefined
             const locked = lane && trackLocks[lane.dataset.trackKey!]
-            const blank = target === lane || target.classList.contains('tl-canvas')
-            const onLine = lane && hitsPlayhead(e, clientXToPx(e.clientX))
-            if (plainSelect(e) && (blank || onLine)) {
+            // Only grab the playhead on press. A selection can then cross it freely.
+            if (plainSelect(e) && (lane || target.classList.contains('tl-canvas')) &&
+                hitsPlayhead(e, clientXToPx(e.clientX))) {
               e.stopPropagation()
               setScrubbing({ startX: e.clientX, item: locked ? undefined : ref })
-              if (!onLine) {
-                clearAllSelections()
-                setPlayhead(clientXToTime(e.clientX))
-              }
               return
             }
             if (locked && (node || lane.classList.contains('tl-stem'))) {
@@ -2594,7 +2591,7 @@ export const Timeline: React.FC = () => {
                 : ''
           }`}
         >
-          <div style={{ width: timelineWidth, minWidth: '100%' }} className="tl-canvas">
+          <div style={{ width: timelineWidth, minWidth: '100%' }} data-empty-track="1" className="tl-canvas">
             <div onMouseDown={e => {
               if (e.button !== 0) return
               setScrubbing({ startX: e.clientX })
@@ -3844,7 +3841,7 @@ export const Timeline: React.FC = () => {
             })}
 
             {/* Rubber-Band Marquee Box Multi-Select Overlay */}
-            {marquee && Math.hypot(marquee.curX - marquee.startX, marquee.curY - marquee.startY) > 4 && (
+            {marquee && Math.hypot(marquee.curX - marquee.startX, marquee.curY - marquee.startY) >= 4 && (
               <div
                 style={{
                   left: Math.min(marquee.startX, marquee.curX),
@@ -3852,7 +3849,7 @@ export const Timeline: React.FC = () => {
                   width: Math.abs(marquee.curX - marquee.startX),
                   height: Math.max(1, Math.abs(marquee.curY - marquee.startY)),
                 }}
-                className="absolute bg-[#00D4DA]/15 border border-[#00D4DA] rounded-sm pointer-events-none z-40"
+                className="tl-marquee absolute bg-[#00D4DA]/15 border border-[#00D4DA] rounded-sm pointer-events-none z-40"
               />
             )}
 
@@ -3990,188 +3987,10 @@ export const Timeline: React.FC = () => {
         </div>
       )}
 
-      {/* Jianying-Style Right-Click Context Menu (with 分离音频 & Multi-Track Move!) */}
       {contextMenu && ctxClip && (
-        <div
-          style={{ left: contextMenu.x, top: contextMenu.y, maxHeight: window.innerHeight - contextMenu.y - 12 }}
-          onClick={(e) => e.stopPropagation()}
-          className="fixed z-50 w-[242px] overflow-y-auto rounded-lg py-1"
-        >
-          <button onClick={() => { splitAtPlayhead(); setContextMenu(null) }} className="w-full px-3 py-1.5 hover:bg-[#292D38] flex items-center justify-between">
-            <span className="flex items-center gap-2"><Scissors className="w-3.5 h-3.5 text-[#00D4DA]" />分割片段</span>
-            <span className="text-[10px] text-zinc-500 font-mono">{keys('Ctrl + B')}</span>
-          </button>
-          <button onClick={() => { trimLeftAtPlayhead(); setContextMenu(null) }} className="w-full px-3 py-1.5 hover:bg-[#292D38] flex items-center justify-between">
-            <span className="flex items-center gap-2"><ArrowLeftToLine className="w-3.5 h-3.5 text-zinc-400" />向左裁剪删除</span>
-            <span className="text-[10px] text-zinc-500 font-mono">Q</span>
-          </button>
-          <button onClick={() => { trimRightAtPlayhead(); setContextMenu(null) }} className="w-full px-3 py-1.5 hover:bg-[#292D38] flex items-center justify-between">
-            <span className="flex items-center gap-2"><ArrowRightToLine className="w-3.5 h-3.5 text-zinc-400" />向右裁剪删除</span>
-            <span className="text-[10px] text-zinc-500 font-mono">W</span>
-          </button>
-          {groupButtons}
-          {!ctxClip.is_compound && <button className="w-full px-3 py-1.5 flex items-center gap-2"
-            onClick={() => { setReplaceId(ctxClip.id); setContextMenu(null) }}>
-            <Layers size={14} />替换片段…
-          </button>}
-          <button onClick={() => { freezeFrameAtPlayhead(); setContextMenu(null) }} className="w-full px-3 py-1.5 hover:bg-[#292D38] text-sky-300 flex items-center gap-2">
-            <Camera className="w-3.5 h-3.5" />
-            <span>定格当前帧 (3秒)</span>
-          </button>
-
-          <div className="my-1 border-t border-[#2A2E38]" />
-
-          <button onClick={() => { extractClipAudioToTrack(ctxClip.id, 'original'); setContextMenu(null) }} className="w-full px-3 py-1.5 hover:bg-[#292D38] text-teal-300 flex items-center gap-2 font-medium">
-            <Music className="w-3.5 h-3.5" />
-            <span>分离音频到独立音频轨</span>
-          </button>
-          <button onClick={() => { updateClipAudio(ctxClip.id, { mode: 'vocals_only' }); setContextMenu(null) }} className="w-full px-3 py-1.5 hover:bg-[#292D38] text-cyan-300 flex items-center gap-2">
-            <AudioWaveform className="w-3.5 h-3.5" /><span>仅保留人声（需先分离）</span>
-          </button>
-          <button onClick={() => { updateClipAudio(ctxClip.id, { mode: 'background_only' }); setContextMenu(null) }} className="w-full px-3 py-1.5 hover:bg-[#292D38] text-amber-300 flex items-center gap-2">
-            <AudioWaveform className="w-3.5 h-3.5" /><span>仅保留背景音</span>
-          </button>
-
-          <div className="my-1 border-t border-[#2A2E38]" />
-
-          <button onClick={() => { cutSelectedItems(); setContextMenu(null) }} className="w-full px-3 py-1.5 flex items-center justify-between">
-            <span>剪切选中项</span><span>Ctrl+X</span>
-          </button>
-          <button disabled={!clipboard} onClick={() => { pasteClip(); setContextMenu(null) }} className="w-full px-3 py-1.5 flex items-center justify-between disabled:opacity-40">
-            <span>粘贴到播放头</span><span>Ctrl+V</span>
-          </button>
-          <button onClick={() => { copySelectedClip(); setContextMenu(null) }} className="w-full px-3 py-1.5 hover:bg-[#292D38] flex items-center justify-between">
-            <span className="flex items-center gap-2"><Copy className="w-3.5 h-3.5 text-zinc-400" />复制片段</span>
-            <span className="text-[10px] text-zinc-500 font-mono">Ctrl+C</span>
-          </button>
-          <button onClick={() => { copyClipAttributes(ctxClip.id); setContextMenu(null) }} className="w-full px-3 py-1.5 hover:bg-[#292D38] text-cyan-200 flex items-center justify-between">
-            <span className="flex items-center gap-2"><Copy size={15} />复制片段属性</span>
-            <span className="text-[10px] text-zinc-500 font-mono">Ctrl+Shift+C</span>
-          </button>
-          <button
-            disabled={!copiedAttributes}
-            onClick={() => {
-              setPasteAttributesModalOpen(true)
-              setContextMenu(null)
-            }}
-            className="w-full px-3 py-1.5 hover:bg-[#292D38] disabled:opacity-40 text-cyan-200 flex items-center justify-between"
-          >
-            <span className="flex items-center gap-2"><Copy size={15} />选择性粘贴属性…</span>
-            <span className="text-[10px] text-zinc-500 font-mono">Ctrl+Shift+V</span>
-          </button>
-          <button onClick={() => { duplicateClip(ctxClip.id); setContextMenu(null) }} className="w-full px-3 py-1.5 hover:bg-[#292D38] flex items-center justify-between">
-            <span className="flex items-center gap-2"><AlignHorizontalJustifyStart className="w-3.5 h-3.5 text-zinc-400" />克隆一份</span>
-            <span className="text-[10px] text-zinc-500 font-mono">Ctrl+D</span>
-          </button>
-          <button onClick={() => { openCropModal(ctxClip.id); setContextMenu(null) }} className="w-full px-3 py-1.5 hover:bg-[#292D38] text-[#00D4DA] flex items-center gap-2 font-medium">
-            <Crop className="w-3.5 h-3.5" />
-            <span>画面裁剪与构图</span>
-          </button>
-          <button onClick={() => { updateClipTransform(ctxClip.id, { flip_horizontal: !ctxClip.transform.flip_horizontal }); setContextMenu(null) }} className="w-full px-3 py-1.5 hover:bg-[#292D38] flex items-center gap-2">
-            <FlipHorizontal2 className="w-3.5 h-3.5 text-zinc-400" />
-            <span>{ctxClip.transform.flip_horizontal ? '取消水平镜像' : '水平镜像翻转'}</span>
-          </button>
-          <button
-            onClick={() => {
-              selectTimelineDirection(ctxClip.timeline_start, 'forward', null)
-              setContextMenu(null)
-            }}
-            className="w-full px-3 py-1.5 hover:bg-[#292D38] flex items-center justify-between"
-          >
-            <span className="flex items-center gap-2"><ArrowRightFromLine className="w-3.5 h-3.5 text-[#00D4DA]" />向右全选（从此片段起）</span>
-            <span className="text-[10px] text-zinc-500 font-mono">{keys('Shift + A')}</span>
-          </button>
-          <button
-            onClick={() => {
-              selectTimelineDirection(ctxClip.timeline_start + clipDuration(ctxClip), 'backward', null)
-              setContextMenu(null)
-            }}
-            className="w-full px-3 py-1.5 hover:bg-[#292D38] flex items-center justify-between"
-          >
-            <span className="flex items-center gap-2"><ArrowLeftFromLine className="w-3.5 h-3.5 text-[#00D4DA]" />向左全选（到此片段止）</span>
-            <span className="text-[10px] text-zinc-500 font-mono">{keys('Alt + A')}</span>
-          </button>
-
-          {/* Move Clip to V1 / V2 / V3 / New Track */}
-          <button
-            onClick={() => {
-              if (ctxClip.track === 'V1') {
-                updateClipTrack(ctxClip.id, 'V2')
-              } else {
-                updateClipTrack(ctxClip.id, 'V1')
-              }
-              setContextMenu(null)
-            }}
-            className="w-full px-3 py-1.5 hover:bg-[#292D38] flex items-center gap-2"
-          >
-            <Film className="w-3.5 h-3.5 text-violet-400" />
-            <span>{ctxClip.track === 'V1' ? '移至 V2 画中画轨' : '移回 V1 主轨'}</span>
-          </button>
-          <button
-            onClick={() => {
-              const newTr = addVideoTrack()
-              moveOverlayClip(ctxClip.id, ctxClip.timeline_start, newTr)
-              setContextMenu(null)
-            }}
-            className="w-full px-3 py-1.5 hover:bg-[#292D38] text-violet-300 flex items-center gap-2"
-          >
-            <Layers className="w-3.5 h-3.5" />
-            <span>移至新建视频轨 (V{videoTrackCount + 1})</span>
-          </button>
-          {ctxClip.is_compound ? (
-            <button
-              onClick={() => {
-                uncompoundClip(ctxClip.id)
-                setContextMenu(null)
-              }}
-              className="w-full px-3 py-1.5 hover:bg-[#292D38] text-indigo-300 flex items-center gap-2"
-            >
-              <FolderArchive className="w-3.5 h-3.5" />
-              <span>解除复合片段（还原原片段）</span>
-            </button>
-          ) : (
-            <button
-              onClick={() => {
-                const ids = selectedClipIds.includes(ctxClip.id) && selectedClipIds.length > 1 ? selectedClipIds : [ctxClip.id]
-                createCompoundClip(ids)
-                setContextMenu(null)
-              }}
-              className="w-full px-3 py-1.5 hover:bg-[#292D38] text-indigo-300 flex items-center gap-2"
-            >
-              <FolderArchive className="w-3.5 h-3.5" />
-              <span>{selectedClipIds.length > 1 ? `新建复合片段 (${selectedClipIds.length}段)` : '新建复合片段'}</span>
-            </button>
-          )}
-          <button onClick={() => { toggleClipDisabled(ctxClip.id); setContextMenu(null) }} className="w-full px-3 py-1.5 hover:bg-[#292D38] flex items-center justify-between">
-            <span className="flex items-center gap-2">
-              {ctxClip.disabled ? <Eye className="w-3.5 h-3.5 text-emerald-400" /> : <EyeOff className="w-3.5 h-3.5 text-amber-400" />}
-              {ctxClip.disabled ? '恢复片段' : '禁用/跳过片段'}
-            </span>
-            <span className="text-[10px] text-zinc-500 font-mono">V</span>
-          </button>
-
-          <div className="my-1 border-t border-[#2A2E38]" />
-
-          <button
-            onClick={() => {
-              if (totalSelectedCount > 1 && selectedClipIds.includes(ctxClip.id)) {
-                deleteAllSelectedItems()
-              } else {
-                deleteClip(ctxClip.id)
-              }
-              setContextMenu(null)
-            }}
-            className="w-full px-3 py-1.5 hover:bg-red-500/20 text-red-300 flex items-center justify-between"
-          >
-            <span className="flex items-center gap-2">
-              <Trash2 className="w-3.5 h-3.5" />
-              {totalSelectedCount > 1 && selectedClipIds.includes(ctxClip.id)
-                ? `批量删除已选 (${totalSelectedCount}项)`
-                : '删除片段'}
-            </span>
-            <span className="text-[10px] text-red-400/70 font-mono">Del</span>
-          </button>
-        </div>
+        <ClipContextMenu key={ctxClip.id} {...contextMenu} clip={ctxClip}
+          selectionCount={totalSelectedCount} groupButtons={groupButtons}
+          replace={() => setReplaceId(ctxClip.id)} close={() => setContextMenu(null)} />
       )}
 
       {/* Unified Non-Destructive Right-Click Context Menu for Audio / Subtitle / Overlay / FX / Sticker / Adjustment / Marker */}

@@ -16,6 +16,7 @@ const RATIO_PRESETS: Array<{ id: RatioKey; label: string; value: number | null; 
   { id: '4:3', label: '4:3 相机', value: 4 / 3 },
   { id: '3:4', label: '3:4 小红书', value: 3 / 4 },
   { id: '1:1', label: '1:1 正方', value: 1 },
+  { id: '4:5', label: '4:5 竖图', value: 4 / 5 },
   { id: '2.35:1', label: '2.35:1 电影', value: 2.35 },
 ]
 
@@ -50,6 +51,7 @@ function formatAspectLabel(w: number, h: number): string {
     [9 / 16, '9:16'],
     [4 / 3, '4:3'],
     [3 / 4, '3:4'],
+    [4 / 5, '4:5'],
     [1, '1:1'],
     [2.35, '2.35:1'],
     [3 / 2, '3:2'],

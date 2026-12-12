@@ -1,3 +1,4 @@
+import { canvasSize } from '../utils/canvasAspect'
 import type { EffectClip } from '../types'
 import { clipDuration, evaluateClipAnimation, evaluateClipTransform, type ActiveClipHit } from '../utils/timeline'
 import type { TransitionFrame } from '../utils/transitions'
@@ -28,9 +29,7 @@ export async function composeFrame(
   layers: Layer[], aspect: string, transition: TransitionFrame, effects: EffectClip[], time: number,
   pool: CanvasRenderingContext2D[] = [], short = 1080,
 ) {
-  const long = Math.round(short * 8/9)*2
-  const width = aspect === '9:16' ? short : aspect === '4:3' ? 2*Math.round(short*2/3) : long
-  const height = aspect === '9:16' ? long : short
+  const {width,height} = canvasSize(aspect,short)
   const ctx = surface(width, height, pool, 4)
   ctx.fillStyle = '#000'
   ctx.fillRect(0, 0, width, height)

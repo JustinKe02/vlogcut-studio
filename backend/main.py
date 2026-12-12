@@ -113,6 +113,7 @@ from services.media import (  # noqa: E402
 )
 from services.overlay_renderer import enumerate_local_fonts  # noqa: E402
 from services.caption_files import CaptionDelivery, export_captions  # noqa: E402
+from services.clip_transcription import clip_targets, commit_clip_captions  # noqa: E402
 from services.cache_cleanup import CacheConflict, cache_stats, clean_cache, preview_cache  # noqa: E402
 from services.presets import (  # noqa: E402
     add_color_preset,
@@ -158,7 +159,7 @@ from services.svip_ai import (  # noqa: E402
     translate_subtitles_offline,
 )
 from services.tasks import TaskCancelledError, task_manager  # noqa: E402
-from services.transcriber import transcribe_asset  # noqa: E402
+from services.transcriber import AudioDecodeError, resolve_whisper_size, transcribe_asset  # noqa: E402
 from services.vision_ai import (  # noqa: E402
     analyze_highlight_shots,
     auto_reframe_clip,
@@ -1045,8 +1046,8 @@ def api_import_lut_paths(req: ImportLocalPathsRequest):
 
 # ---------------- 100% Local Offline AI Endpoints: Model Hub, TTS, Translation, Stabilize, Reverse & Color Match ---------------- #
 @app.get("/api/models/offline-status")
-def api_offline_models_status():
-    return get_offline_models_status()
+def api_offline_models_status(speech_only: bool = False):
+    return get_offline_models_status(speech_only=speech_only)
 
 
 @app.post("/api/models/strict-offline")
@@ -2046,12 +2047,94 @@ def api_separate_audio(project_id: str, req: SeparateRequest):
 def api_transcribe(project_id: str, req: TranscribeRequest):
     proj = load_project(project_id)
     sequence_id = proj.active_sequence_id
+    requested = set(req.asset_ids)
+    if req.clip_id is not None and req.clip_ids is not None:
+        raise HTTPException(status_code=400, detail="请只指定一种片段选区")
+    clip_ids = [req.clip_id] if req.clip_id is not None else req.clip_ids
+    if clip_ids is not None:
+        selected = set(clip_ids)
+        selected_assets = {c.asset_id for c in proj.clips if c.id in selected}
+        if requested and requested != selected_assets:
+            raise HTTPException(status_code=400, detail="片段与所选素材不一致，请重新选择")
+        try:
+            cuts, skipped = clip_targets(proj, clip_ids)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    else:
+        targets = [a for a in proj.assets if a.id in requested and a.has_audio]
+        if not targets:
+            raise HTTPException(status_code=400, detail="所选素材没有音轨可识别")
+
+    try:
+        model_size = resolve_whisper_size(req.model_size)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    settings = (sequence_id, model_size, req.language, req.min_silence_sec)
+    if clip_ids is not None:
+        ordered = sorted(cuts.values(), key=lambda t: (t.clip.timeline_start, t.clip.track, t.clip.id))
+        signature = tuple(sorted((cid, t.source_key) for cid, t in cuts.items()))
+        total = len(ordered)
+
+        def _clip_job(cb, task_id):
+            def cancelled():
+                return task_manager.is_cancelled(task_id)
+
+            decoded, results = {}, {}
+            for idx, target in enumerate(ordered):
+                if cancelled():
+                    raise TaskCancelledError("任务已取消")
+
+                def progress(pct, msg):
+                    overall = 1 + 98 * (idx + pct / 100) / total
+                    cb(overall, f"[{idx + 1}/{total}] {msg}" if total > 1 else msg)
+
+                # Decode identical source cuts only once. Each use gets its own
+                # timeline position, speed curve, caption IDs and subtitle track.
+                key = target.source_key
+                if key not in decoded:
+                    try:
+                        decoded[key] = transcribe_asset(
+                            target.asset, model_size=model_size, language=req.language, detect_silence=False,
+                            min_silence_sec=req.min_silence_sec, progress_cb=progress, cancel_check=cancelled,
+                            source_start=target.clip.source_start, source_end=target.clip.source_end,
+                        )
+                    except (FileNotFoundError, AudioDecodeError) as exc:
+                        if total == 1:
+                            raise
+                        skipped[target.clip.id] = str(exc)
+                        continue
+                else:
+                    progress(100, "正在复用相同原声区间的识别结果")
+                if decoded[key]:
+                    results[target.clip.id] = decoded[key]
+
+            cb(99, "正在将识别结果写入字幕轨…")
+            if cancelled():
+                raise TaskCancelledError("任务已取消")
+            if all(cid in skipped for cid in cuts):
+                raise ValueError(next(skipped[cid] for cid in cuts))
+            count = commit_clip_captions(proj, cuts, results, skipped, cancelled)
+            if len(selected) == 1:
+                cb(100, f"当前片段已生成 {count} 条字幕" if count else "该片段未识别到清晰人声，已保留原字幕")
+                return {"clip_id": ordered[0].clip.id, "subtitle_items": count}
+            message = f"已处理 {len(selected) - len(skipped)} 段视频，生成 {count} 条字幕"
+            if skipped:
+                message += f"，跳过 {len(skipped)} 段（{next(iter(skipped.values()))}）"
+            elif not count:
+                message += "，未识别到清晰人声，已保留原字幕"
+            cb(100, message)
+            return {"clip_ids": [t.clip.id for t in ordered if t.clip.id not in skipped],
+                    "subtitle_items": count, "skipped": skipped}
+
+        title = "识别片段字幕" if len(selected) == 1 else f"批量识别字幕 · {len(selected)} 段"
+        return task_manager.submit(
+            kind="transcribe", project_id=project_id, title=f"{title} ({model_size})", fn=_clip_job,
+            dedupe_key=("clips", settings, signature, tuple(sorted(skipped))),
+        )
+
+    dedupe_key = ("assets", settings, tuple(sorted((a.id, a.source_path) for a in targets)), req.detect_silence)
 
     def _job(cb, task_id):
-        targets = [a for a in proj.assets if a.id in req.asset_ids and a.has_audio]
-        if not targets:
-            raise ValueError("所选素材没有音轨可识别")
-
         total = len(targets)
         total_subs = 0
         for idx, asset in enumerate(targets):
@@ -2066,13 +2149,13 @@ def api_transcribe(project_id: str, req: TranscribeRequest):
             mutate_project(project_id, _mark_run)
 
             def sub_cb(sub_pct: float, msg: str):
-                overall = (idx / total) * 100.0 + (sub_pct / total)
-                cb(overall, f"[{idx + 1}/{total}] {msg}")
+                overall = 1 + 98 * (idx + sub_pct / 100) / total
+                cb(overall, f"[{idx + 1}/{total}] {msg}" if total > 1 else msg)
 
             try:
                 subs = transcribe_asset(
                     asset,
-                    model_size=req.model_size,
+                    model_size=model_size,
                     language=req.language,
                     detect_silence=req.detect_silence,
                     min_silence_sec=req.min_silence_sec,
@@ -2080,12 +2163,17 @@ def api_transcribe(project_id: str, req: TranscribeRequest):
                     cancel_check=lambda: task_manager.is_cancelled(task_id),
                 )
 
+                sub_cb(100, "正在将识别结果写入字幕轨…")
+                if task_manager.is_cancelled(task_id):
+                    raise TaskCancelledError("任务已取消")
                 proj_after = commit_transcription(proj, asset, subs)
                 if (project_dir(project_id) / "inspection.db").exists():
                     try:
                         from media.segment_store import SegmentStore
 
-                        SegmentStore(project_id).sync_subtitles_to_transcripts(proj_after.for_sequence(sequence_id))
+                        SegmentStore(project_id).sync_subtitles_to_transcripts(
+                            proj_after.for_sequence(sequence_id), only_asset_id=asset.id,
+                        )
                     except Exception:
                         pass
                 total_subs += len(subs)
@@ -2112,8 +2200,9 @@ def api_transcribe(project_id: str, req: TranscribeRequest):
     return task_manager.submit(
         kind="transcribe",
         project_id=project_id,
-        title=f"语音转文字 ({req.model_size})",
+        title=f"语音转文字 ({model_size})",
         fn=_job,
+        dedupe_key=dedupe_key,
     )
 
 
@@ -2257,10 +2346,26 @@ def api_export_preflight(project_id: str, project: ProjectState, options: Export
 
 
 
+@app.post("/api/projects/{project_id}/export/preflight-sequences")
+def api_preflight_sequences(project_id: str, project: ProjectState, options: ExportMp4Request):
+    from services.export_check import batch_targets, inspect_export
+
+    if project.id != project_id:
+        raise HTTPException(400, "工程不匹配")
+    return [{"id": sid, **inspect_export(project, req)} for sid, _, req in batch_targets(project, options)]
+
+
+def _load_export_project(project_id: str, expected_revision: Optional[int]) -> ProjectState:
+    project = load_project(project_id)
+    if expected_revision is not None and project.revision != expected_revision:
+        raise HTTPException(409, "工程已在其他窗口或后台更新，请重新打开工程并核对导出内容")
+    return project
+
+
 @app.post("/api/projects/{project_id}/export/mp4")
-def api_export_mp4(project_id: str, req: ExportMp4Request):
+def api_export_mp4(project_id: str, req: ExportMp4Request, expected_revision: Optional[int] = None):
     # Freeze the selected version at submission even when the encoder queue is busy.
-    proj = load_project(project_id)
+    proj = _load_export_project(project_id, expected_revision)
 
     def _job(cb, task_id):
         return render_export_mp4(
@@ -2287,37 +2392,27 @@ def api_export_mp4(project_id: str, req: ExportMp4Request):
 
 
 @app.post("/api/projects/{project_id}/export/batch-sequences")
-def api_export_batch_sequences(project_id: str, req: ExportBatchSequencesRequest):
-    proj_check = load_project(project_id)
-    target_ids = list(req.sequence_ids) if req.sequence_ids else [s.id for s in proj_check.sequences]
-    if not target_ids:
-        target_ids = [""]
+def api_export_batch_sequences(project_id: str, req: ExportBatchSequencesRequest, expected_revision: Optional[int] = None):
+    from services.export_check import batch_targets, inspect_export
+
+    proj = _load_export_project(project_id, expected_revision)
+    try:
+        targets = list(batch_targets(proj, req.export_opts, req.sequence_ids))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
     def _job(cb, task_id):
-        from services.export_check import inspect_export
-
-        proj = proj_check
-        for sid in target_ids:
-            check = inspect_export(proj, req.export_opts.model_copy(update={"sequence_id": sid or None}))
+        for _, _, sub_req in targets:
+            if task_manager.is_cancelled(task_id):
+                raise TaskCancelledError("任务已取消")
+            check = inspect_export(proj, sub_req)
             if check["errors"]:
                 raise ValueError(check["sequence"] + " · " + "；".join(check["errors"]))
         outputs = []
-        total = len(target_ids)
-        for idx, seq_id in enumerate(target_ids):
+        total = len(targets)
+        for idx, (seq_id, seq_label, sub_req) in enumerate(targets):
             if task_manager.is_cancelled(task_id):
                 raise TaskCancelledError("任务已取消")
-            seq_obj = next((s for s in proj.sequences if s.id == seq_id), None)
-            seq_label = seq_obj.name if seq_obj else (proj.name or "主序列")
-            sub_req = req.export_opts.model_copy(
-                update={
-                    "sequence_id": seq_id or None,
-                    "filename": (
-                        f"{req.export_opts.filename}_{seq_label}"
-                        if req.export_opts.filename
-                        else f"{proj.name}_{seq_label}"
-                    ),
-                }
-            )
 
             def sub_cb(pct: float, msg: str, i=idx, lbl=seq_label):
                 overall = (i / total) * 100.0 + (pct / total)
@@ -2338,7 +2433,7 @@ def api_export_batch_sequences(project_id: str, req: ExportBatchSequencesRequest
     return task_manager.submit(
         kind="export_mp4",
         project_id=project_id,
-        title=f"批量导出 {len(target_ids)} 个序列",
+        title=f"批量导出 {len(targets)} 个序列",
         fn=_job,
     )
 

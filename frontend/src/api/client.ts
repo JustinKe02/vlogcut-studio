@@ -71,6 +71,8 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>
 }
 
+const revisionQuery = (revision?: number) => revision == null ? '' : '?expected_revision=' + revision
+
 export const api = {
   suggestSpeakerGroups: (id: string, ids: string[], count: number) =>
     req<{ groups: string[][]; skipped: number }>(`/api/projects/${id}/subtitles/speaker-groups?count=${count}`, {
@@ -263,15 +265,18 @@ export const api = {
   transcribe: (
     projectId: string,
     assetIds: string[],
-    modelSize: 'small' | 'medium' | 'large-v3-turbo' = 'medium',
+    modelSize: 'small' | 'medium' | 'large-v3-turbo' = 'small',
     language = 'zh',
     minSilenceSec = 0.65,
+    clipIds?: string[],
   ) =>
     req<TaskInfo>(`/api/projects/${projectId}/transcribe`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         asset_ids: assetIds,
+        clip_id: clipIds?.length === 1 ? clipIds[0] : undefined,
+        clip_ids: clipIds?.length === 1 ? undefined : clipIds,
         model_size: modelSize,
         language,
         detect_silence: true,
@@ -374,6 +379,9 @@ export const api = {
 
   // Offline Model Hub, Personal Presets, Glossary & Cache
   getOfflineModelsStatus: () => req<OfflineModelsStatus>('/api/models/offline-status'),
+  getSpeechModelsStatus: () =>
+    req<Pick<OfflineModelsStatus, 'whisper_small_cached' | 'whisper_medium_cached' | 'whisper_large_cached'>>(
+      '/api/models/offline-status?speech_only=true'),
   downloadOfflineModel: (modelKey: string) =>
     req<TaskInfo>('/api/models/download', {
       method: 'POST',
@@ -554,19 +562,27 @@ export const api = {
   exportMp4: (
     projectId: string,
     opts: ExportOptions,
+    revision?: number,
   ) =>
-    req<TaskInfo>(`/api/projects/${projectId}/export/mp4`, {
+    req<TaskInfo>(`/api/projects/${projectId}/export/mp4${revisionQuery(revision)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(opts),
     }),
 
+  preflightSequences: (project: ProjectState, options: ExportOptions) =>
+    req<Array<{id:string; sequence:string; duration:number; aspect:string; dimensions:string|null;
+      estimated_bytes:number; temp_bytes:number; available_bytes:number|null; errors:string[]; warnings:string[]}>>(
+      `/api/projects/${project.id}/export/preflight-sequences`, {
+        method:'POST', headers:{'Content-Type':'application/json'},body:JSON.stringify({project,options}),
+      }),
   exportBatchSequences: (
     projectId: string,
     sequenceIds: string[],
     exportOpts: ExportOptions,
+    revision?: number,
   ) =>
-    req<TaskInfo>(`/api/projects/${projectId}/export/batch-sequences`, {
+    req<TaskInfo>(`/api/projects/${projectId}/export/batch-sequences${revisionQuery(revision)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sequence_ids: sequenceIds, export_opts: exportOpts }),
@@ -590,7 +606,7 @@ export const api = {
     },
     revision?: number,
   ) =>
-    req<TaskInfo>(`/api/projects/${projectId}/export/jianying${revision == null ? '' : '?expected_revision=' + revision}`, {
+    req<TaskInfo>(`/api/projects/${projectId}/export/jianying${revisionQuery(revision)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(opts),

@@ -103,6 +103,20 @@
 .vc-export-subs > div {order:1;flex-basis:100%}
 .vc-preflight,.vc-export-report {background:#11161b;padding:calc(var(--ex-gap)*.7) 12px;border:1px solid #2b343c;border-radius:8px;color:var(--vc-muted);font-size:var(--ex-note);line-height:1.65}
 .vc-preflight strong {color:var(--vc-text);font-size:13px;font-weight:600}
+.vc-export-versions {padding:0 12px;border-radius:8px;background:#12161c;font-size:var(--ex-note)}
+.vc-export-versions summary {cursor:pointer;line-height:var(--ex-field);font-size:var(--ex-font)}
+.vc-export-versions summary span {float:right;color:var(--vc-mint)}
+.vc-version-tools {display:flex;align-items:center;flex-wrap:wrap;gap:12px;color:var(--vc-muted);padding:5px 0}
+.vc-version-tools button {color:var(--vc-mint)}
+.vc-version-tools button:hover {text-decoration:underline}
+.vc-version-tools span {margin-left:auto}
+.vc-export-versions label {display:grid;grid-template-columns:16px minmax(0,1fr) auto;gap:4px 8px;align-items:center;cursor:pointer;padding:8px 0;border-top:1px solid var(--vc-line)}
+.vc-export-versions label:hover {background:var(--vc-tint)}
+.vc-export-versions label span:last-of-type {color:var(--vc-muted)}
+.vc-export-versions small {grid-column:2/-1;font-size:inherit;overflow-wrap:anywhere}
+.vc-export-versions small.text-rose-300 {color:#fda4af}
+.vc-export-versions small.text-amber-300 {color:#fcd34d}
+.vc-export-versions p {padding:6px 0 10px;overflow-wrap:anywhere}
 .vc-export-dialog[data-tab="mp4"] .vc-preflight {min-height:calc(44px + var(--ex-gap) * 1.4)}
 
 .vc-export-footer {padding:var(--ex-gap) var(--ex-gutter);background:#13161b;border-top:1px solid var(--vc-line);flex:none}

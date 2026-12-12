@@ -36,6 +36,7 @@ MAX_RETAINED_TASKS = 120
 class TaskManager:
     def __init__(self) -> None:
         self._tasks: Dict[str, TaskInfo] = {}
+        self._active_keys: Dict[tuple, str] = {}
         self._cancel_events: Dict[str, threading.Event] = {}
         self._procs: Dict[str, List[subprocess.Popen]] = {}
         self._lock = threading.Lock()
@@ -177,12 +178,21 @@ class TaskManager:
         project_id: str,
         title: str,
         fn: Callable[..., Any],
+        *,
+        dedupe_key: Optional[tuple] = None,
     ) -> Dict[str, Any]:
         task_id = uuid.uuid4().hex[:12]
         sem, queue_msg = self._pick_semaphore(kind)
         info = TaskInfo(id=task_id, kind=kind, project_id=project_id, title=title, message=queue_msg)
         ev = threading.Event()
+        key = (kind, project_id, dedupe_key) if dedupe_key is not None else None
         with self._lock:
+            # Check and reserve atomically: two clicks may reach different HTTP workers.
+            if key is not None:
+                existing = self._tasks.get(self._active_keys.get(key, ""))
+                if existing and existing.status in ("queued", "running"):
+                    return asdict(existing)
+                self._active_keys[key] = task_id
             self._tasks[task_id] = info
             self._cancel_events[task_id] = ev
             self._procs[task_id] = []
@@ -208,9 +218,9 @@ class TaskManager:
                     if ev.is_set():
                         return
                     acquired = sem.acquire(timeout=0.25)
-                if ev.is_set():
-                    return
                 with self._lock:
+                    if ev.is_set():
+                        return
                     info.status = "running"
                     info.progress = 1.0
                     info.message = "正在启动任务..."
@@ -221,9 +231,9 @@ class TaskManager:
                     res = fn(progress_cb, task_id)
                 else:
                     res = fn(progress_cb)
-                if ev.is_set():
-                    raise TaskCancelledError("任务已取消")
                 with self._lock:
+                    if ev.is_set():
+                        raise TaskCancelledError("任务已取消")
                     info.status = "done"
                     info.progress = 100.0
                     info.result = res
@@ -250,6 +260,8 @@ class TaskManager:
                 if acquired:
                     sem.release()
                 with self._lock:
+                    if key is not None and self._active_keys.get(key) == task_id:
+                        del self._active_keys[key]
                     self._procs.pop(task_id, None)
             self._broadcast(info)
 

@@ -1866,6 +1866,47 @@ try {
       await language.selectOption('zh')
     }
   })
+  for (const [mode, large, autoLabel, expected] of [
+    ['auto', true, 'Large-v3 Turbo', 'large-v3-turbo'],
+    ['auto', false, 'Medium', 'medium'],
+    ['small', true, 'Large-v3 Turbo', 'small'],
+  ]) {
+    await test('menu-speech-model-' + expected, async () => {
+      const path = '**/api/models/offline-status*'
+      const cached = route => route.fulfill({ json: {
+        whisper_small_cached: true, whisper_medium_cached: true, whisper_large_cached: large,
+      } })
+      await page.route(path, cached)
+      const model = page.getByLabel('识别模型')
+      try {
+        await openSpeechPanel()
+        await page.waitForFunction(label => document.querySelector('select[aria-label="识别模型"] option[value="auto"]')
+          ?.textContent.includes(label), autoLabel)
+        await model.selectOption(mode)
+        const request = await submitSpeech(page.getByRole('button', { name: '识别所选片段' }))
+        assert.equal(request.model_size, expected)
+      } finally {
+        await page.unroute(path, cached)
+        await model.selectOption('auto')
+      }
+    })
+  }
+  await test('menu-speech-glossary-compact', async () => {
+    const size = page.viewportSize()
+    try {
+      await page.setViewportSize({ width: 1100, height: 750 })
+      await openSpeechPanel()
+      const controls = page.locator('.vc-script-tabs').locator('..')
+      const fits = () => controls.evaluate(el => el.scrollWidth <= el.clientWidth + 1)
+      assert.ok(await fits())
+      await page.getByRole('button', { name: '个人词库' }).click()
+      assert.ok(await page.getByLabel('人名、地名和品牌名').isVisible())
+      assert.ok(await page.getByRole('button', { name: '保存词库' }).isEnabled())
+      assert.ok(await fits())
+    } finally {
+      await page.setViewportSize(size)
+    }
+  })
   await test('menu-clip-video-audio-tracks', async () => {
     const readClip = () => page.evaluate(() => window.ed.getState().project.clips.find(c => c.id === 'B'))
     await rightClickClip()

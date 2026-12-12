@@ -586,7 +586,7 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
     try {
       await api.updateGlossary(terms, reps)
       await refreshPresets()
-      showToast('个人词库已保存到本地预设库（下次语音转文字将自动注入提示）', 'success')
+      showToast('个人词库已保存，下次识别字幕时自动使用', 'success')
     } catch (e) {
       showToast(`保存词库失败: ${String(e)}`, 'error')
     }
@@ -1512,9 +1512,9 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                 ))}
               </div>
               <div hidden={transcriptTool!=='speech'} className="space-y-2">
-              <div className="flex items-center justify-between gap-1">
+              <div className="flex flex-wrap items-center justify-between gap-1">
                 <span className="text-xs font-semibold text-zinc-100">语音识别</span>
-                <div className="flex min-w-0 items-center gap-1">
+                <div className="flex min-w-0 max-w-full items-center gap-1">
                   <select
                     aria-label="语音识别语言" value={language}
                     onChange={e => useTranscription.setState({ language: e.target.value as typeof language })}
@@ -1527,13 +1527,14 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                   </select>
                   <select
                     aria-label="识别模型" value={model}
+                    title="自动模式优先使用已下载的 Large-v3 Turbo，其次是 Medium、Small"
                     onChange={e => useTranscription.setState({ model: e.target.value as typeof model })}
                     className="bg-[#1E2025] border border-[#2E323C] rounded px-1.5 py-0.5 text-[10px] text-zinc-200 outline-none"
                   >
                     <option value="auto">自动{available?.length ? ' · ' + speechModels[available[0]] : ''}</option>
-                    <option value="small">Small · 快速</option>
-                    <option value="medium">Medium · 精细</option>
                     <option value="large-v3-turbo">Large-v3 Turbo</option>
+                    <option value="medium">Medium · 精细</option>
+                    <option value="small">Small · 快速</option>
                   </select>
                 </div>
               </div>
@@ -1543,6 +1544,11 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                 {available?.length ? '可切换为自动，或' : '请'}
                 <button className="text-[#00D4DA] hover:underline" onClick={() => setCacheModalOpen(true)}>打开模型中心</button>
               </p>}
+              <p className="vc-script-tip">
+                人名、地名和品牌名可先加入
+                <button className="text-[#00D4DA] hover:underline"
+                  onClick={() => { setTranscriptTool('translation'); setShowGlossary(true) }}>个人词库</button>
+              </p>
               <div className="flex items-stretch gap-1.5">
                 <button
                   disabled={submitting || !selectedSpeechClips.length}
@@ -1677,13 +1683,15 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
               {showGlossary && (
                 <div className="bg-[#121318] border border-[#00D4DA]/40 rounded-lg p-2 space-y-2 text-[10px]">
                   <div className="flex items-center justify-between">
-                    <span className="font-semibold text-[#00D4DA]">个人词库（注入本地转写 & 一键纠错）</span>
+                    <span className="font-semibold text-[#00D4DA]">个人词库</span>
                     <button onClick={() => setShowGlossary(false)} className="text-zinc-400 hover:text-zinc-200">收起</button>
                   </div>
+                  <p className="vc-script-tip">用顿号分隔人名、地名或品牌名。保存后，识别时会参考这些词，并自动替换下方的常错词。</p>
                   <input
+                    aria-label="人名、地名和品牌名"
                     value={glossaryTermsInput}
                     onChange={(e) => setGlossaryTermsInput(e.target.value)}
-                    placeholder="专有词（顿号分隔）：Action 5 Pro、D-Log M、深圳湾"
+                    placeholder="例如 林晓、深圳湾、大疆"
                     className="w-full bg-[#1A1C24] border border-[#2E323E] rounded px-2 py-1 text-[11px] text-zinc-100 outline-none focus:border-[#00D4DA]"
                   />
                   <div className="grid grid-cols-2 gap-1">

@@ -4,9 +4,9 @@ import { ensureTimelineSaved, useEditorStore } from '../store/editorStore'
 import type { ProjectState, TimelineClip } from '../types'
 
 export const speechModels = {
-  small: 'Small',
   'large-v3-turbo': 'Large-v3 Turbo',
   medium: 'Medium',
+  small: 'Small',
 }
 type Model = keyof typeof speechModels
 type SpeechSettings = {
@@ -27,9 +27,9 @@ export function checkSpeechModels() {
   if (!checking) {
     checking = api.getSpeechModelsStatus().then(status => {
       const available: Model[] = []
-      if (status.whisper_small_cached) available.push('small')
       if (status.whisper_large_cached) available.push('large-v3-turbo')
       if (status.whisper_medium_cached) available.push('medium')
+      if (status.whisper_small_cached) available.push('small')
       useTranscription.setState({ available })
       return available
     }).finally(() => { checking = undefined })

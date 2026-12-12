@@ -1,0 +1,336 @@
+.vc-inspector {
+  --ip-fg: var(--vc-text, #e8ebf1);
+  --ip-secondary: var(--vc-muted, #9ba5b5);
+  --ip-surface: var(--vc-surface, #171a20);
+  --ip-control: var(--vc-control, #23272f);
+  --ip-rule: var(--vc-line, #30353f);
+  --ip-accent: var(--vc-mint, #5ce5cb);
+  --ip-active: var(--vc-tint, #203b3b);
+  --ip-gutter: clamp(12px, 4.7cqi, 16px);
+  color: var(--ip-fg);
+  background: var(--ip-surface);
+  font-size: 12px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  container-type: inline-size;
+}
+
+.vc-inspector :is(button, select, textarea, input:not([type])) {
+  border-radius: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.vc-inspector :is(button, input, select, textarea):focus-visible {
+  outline: 2px solid var(--ip-accent);
+  outline-offset: 1px;
+}
+.vc-inspector :is(select, textarea, input:not([type]), input[type="number"]) {
+  min-width: 0;
+  max-width: 100%;
+  min-height: 29px;
+  color: var(--ip-fg);
+  background: var(--ip-control);
+  border: 1px solid var(--ip-rule);
+  border-radius: 6px;
+  font-size: 12px;
+  padding: 4px 7px;
+}
+.vc-inspector input[type="range"] { min-width: 0; }
+.vc-inspector button {
+  transition: color 120ms, background-color 120ms, border-color 120ms;
+}
+.vc-inspector button:disabled {
+  cursor: not-allowed;
+  opacity: .5;
+}
+.vc-inspector .inspector-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  padding: 0 6px;
+  min-height: 44px;
+  flex: none;
+  border-bottom: 1px solid var(--ip-rule);
+}
+.vc-inspector .inspector-tabs button {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  color: var(--ip-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  padding: 0;
+}
+.vc-inspector .inspector-tabs svg { width: 15px; height: 15px; }
+.vc-inspector .inspector-tabs button:hover { color: var(--ip-fg); }
+.vc-inspector .inspector-tabs button[aria-pressed="true"] {
+  color: var(--ip-accent);
+  font-weight: 600;
+}
+.vc-inspector .inspector-tabs button[aria-pressed="true"]::after {
+  content: "";
+  position: absolute;
+  bottom: -1px;
+  width: 42px;
+  height: 2px;
+  border-radius: 2px;
+  background: currentColor;
+}
+
+.vc-inspector .inspector-clip {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 7px;
+  min-height: 44px;
+  padding: 6px var(--ip-gutter);
+  border-bottom: 1px solid var(--ip-rule);
+}
+.vc-inspector .inspector-clip > .truncate { font-weight: 500; }
+.vc-inspector :is(.inspector-duration, .inspector-note) {
+  color: var(--ip-secondary);
+  flex: none;
+}
+.vc-inspector .inspector-duration { font-size: 11px; }
+.vc-inspector .inspector-actions {
+  margin-left: auto;
+  flex: none;
+  display: flex;
+  gap: 4px;
+}
+.vc-inspector :is(.inspector-actions, .inspector-section-heading, .inspector-choice, .inspector-project, .inspector-audio, .inspector-empty) button,
+.vc-inspector .inspector-button,
+.vc-inspector .inspector-sync {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  gap: 5px;
+  padding: 0 8px;
+  background: var(--ip-control);
+  color: var(--ip-fg);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.vc-inspector :is(.inspector-actions, .inspector-section-heading, .inspector-choice, .inspector-project, .inspector-audio, .inspector-empty) button:enabled:hover,
+.vc-inspector .inspector-button:enabled:hover,
+.vc-inspector .inspector-sync:hover {
+  background: #303641;
+}
+.vc-inspector .inspector-section button[aria-pressed="true"] {
+  color: var(--ip-accent);
+  background: var(--ip-active);
+  font-weight: 500;
+}
+.vc-inspector .inspector-actions button {
+  color: #c7ced9;
+  padding: 0 7px;
+}
+.vc-inspector .inspector-body {
+  padding: 0 var(--ip-gutter) 16px;
+  overscroll-behavior: contain;
+}
+.vc-inspector .inspector-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  padding: 18px 0;
+  color: var(--ip-secondary);
+  border-bottom: 1px solid var(--ip-rule);
+}
+.vc-inspector .inspector-section { border-bottom: 1px solid var(--ip-rule); }
+.vc-inspector .inspector-section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  min-height: 44px;
+}
+.vc-inspector .inspector-section .inspector-disclosure,
+.vc-inspector .inspector-restore summary {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  list-style: none;
+  flex: 1;
+  justify-content: flex-start;
+  min-height: 42px;
+  background: transparent;
+  font-size: 14px;
+  font-weight: 600;
+  padding: 0;
+}
+.vc-inspector .inspector-section .inspector-disclosure:hover:enabled,
+.vc-inspector .inspector-restore summary:hover {
+  background: transparent;
+  color: var(--ip-accent);
+}
+.vc-inspector .inspector-disclosure svg,
+.vc-inspector .inspector-restore summary svg {
+  color: var(--ip-secondary);
+  transition: transform 130ms;
+}
+.vc-inspector .inspector-disclosure[aria-expanded="true"] svg,
+.vc-inspector .inspector-restore[open] summary svg { transform: rotate(90deg); }
+.vc-inspector .inspector-section-body:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  padding-bottom: 12px;
+}
+.vc-inspector .inspector-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ip-accent);
+}
+.vc-inspector .inspector-choice {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 3px;
+  background: #101318;
+  border-radius: 8px;
+  padding: 3px;
+}
+.vc-inspector .inspector-audio .inspector-choice { margin-bottom: 4px; }
+.vc-inspector .inspector-choice button {
+  background: transparent;
+  color: #bec6d2;
+  padding: 0;
+}
+.vc-inspector .inspector-level {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 52px minmax(0, 1fr) 51px;
+  gap: 10px;
+  min-height: 26px;
+}
+.vc-inspector .inspector-level input { width: 100%; }
+.vc-inspector .inspector-value {
+  text-align: right;
+  padding: 4px 7px;
+  color: #d6dce5;
+  border-radius: 6px;
+  background: var(--ip-control);
+}
+.vc-inspector .inspector-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 26px;
+  gap: 6px;
+}
+.vc-inspector label.inspector-toggle { cursor: pointer; }
+.vc-inspector .inspector-toggle input[type="checkbox"] {
+  appearance: none;
+  background: #444c58;
+  border-radius: 12px;
+  width: 28px;
+  height: 16px;
+  padding: 2px;
+  transition: background-color 120ms;
+}
+.vc-inspector .inspector-toggle input[type="checkbox"]::before {
+  content: "";
+  display: block;
+  background: #e8ebf1;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  transition: transform 120ms;
+}
+.vc-inspector .inspector-toggle input[type="checkbox"]:checked { background: var(--ip-accent); }
+.vc-inspector .inspector-toggle input[type="checkbox"]:checked::before {
+  background: #10211e;
+  transform: translateX(12px);
+}
+.vc-inspector .inspector-form-row {
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+}
+.vc-inspector .inspector-form-row > span:first-child { color: var(--ip-secondary); }
+.vc-inspector .inspector-tracks,
+.vc-inspector .inspector-effects {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  text-align: center;
+}
+.vc-inspector .inspector-tracks span { color: var(--ip-secondary); }
+.vc-inspector .inspector-sync {
+  width: 100%;
+  margin-top: 12px;
+  min-height: 31px;
+}
+
+.vc-inspector .inspector-body > [class*="space-y-"] { padding-top: 12px; }
+.vc-inspector .inspector-block {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--ip-rule);
+}
+.vc-inspector .inspector-block:first-child { padding-top: 0; }
+.vc-inspector .inspector-restore { border-bottom: 1px solid var(--ip-rule); }
+.vc-inspector .inspector-restore summary { min-height: 44px; }
+.vc-inspector .inspector-restore summary .inspector-note {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 400;
+}
+.vc-inspector .inspector-restore-controls { padding-bottom: 12px; }
+.vc-inspector .inspector-restore .inspector-note { font-size: 11px; line-height: 1.6; }
+.vc-inspector .inspector-restore video,
+.vc-inspector .inspector-restore img { border-radius: 6px; }
+.vc-inspector .inspector-body .inspector-primary {
+  min-height: 30px;
+  background: var(--ip-accent);
+  color: #08201c;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 8px;
+}
+.vc-inspector .inspector-body .inspector-primary:hover:enabled { background: #82efd9; }
+.vc-inspector .inspector-body button.rounded,
+.vc-inspector .inspector-body button.rounded-md { min-height: 28px; }
+.vc-inspector .inspector-body button.rounded:hover:enabled { border-color: #485160; }
+.vc-inspector .inspector-body .inspector-picked {
+  background: var(--ip-active);
+  color: var(--ip-accent);
+  border-color: transparent;
+}
+.vc-inspector .inspector-body :is(.text-xs, .text-\[11px\]) { font-size: 12px; }
+.vc-inspector .inspector-body :is(.text-\[8px\], .text-\[9px\], .text-\[10px\]) { font-size: 11px; }
+.vc-inspector .inspector-body :is(.text-zinc-400, .text-zinc-500) { color: var(--ip-secondary); }
+.vc-inspector .inspector-body .text-xs.font-semibold { font-size: 13px; }
+.vc-inspector .inspector-color > .rounded-lg {
+  margin: 12px 0;
+  padding: 8px;
+  border-color: var(--ip-rule);
+  background: #12151a;
+}
+.vc-inspector .inspector-color > button:last-child { margin-top: 10px; }
+.vc-inspector .inspector-color .grid-cols-3 > * { min-width: 0; }
+.vc-inspector .inspector-video .grid-cols-6 > button { font-size: 11px; padding-inline: 0; }
+
+@container (max-width: 300px) {
+  .vc-inspector .inspector-actions button { padding: 0 6px; gap: 3px; }
+  .vc-inspector .inspector-level { gap: 7px; }
+  .vc-inspector .inspector-form-row { grid-template-columns: 51px minmax(0, 1fr); }
+}
+
+@media (max-height: 760px) {
+  .vc-inspector .inspector-clip { min-height: 38px; padding-block: 5px; }
+  .vc-inspector .inspector-section-heading,
+  .vc-inspector .inspector-section .inspector-disclosure,
+  .vc-inspector .inspector-restore summary { min-height: 38px; }
+  .vc-inspector .inspector-section-body:not([hidden]) { gap: 3px; padding-bottom: 8px; }
+  .vc-inspector .inspector-audio .inspector-choice { margin-bottom: 2px; }
+  .vc-inspector .inspector-audio :is(.inspector-level, .inspector-toggle) { min-height: 24px; }
+  .vc-inspector .inspector-value { padding-block: 3px; }
+}

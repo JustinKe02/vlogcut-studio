@@ -309,7 +309,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "plan_rough_cut",
-        "description": "根据 Vlog 模式与目标时长生成可解释、经过校验的声明式粗剪方案 EditPlan（纯规划不修改时间线、不发射 FFmpeg 命令）。",
+        "description": "生成可预览的粗剪方案，支持主题顺序、避让和本机代理精定位，不写入时间线。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -319,6 +319,15 @@ TOOLS: List[Dict[str, Any]] = [
                     "default": "mixed",
                 },
                 "target_duration_sec": {"type": "number", "default": 60.0},
+                "story_mode": {"type": "boolean", "default": False},
+                "story_brief": {"type": "string", "maxLength": 500, "description": "按顺序描述场景、台词和要避开的内容"},
+                "target_aspect": {"type": "string", "enum": ["auto", "16:9", "9:16"], "default": "auto"},
+                "duration_mode": {"type": "string", "enum": ["content", "target"], "description": "故事模式默认按内容，最长15分钟。指定目标时长时可选target。"},
+                "music_id": {"type": "string", "default": "auto", "description": "自动配乐 auto、仅原声 none 或本地曲库 ID"},
+                "action_lut": {"type": "boolean", "default": True},
+                "auto_subtitles": {"type": "boolean", "default": False, "description": "故事粗剪时用本机模型识别入选中文对白"},
+                "avoid_sensitive": {"type": "boolean", "default": False},
+                "refine_moments": {"type": "boolean", "default": False},
                 "include_maybe": {"type": "boolean", "default": False},
                 "only_reviewed_keep": {"type": "boolean", "default": False},
                 "sequence_name": {"type": "string"},
@@ -553,6 +562,8 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> List[Dict[str, Any]]:
             for k in (
                 "vlog_mode",
                 "target_duration_sec",
+                "story_mode", "story_brief", "target_aspect", "avoid_sensitive", "refine_moments",
+                "duration_mode", "music_id", "action_lut", "auto_subtitles",
                 "include_maybe",
                 "only_reviewed_keep",
                 "sequence_name",
@@ -560,7 +571,8 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> List[Dict[str, Any]]:
             )
             if k in args and args[k] is not None
         }
-        res = _http_json("POST", f"/api/projects/{urllib.parse.quote(resolved_pid)}/planning/edit-plan", body)
+        res = _http_json("POST", f"/api/projects/{urllib.parse.quote(resolved_pid)}/planning/edit-plan",
+                         body, timeout=900 if body.get("auto_subtitles") else 180 if body.get("refine_moments") else 45)
         return [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]
 
     if name == "export_selection_package":

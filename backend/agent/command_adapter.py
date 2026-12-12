@@ -37,6 +37,8 @@ from models import (
     TransitionSettings,
 )
 from planning.edit_plan_schema import split_validation_issues, validate_edit_plan
+from planning.story_cut import source_captions
+from planning.story_finish import clip_color, music_bed, official_lut_available
 from services.storage import (
     _project_lock,
     clip_effective_duration,
@@ -523,22 +525,7 @@ def _build_audio_settings_for_policy(policy: str) -> AudioClipSettings:
 
 
 def _snapshot_active_sequence(project: ProjectState) -> TimelineSequence:
-    return TimelineSequence(
-        id=project.active_sequence_id or "seq_main",
-        name=project.active_sequence_name or "时间线01",
-        clips=[c.model_copy(deep=True) for c in project.clips],
-        bgm_clips=[b.model_copy(deep=True) for b in project.bgm_clips],
-        voiceover_clips=[v.model_copy(deep=True) for v in project.voiceover_clips],
-        text_overlays=[o.model_copy(deep=True) for o in project.text_overlays],
-        adjustment_clips=[a.model_copy(deep=True) for a in project.adjustment_clips],
-        effect_clips=[e.model_copy(deep=True) for e in project.effect_clips],
-        sticker_clips=[s.model_copy(deep=True) for s in project.sticker_clips],
-        markers=[m.model_copy(deep=True) for m in project.markers],
-        subtitles=[s.model_copy(deep=True) for s in project.subtitles],
-        video_track_count=project.video_track_count,
-        audio_track_count=project.audio_track_count,
-        subtitle_track_count=project.subtitle_track_count,
-    )
+    return project.snapshot_sequence()
 
 
 def _sync_active_sequence_entry(project: ProjectState) -> None:
@@ -547,6 +534,15 @@ def _sync_active_sequence_entry(project: ProjectState) -> None:
     existing = list(project.sequences or [])
     if any(s.id == cur_id for s in existing):
         project.sequences = [snap if s.id == cur_id else s for s in existing]
+
+
+def _activate_snapshot(project: ProjectState, sequence: TimelineSequence) -> None:
+    """Apply every per-sequence field, including empty tracks and mixer settings."""
+    project.active_sequence_id = sequence.id
+    project.active_sequence_name = sequence.name
+    for key, value in sequence.model_copy(deep=True):
+        if key not in ("id", "name") and value is not None:
+            setattr(project, key, value)
 
 
 # ---------------- Individual Command Handlers ---------------- #
@@ -927,6 +923,11 @@ def _exec_apply_edit_plan(
         raise ValueError("EditPlan 校验不通过: " + "；".join(errors))
 
     create_new_sequence = bool(payload.get("create_new_sequence", True))
+    story = plan.project_settings.get("story_mode") is True
+    if story and not create_new_sequence:
+        raise ValueError("故事粗剪只写入新时间线，以便保留现有版本。")
+    if story and plan.project_settings.get("official_lut") and not official_lut_available():
+        raise ValueError("DJI 官方 LUT 已更改或丢失，请重新生成方案。")
     seq_name = (
         str(payload.get("sequence_name") or "").strip()
         or (plan.sequence_name or "").strip()
@@ -936,11 +937,8 @@ def _exec_apply_edit_plan(
     assets_by_id = {a.id: a for a in proj.assets}
     before_snapshot = {
         "kind": "project_timeline",
-        "active_sequence_id": proj.active_sequence_id,
-        "active_sequence_name": proj.active_sequence_name,
-        "clips": [c.model_dump() for c in proj.clips],
+        "active_snapshot": proj.snapshot_sequence().model_dump(),
         "sequences": [s.model_dump() for s in proj.sequences],
-        "video_track_count": proj.video_track_count,
     }
 
     built_clips: List[TimelineClip] = []
@@ -963,13 +961,24 @@ def _exec_apply_edit_plan(
             speed=1.0,
             ambient_protected=(entry.audio_policy == "ambient_bed"),
             audio=_build_audio_settings_for_policy(entry.audio_policy),
-            color=ColorSettings(lut_id=lut_id, lut_enabled=bool(lut_id)),
-            transform=TransformSettings(scale=1.0),
+            color=(clip_color(proj, asset, entry.source_start, entry.source_end,
+                              bool(plan.project_settings.get("official_lut"))) if story else
+                   ColorSettings(lut_id=lut_id, lut_enabled=bool(lut_id))),
+            transform=TransformSettings(scale=1.0, fit_mode=(
+                "cover" if story and plan.project_settings.get("target_aspect") in ("16:9", "9:16") else "contain"
+            )),
             transition_in=TransitionSettings(type=tr_type, duration=tr_dur),  # type: ignore[arg-type]
             overlay_audio_enabled=(entry.audio_policy != "mute_broll"),
         )
         built_clips.append(clip)
 
+    if story:
+        recompute_v1_timeline(built_clips, True)
+        last = built_clips[-1]
+        plan.estimated_duration_sec = round(last.timeline_start + clip_effective_duration(last), 3)
+        if plan.project_settings.get("duration_mode") == "content" and plan.estimated_duration_sec > 900:
+            raise ValueError("按内容粗剪不能超过 15 分钟。")
+        beds = music_bed(plan.project_settings, plan.estimated_duration_sec)
     new_seq_id = proj.active_sequence_id
     if not dry_run:
         if create_new_sequence:
@@ -981,11 +990,31 @@ def _exec_apply_edit_plan(
             else:
                 existing.insert(0, cur_snap)
             new_seq_id = f"seq_{uuid.uuid4().hex[:6]}"
-            existing.append(TimelineSequence(id=new_seq_id, name=seq_name))
+            # Only source-bound subtitles survive a change of edit. Timeline-only
+            # captions, muted/locked tracks, BGM and overlays stay in their version.
+            aspect = plan.project_settings.get("target_aspect") if story else None
+            captions = [
+                sub for sub in source_captions(proj)
+                if any(
+                    c.asset_id == sub.asset_id and c.source_start < sub.source_end
+                    and sub.source_start < c.source_end for c in built_clips
+                )
+            ]
+            if story and plan.project_settings.get("auto_subtitles"):
+                captions.extend(s for c in plan.clips for s in c.generated_subtitles)
+            fresh = TimelineSequence(
+                id=new_seq_id, name=seq_name, clips=built_clips, subtitles=captions,
+                bgm_clips=beds if story else [],
+                aspect_ratio=aspect if aspect in ("16:9", "9:16") else proj.aspect_ratio,
+                magnet_enabled=True, track_locks={}, track_hidden={}, track_muted={},
+                track_solo={}, track_volumes={}, track_pans={}, master_volume=1.0,
+                subtitle_track_count=proj.subtitle_track_count,
+                subtitle_style=(proj.subtitle_style.model_copy(update={"enabled": True})
+                                if story and plan.project_settings.get("auto_subtitles") and captions else None),
+            )
+            existing.append(fresh)
             proj.sequences = existing
-            proj.active_sequence_id = new_seq_id
-            proj.active_sequence_name = seq_name
-            proj.clips = built_clips
+            _activate_snapshot(proj, fresh)
         else:
             if has_v2:
                 preserved_others = [c for c in proj.clips if c.track not in ("V1", "V2")]
@@ -997,6 +1026,8 @@ def _exec_apply_edit_plan(
             proj.video_track_count = max(proj.video_track_count, 2)
         recompute_v1_timeline(proj.clips, getattr(proj, "magnet_enabled", True))
         _sync_active_sequence_entry(proj)
+        if create_new_sequence:
+            before_snapshot["created_sequence"] = proj.snapshot_sequence().model_dump()
 
     v1_count = sum(1 for c in built_clips if c.track == "V1")
     v2_count = len(built_clips) - v1_count
@@ -1141,6 +1172,16 @@ def _exec_undo(
     snap_kind = snap.get("kind", "")
     affected_ids: List[str] = list(target_log.get("affected_ids") or [])
 
+    if snap_kind == "project_timeline" and snap.get("created_sequence"):
+        created = TimelineSequence.model_validate(snap["created_sequence"])
+        actual = (proj.snapshot_sequence() if proj.active_sequence_id == created.id
+                  else next((s for s in proj.sequences if s.id == created.id), None))
+        if actual != created:
+            raise ValueError("粗剪时间线已编辑或已移除，无法安全撤销。请在时间线管理中检查当前版本。")
+        others = [s for s in proj.sequences if s.id != created.id]
+        if not others:
+            raise ValueError("没有其他时间线可恢复，已保留当前版本。")
+
     if not dry_run:
         ts = now_iso()
         if snap_kind == "segments_status":
@@ -1171,14 +1212,25 @@ def _exec_undo(
                 seg.trim_end_us = snap.get("trim_end_us")
                 seg.updated_at = ts
                 bridge.upsert_segments([seg])
+        elif snap_kind == "project_timeline" and snap.get("created_sequence"):
+            # Only remove the sequence created by this command. Edits made since
+            # then on other timelines (including newly created ones) must survive.
+            previous = TimelineSequence.model_validate(snap["active_snapshot"])
+            if proj.active_sequence_id == created.id:
+                _activate_snapshot(proj, next((s for s in others if s.id == previous.id), others[0]))
+            proj.sequences = [] if not snap["sequences"] and others == [previous] else others
         elif snap_kind == "project_timeline":
-            proj.active_sequence_id = str(snap.get("active_sequence_id") or "seq_main")
-            proj.active_sequence_name = str(snap.get("active_sequence_name") or "时间线01")
-            proj.clips = [TimelineClip.model_validate(c) for c in (snap.get("clips") or [])]
             proj.sequences = [TimelineSequence.model_validate(s) for s in (snap.get("sequences") or [])]
-            if "video_track_count" in snap:
-                proj.video_track_count = int(snap["video_track_count"])
-            recompute_v1_timeline(proj.clips, getattr(proj, "magnet_enabled", True))
+            if snap.get("active_snapshot"):
+                _activate_snapshot(proj, TimelineSequence.model_validate(snap["active_snapshot"]))
+            else:
+                # Compatibility with commands logged before full sequence snapshots.
+                proj.active_sequence_id = str(snap.get("active_sequence_id") or "seq_main")
+                proj.active_sequence_name = str(snap.get("active_sequence_name") or "时间线01")
+                proj.clips = [TimelineClip.model_validate(c) for c in (snap.get("clips") or [])]
+                if "video_track_count" in snap:
+                    proj.video_track_count = int(snap["video_track_count"])
+                recompute_v1_timeline(proj.clips, getattr(proj, "magnet_enabled", True))
         elif snap_kind == "project_clips":
             proj.clips = [TimelineClip.model_validate(c) for c in (snap.get("clips") or [])]
             if "magnet_enabled" in snap:

@@ -1,5 +1,7 @@
+import { ensureTimelineSaved } from '../store/editorStore'
 import React, { useEffect, useRef, useState } from 'react'
 import {
+  AlignJustify, ArrowDownWideNarrow, CheckSquare2, FolderPlus, LayoutGrid, ListFilter, Loader2, MoreHorizontal, X,
   AlertTriangle,
   AudioWaveform,
   BookOpen,
@@ -43,10 +45,16 @@ import {
 } from 'lucide-react'
 import { api } from '../api/client'
 import { AiAgentBridgePanel } from './AiAgentBridgePanel'
+import { VlogPackagePanel } from './VlogPackagePanel'
+import { SubtitleReview } from './SubtitleReview'
+import { LyricsPanel, SubtitleKeywords } from './LyricsPanel'
+import { useSpeakerReview } from './SpeakerReview'
+import { SoundTools } from './SoundTools'
 import { useEditorStore, type LeftTab } from '../store/editorStore'
 import type {
   ChaptersResult,
   HighlightShot,
+  MediaAsset,
   NgCandidate,
   SubtitleStyle,
   TextFontPreset,
@@ -66,9 +74,27 @@ import {
   TRANSITION_OPTIONS,
 } from '../utils/timeline'
 
-export const LeftPanel: React.FC = () => {
+function MediaThumbnail({ asset, index }: { asset: MediaAsset; index: number }) {
+  const image = asset.thumbnail_url || asset.image_url
+  if (image) {
+    return <img src={resolveApiUrl(image)} loading="lazy" draggable={false} alt=""
+      className="w-full h-full object-cover group-hover:scale-105 transition" />
+  }
+  // Only preload a few proxies when the background thumbnail job is still pending.
+  if (asset.proxy_url && !asset.source_missing && index < 10) {
+    return <video src={resolveApiUrl(asset.proxy_url) + '#t=0.1'} preload="metadata"
+      className="w-full h-full object-cover pointer-events-none" muted playsInline />
+  }
+  return <span className="grid place-items-center text-zinc-500 w-full h-full">
+    {asset.proxy_status === 'running' ? <Loader2 className="animate-spin" size={17}/> : <Film size={21}/>}
+  </span>
+}
+
+export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElement>}> = ({importButton}) => {
   const {
     project,
+    previewMode,
+    sourcePreviewAssetId,
     systemInfo,
     luts,
     localFonts,
@@ -79,6 +105,7 @@ export const LeftPanel: React.FC = () => {
     playhead,
     isPlaying,
     selectedClipId,
+    trackLocks,
     selectedSubtitleId,
     setLeftTab,
     selectSubtitle,
@@ -145,9 +172,11 @@ export const LeftPanel: React.FC = () => {
     uploadImageSticker,
     addBuiltinSfx,
     detectBgmBeats,
+    autoBeatCutClips,
     loadSfxLibrary,
   } = useEditorStore()
 
+  const roughCutDialog = useRef<HTMLDialogElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const lutInputRef = useRef<HTMLInputElement>(null)
   const bgmInputRef = useRef<HTMLInputElement>(null)
@@ -159,6 +188,27 @@ export const LeftPanel: React.FC = () => {
   const [uploading, setUploading] = useState(false)
 
   // Media library search, sort, rename & batch selection
+  const [view, setView] = useState<'grid'|'list'>(() => {
+    try { return localStorage.getItem('vc.library') === 'list' ? 'list' : 'grid' } catch { return 'grid' }
+  })
+  const [tools, setTools] = useState<'filters'|'smart'|null>(null)
+  const [details, setDetails] = useState<string | null>(null)
+  useEffect(() => {
+    setActiveFolder('__all__')
+    setMediaFilter('all')
+    setBatchSelectMode(false)
+    setSelectedAssetIds([])
+    setShowPathBox(false)
+    setShowNewFolder(false)
+    setNewFolderInput('')
+    setTools(null)
+    setDetails(null)
+    setMediaSearch('')
+    setVisualQuery('')
+    setVisualHits(null)
+    setVisualIndexed(false)
+    setHighlights(null)
+  },[project?.id])
   const [mediaSearch, setMediaSearch] = useState('')
   const [mediaSort, setMediaSort] = useState<'creation_time' | 'name' | 'duration' | 'device'>('creation_time')
   const [editingNameId, setEditingNameId] = useState<string | null>(null)
@@ -175,11 +225,15 @@ export const LeftPanel: React.FC = () => {
   const [replaceTxt, setReplaceTxt] = useState('')
   const [silencePad, setSilencePad] = useState(0.15)
   const [minSilence, setMinSilence] = useState(0.65)
-  const [subTab, setSubTab] = useState<'tracks' | 'style' | 'overlay'>('tracks')
+  const [subTab, setSubTab] = useState<'tracks' | 'style' | 'overlay' | 'review' | 'lyrics'>('tracks')
+  const mappedSubsAll = React.useMemo(
+    () => project && leftTab === 'subtitle' ? mapSubtitlesToTimeline(project) : [],
+    [project, leftTab],
+  )
   const [activeStyleTrack, setActiveStyleTrack] = useState<'global' | number>('global')
   const [newSubText, setNewSubText] = useState('')
   const [targetSubTrack, setTargetSubTrack] = useState<number>(0)
-  const [bgmTab, setBgmTab] = useState<'bgm' | 'sfx' | 'tts'>('bgm')
+  const [bgmTab, setBgmTab] = useState<'bgm' | 'sfx' | 'tts' | 'package'>('bgm')
   const [beatLoadingId, setBeatLoadingId] = useState<string | null>(null)
   const [beatSensitivity, setBeatSensitivity] = useState<number>(0.55)
   const [translateLang, setTranslateLang] = useState<'en' | 'zh-CN' | 'ja' | 'ko'>('en')
@@ -249,6 +303,7 @@ export const LeftPanel: React.FC = () => {
     { id: 'ai', label: 'AI 接口', icon: <Bot className="w-4 h-4" /> },
   ]
 
+  const speakerReview = useSpeakerReview(project, searchQuery)
   if (!project) return null
 
   const handleNativePickMedia = async (directory: boolean) => {
@@ -348,6 +403,7 @@ export const LeftPanel: React.FC = () => {
       return
     }
     try {
+      await ensureTimelineSaved(project)
       const task = await api.transcribe(project.id, ids, whisperModel, whisperLang, minSilence)
       pushTaskUpdate(task)
       showToast(`已启动语音转文字（${whisperModel} · ${whisperLang}），如已分离将优先识别纯人声轨`, 'info')
@@ -374,6 +430,7 @@ export const LeftPanel: React.FC = () => {
   const handleUploadBgm = async (files: FileList | null) => {
     if (!files || !files.length) return
     try {
+      await ensureTimelineSaved(project)
       await api.uploadBgm(project.id, files[0], targetAudioTrack, playhead)
       await reloadCurrentProject()
       showToast(`已添加音频「${files[0].name}」到独立音频轨 A${targetAudioTrack + 1}`, 'success')
@@ -386,6 +443,7 @@ export const LeftPanel: React.FC = () => {
 
   const handleTranslateBilingual = async () => {
     try {
+      await ensureTimelineSaved(project)
       const task = await api.translateSubtitles(project.id, translateLang)
       pushTaskUpdate(task)
       showToast('已启动 AI 双语字幕翻译，完成后自动刷新字幕', 'info')
@@ -401,6 +459,7 @@ export const LeftPanel: React.FC = () => {
     }
     setTtsLoading(true)
     try {
+      await ensureTimelineSaved(project)
       await api.generateTts(project.id, {
         text: ttsText.trim(),
         voice: ttsVoice,
@@ -409,7 +468,7 @@ export const LeftPanel: React.FC = () => {
       })
       await reloadCurrentProject()
       setTtsText('')
-      showToast('AI 神经拟真配音已生成并插入当前播放头位置', 'success')
+      showToast('已将本地配音插入提交时的时间线和播放头位置', 'success')
     } catch (e) {
       showToast(`AI 配音失败: ${String(e)}`, 'error')
     } finally {
@@ -583,10 +642,14 @@ export const LeftPanel: React.FC = () => {
     }
   }
 
-  const handleExportSrtOnly = async () => {
+  const handleExportSrtOnly = async (language: 'display' | 'primary' | 'secondary' | 'both' = 'display', includeHidden = false) => {
     try {
-      const res = await api.exportSrtOnly(project.id)
-      showToast(`已单独导出 ${res.count} 条字幕到 ${res.srt_path}`, 'success')
+      await useEditorStore.getState().flushPendingSave()
+      const state = useEditorStore.getState()
+      if (state.saveStatus !== 'saved' || state.project !== project) throw new Error('工程未保存或已更改，请重试')
+      const res = await api.exportSrtOnly(project.id, language, includeHidden)
+      const extra = res.missing_translations ? `（${res.missing_translations} 条缺译文）` : ''
+      showToast(`已导出 ${res.count} 条字幕${extra}到 ${res.srt_path}`, 'success')
     } catch (e) {
       showToast(`导出 SRT 失败: ${String(e)}`, 'error')
     }
@@ -615,14 +678,7 @@ export const LeftPanel: React.FC = () => {
       return (a.creation_time || '').localeCompare(b.creation_time || '')
     })
 
-  const filteredSubtitles = project.subtitles.filter((s) => {
-    if (!searchQuery.trim()) return true
-    const q = searchQuery.trim().toLowerCase()
-    return (
-      s.text.toLowerCase().includes(q) ||
-      (s.secondary_text || '').toLowerCase().includes(q)
-    )
-  })
+  const filteredSubtitles = speakerReview.rows
 
   const silenceSegments = project.subtitles.filter((s) => s.is_silence && !s.deleted)
   const silenceCount = silenceSegments.length
@@ -641,81 +697,130 @@ export const LeftPanel: React.FC = () => {
     )
   }
 
+  const hasMedia = project.assets.length > 0
+  const pick = () => nativeApp ? void handleNativePickMedia(false) : fileInputRef.current?.click()
+  const compact = view === 'grid'
+  const currentAsset = previewMode === 'source' ? sourcePreviewAssetId : project.clips.find(c=>c.id===selectedClipId)?.asset_id
+  const filtered = mediaFilter !== 'all' || activeFolder !== '__all__'
+  const used = new Set(project.clips.map(c=>c.asset_id))
+
   return (
-    <aside className="flex h-full bg-[#16171A] border-r border-[#262930] shrink-0 select-none">
-      {/* Leftmost CapCut-style Vertical Icon Rail */}
-      <nav className="w-14 bg-[#121316] border-r border-[#24272E] flex flex-col items-center py-2 gap-1 shrink-0">
-        {navItems.map((item) => {
-          const active = leftTab === item.id
-          return (
-            <button
-              key={item.id}
-              onClick={() => setLeftTab(item.id)}
-              className={`w-11 py-2 rounded-lg flex flex-col items-center gap-1 transition ${
-                active
-                  ? 'bg-[#00D4DA]/15 text-[#00D4DA]'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-[#1E2025]'
-              }`}
-            >
-              {item.icon}
-              <span className="text-[10px] font-medium leading-none">{item.label}</span>
-            </button>
-          )
-        })}
+    <aside className="vc-bin">
+      <input ref={fileInputRef} type="file" accept="video/*,image/*,.mp4,.mov,.mkv,.m4v,.jpg,.jpeg,.png,.webp"
+        multiple className="hidden" onChange={e=>handleUploadFiles(e.target.files)}/>
+      <button ref={importButton} className="hidden" disabled={uploading} tabIndex={-1} aria-hidden="true" onClick={pick}/>
+      <nav className="vc-rail" aria-label="素材与工具">
+        {navItems.map(item => (
+          <button key={item.id} onClick={()=>setLeftTab(item.id)} aria-pressed={leftTab===item.id} title={item.label}>
+            {item.icon}<span>{item.label}</span>
+          </button>
+        ))}
       </nav>
-
-      {/* Inner Panel Body */}
-      <div className="w-[310px] flex flex-col h-full min-h-0">
-        {/* === TAB 1: MEDIA LIBRARY === */}
+      <div className="vc-left-body">
         {leftTab === 'media' && (
-          <div className="flex flex-col h-full min-h-0">
-            <div className="px-3 py-2 border-b border-[#24272E] space-y-1.5">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-zinc-100">本地素材库 ({project.assets.length})</span>
-                <div className="flex items-center gap-1">
-                  <button
-                    onClick={sortClipsByCreationTime}
-                    className="px-1.5 py-0.5 rounded bg-[#1E2025] hover:bg-[#282B33] text-[10px] text-zinc-300 transition"
-                    title="将主轨所有素材按拍摄时间自动排序"
-                  >
-                    按时间排
-                  </button>
-                  <button
-                    onClick={() => {
-                      const hasV1 = project.clips.some((c) => c.track === 'V1')
-                      if (hasV1) {
-                        const inNew = window.confirm(
-                          '当前 V1 主轨已有片段。\n点「确定」将在新建序列中生成粗剪（保留当前序列）；\n点「取消」则直接替换当前 V1（可 Ctrl+Z 撤销）。',
-                        )
-                        buildRoughCutFromKept(inNew)
-                      } else {
-                        buildRoughCutFromKept(false)
-                      }
-                    }}
-                    className="px-1.5 py-0.5 rounded bg-[#00D4DA]/15 hover:bg-[#00D4DA]/25 border border-[#00D4DA]/35 text-[10px] text-[#00D4DA] font-medium transition"
-                    title="按拍摄时间把所有非废片素材自动搭成初版可修改时间线"
-                  >
-                    生成粗剪
-                  </button>
-                </div>
+          <section className="vc-media" aria-label="本地素材库"
+            onDragOver={e=>{if (!nativeApp && e.dataTransfer.types.includes('Files')) e.preventDefault()}}
+            onDrop={e=>{if (!nativeApp && e.dataTransfer.files.length) {e.preventDefault();void handleUploadFiles(e.dataTransfer.files)}}}>
+            <div className="vc-bin-head">
+              <h2>素材库</h2><span className="vc-count">{project.assets.length}</span>
+              <div className="flex-1"/>
+              {!hasMedia && <button className="vc-btn" title="管理素材分类文件夹" aria-label="管理素材分类文件夹"
+                aria-pressed={tools==='filters'} onClick={() => {
+                  setTools(tools==='filters' ? null : 'filters')
+                  setShowNewFolder(tools!=='filters')
+                }}><FolderPlus size={16}/></button>}
+              {hasMedia && <>
+                <button className="vc-btn" title="智能搜索与精彩片段" aria-label="智能搜索与精彩片段"
+                  aria-pressed={tools==='smart'} onClick={()=>setTools(tools==='smart'?null:'smart')}><Sparkles size={16}/></button>
+                <button className="vc-btn" title="多选素材" aria-label="多选素材" aria-pressed={batchSelectMode}
+                  onClick={()=>{setBatchSelectMode(!batchSelectMode); setSelectedAssetIds([])}}><CheckSquare2 size={16}/></button>
+                <span className="vc-vline"/>
+                {(['grid','list'] as const).map(v=><button key={v} aria-pressed={view===v} className="vc-btn"
+                  title={v==='grid'?'网格视图':'详细列表'} aria-label={v==='grid'?'网格视图':'详细列表'} onClick={()=>{
+                    setView(v); setDetails(null)
+                    try { localStorage.setItem('vc.library',v) } catch { /* optional preference */ }
+                  }}>{v==='grid'?<LayoutGrid size={15}/>:<AlignJustify size={16}/>}</button>)}
+              </>}
+            </div>
+            <div className="vc-bin-scroll">
+              <div className="vc-import">
+                <button onClick={pick} className="vc-import-action" disabled={uploading} title="导入视频或图片">
+                  {uploading ? <Loader2 size={15} className="animate-spin"/> : <Plus size={17}/>}
+                  {uploading ? '导入中' : '导入素材'}
+                </button>
+                {nativeApp && <button className="vc-btn" onClick={()=>handleNativePickMedia(true)} disabled={uploading}
+                  title="导入整个文件夹" aria-label="导入整个文件夹"><FolderOpen size={16}/></button>}
+                <button className="vc-btn" title="粘贴本机文件或文件夹路径" aria-label="粘贴本机路径"
+                  aria-pressed={showPathBox} onClick={()=>setShowPathBox(!showPathBox)}><FolderInput size={16}/></button>
+                {hasMedia && <button className="vc-btn vc-roughcut"
+                  onClick={() => {
+                    if (trackLocks.V1 || project.clips.some(c => c.track === 'V1')) {
+                      roughCutDialog.current?.showModal()
+                    } else {
+                      buildRoughCutFromKept(false)
+                    }
+                  }}
+                  title="根据拍摄时间自动组接素材"><Wand2 size={14}/>生成粗剪</button>}
               </div>
-
-              {/* Media Search + Sort + Batch Select Toggle */}
-              <div className="flex items-center gap-1">
-                <div className="relative flex-1 min-w-0">
-                  <Search className="w-3 h-3 text-zinc-500 absolute left-1.5 top-1.5" />
-                  <input
-                    value={mediaSearch}
-                    onChange={(e) => setMediaSearch(e.target.value)}
-                    placeholder="按文件名/设备筛选..."
-                    className="w-full bg-[#121316] border border-[#2A2D35] focus:border-[#00D4DA] rounded pl-5 pr-1.5 py-0.5 text-[10px] text-zinc-100 outline-none"
-                  />
+              <dialog className="vc-rough-dialog" ref={roughCutDialog} aria-labelledby="rough-cut-title"
+                key={project.id} onKeyDown={e => e.stopPropagation()}>
+                <h3 id="rough-cut-title"><Wand2 size={17}/>生成粗剪</h3>
+                <p>将按拍摄时间排列本工程的素材，略过已标为「跳过」或离线的文件。</p>
+                <p>{trackLocks.V1 ? '主轨已锁定，可新建序列保留原有剪辑。'
+                  : '新建序列会保留当前剪辑。替换主轨会覆盖 V1 上已有的片段。'}</p>
+                <div>
+                  <button className="vc-btn" onClick={() => roughCutDialog.current?.close()}>取消</button>
+                  <button className="vc-btn" disabled={trackLocks.V1} onClick={() => {
+                    roughCutDialog.current?.close()
+                    buildRoughCutFromKept(false)
+                  }}>替换主轨</button>
+                  <button className="vc-primary" onClick={() => {
+                    roughCutDialog.current?.close()
+                    buildRoughCutFromKept(true)
+                  }}>新建序列</button>
                 </div>
-                <select
+              </dialog>
+              {showPathBox && (
+                <div className="bg-[#121316] p-2 rounded-md border border-[#2C303A] space-y-1.5">
+                  <textarea
+                    rows={3}
+                    value={localPathInput}
+                    onChange={(e) => setLocalPathInput(e.target.value)}
+                    placeholder={'粘贴完整文件路径或文件夹路径（每行一个），例如：\nF:\\Vlog\\DJI_20261206_0001_D.MP4'}
+                    className="w-full bg-[#1A1C21] border border-[#2E323C] rounded p-1.5 text-[11px] text-zinc-200 outline-none focus:border-[#00D4DA]"
+                  />
+                  <div className="flex justify-end gap-1.5">
+                    <button
+                      onClick={() => setShowPathBox(false)}
+                      className="px-2 py-1 text-[11px] text-zinc-400 hover:text-zinc-200"
+                    >
+                      取消
+                    </button>
+                    <button
+                      onClick={handleImportLocalPaths}
+                      disabled={uploading}
+                      className="px-2.5 py-1 rounded bg-[#00D4DA] text-[#090B0E] font-semibold text-[11px] hover:bg-[#22E5EA]"
+                    >
+                      直接导入
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {(hasMedia || tools==='filters') && <>
+                {hasMedia && <div className="vc-search">
+                  <label><Search size={14}/>
+                    <input placeholder="搜索名称或设备" value={mediaSearch} aria-label="搜索名称或设备"
+                      onChange={e=>setMediaSearch(e.target.value)}/>
+                    {mediaSearch && <button onClick={()=>setMediaSearch('')} aria-label="清空搜索"><X size={14}/></button>}
+                  </label>
+                  <div className="vc-sort" title="素材排序方式"><ArrowDownWideNarrow size={16}/>
+                <select aria-label="素材排序方式"
                   value={mediaSort}
-                  onChange={(e) =>
+                  onChange={(e) => {
                     setMediaSort(e.target.value as 'creation_time' | 'name' | 'duration' | 'device')
-                  }
+                    e.currentTarget.blur()
+                  }}
                   className="bg-[#121316] border border-[#2A2D35] rounded px-1 py-0.5 text-[10px] text-zinc-300 shrink-0"
                   title="素材排序方式"
                 >
@@ -724,21 +829,209 @@ export const LeftPanel: React.FC = () => {
                   <option value="duration">按时长</option>
                   <option value="device">按设备</option>
                 </select>
-                <button
-                  onClick={() => {
-                    setBatchSelectMode((v) => !v)
-                    setSelectedAssetIds([])
-                  }}
-                  className={`px-1.5 py-0.5 rounded text-[10px] border shrink-0 transition ${
-                    batchSelectMode
-                      ? 'bg-[#00D4DA]/20 border-[#00D4DA] text-[#00D4DA]'
-                      : 'bg-[#121318] border-[#252832] text-zinc-400 hover:text-zinc-200'
-                  }`}
-                >
-                  {batchSelectMode ? '退出多选' : '多选'}
-                </button>
+
+                  </div>
+                  <button className="vc-btn" title="筛选与分类" aria-label="筛选与分类"
+                    aria-pressed={tools==='filters'||filtered} onClick={()=>setTools(tools==='filters'?null:'filters')}><ListFilter size={17}/></button>
+                </div>}
+                {tools==='filters' && <div className="vc-bin-tools">
+              {/* Quick Screening Filter Bar: 全部 / 保留 / 待定 / 跳过 */}
+              <div className="grid grid-cols-4 gap-1">
+                {(
+                  [
+                    { id: 'all', label: '全部' },
+                    { id: 'highlight', label: '保留' },
+                    { id: 'maybe', label: '待定' },
+                    { id: 'reject', label: '跳过' },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    onClick={() => setMediaFilter(f.id)}
+                    className={`py-0.5 rounded text-[10px] border transition ${
+                      mediaFilter === f.id
+                        ? 'bg-[#252A36] border-[#00D4DA]/60 text-[#00D4DA]'
+                        : 'bg-[#121318] border-[#252832] text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
               </div>
 
+              {/* Jianying-Style Media Folders (log视频 / pics / Custom Folders) */}
+              <div className="flex items-center gap-1 flex-wrap pt-0.5">
+                {[
+                  { id: '__all__', label: '全部素材' },
+                  { id: '__video__', label: '视频' },
+                  { id: '__image__', label: '图片' },
+                  ...(project.media_folders || []).map((fn) => ({ id: fn, label: `${fn}` })),
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    onClick={() => setActiveFolder(f.id)}
+                    className={`px-1.5 py-0.5 rounded text-[9px] border transition ${
+                      activeFolder === f.id
+                        ? 'bg-[#00D4DA]/20 border-[#00D4DA]/60 text-[#00D4DA]'
+                        : 'bg-[#121318] border-[#242731] text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+                <button
+                  onClick={() => setShowNewFolder((v) => !v)}
+                  className="px-1.5 py-0.5 rounded text-[9px] bg-[#1E212B] hover:bg-[#2A2E3C] text-zinc-300"
+                  title="新建素材分类文件夹（如 log视频 / pics）"
+                >
+                  +文件夹
+                </button>
+              </div>
+              {showNewFolder && (
+                <div className="flex items-center gap-1">
+                  <input
+                    value={newFolderInput}
+                    onChange={(e) => setNewFolderInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && newFolderInput.trim()) {
+                        createMediaFolder(newFolderInput.trim())
+                        setActiveFolder(newFolderInput.trim())
+                        setNewFolderInput('')
+                        setShowNewFolder(false)
+                      }
+                    }}
+                    placeholder="文件夹名（如旅行素材）"
+                    className="min-w-0 flex-1 bg-[#121316] border border-[#2E323C] rounded px-1.5 py-0.5 text-[10px] text-zinc-100 outline-none focus:border-[#00D4DA]"
+                  />
+                  <button
+                    onClick={() => {
+                      if (newFolderInput.trim()) {
+                        createMediaFolder(newFolderInput.trim())
+                        setActiveFolder(newFolderInput.trim())
+                        setNewFolderInput('')
+                        setShowNewFolder(false)
+                      }
+                    }}
+                    className="px-2 py-0.5 rounded bg-[#00D4DA] text-[#090B0E] text-[10px] font-semibold"
+                  >
+                    创建
+                  </button>
+                </div>
+              )}
+
+                  {hasMedia && <button className="vc-btn w-full" onClick={sortClipsByCreationTime} disabled={trackLocks.V1}
+                    title={trackLocks.V1 ? '请先解锁 V1 主轨' : '根据拍摄时间调整主轨顺序'}>
+                    <ArrowDownWideNarrow size={15}/>按拍摄时间重排主轨
+                  </button>}
+                </div>}
+                {tools==='smart' && <div className="vc-bin-tools">
+                  <div className="vc-search">
+                    <label>
+                      <Search size={14}/>
+                      <input value={visualQuery} aria-label="搜索画面或台词"
+                        onChange={e => setVisualQuery(e.target.value)}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter' && !e.nativeEvent.isComposing && !searchingVisual) handleVisualSearch()
+                        }}
+                        placeholder="搜索画面或台词" />
+                    </label>
+                    <button className="vc-btn" onClick={handleVisualSearch} disabled={searchingVisual}>
+                      {searchingVisual ? <Loader2 className="animate-spin" size={14}/> : '搜索'}
+                    </button>
+                  </div>
+                  <div className="vc-smart-actions">
+                    <button className="vc-btn" onClick={handleIndexVisuals} title="用本地中文 CLIP 建立视觉索引，支持离线搜画面">
+                      建立索引
+                    </button>
+                    <button className="vc-btn" onClick={handleAutoHighlights} disabled={analyzingHl}
+                      title="按清晰度、色彩、运镜和口播挑选候选镜头">
+                      {analyzingHl ? <Loader2 className="animate-spin" size={14}/> : <Sparkles size={13}/>}
+                      挑选高光
+                    </button>
+                  </div>
+              {visualHits !== null && (
+                <div className="bg-[#121318] border border-violet-500/40 rounded-md p-2 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="text-violet-300 font-semibold">
+                      语义搜镜头 ({visualHits.length}) {visualIndexed ? '· 视觉索引已启用' : '· 仅台词'}
+                    </span>
+                    <button onClick={() => setVisualHits(null)} className="text-zinc-400 hover:text-zinc-200">关闭</button>
+                  </div>
+                  <div className="max-h-32 overflow-y-auto space-y-1">
+                    {visualHits.map((h, i) => (
+                      <button
+                        key={i}
+                        onClick={() => {
+                          if (h.timeline_time !== null) setPlayhead(h.timeline_time)
+                          else {
+                            openSourcePreview(h.asset_id)
+                            setSourcePlayhead(h.source_time)
+                          }
+                        }}
+                        className="w-full text-left p-1 rounded bg-[#1A1C24] hover:bg-[#232734] text-[10px] flex items-center justify-between gap-1"
+                      >
+                        <span className="truncate text-zinc-200">{h.asset_name} · {h.reason}</span>
+                        <span className="font-mono text-[#00D4DA] shrink-0">{h.source_time.toFixed(1)}s</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {highlights !== null && (
+                <div className="bg-[#121318] border border-amber-500/40 rounded-md p-2 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="text-amber-300 font-semibold">本地候选精彩镜头 ({highlights.length})</span>
+                    <button onClick={() => setHighlights(null)} className="text-zinc-400 hover:text-zinc-200">关闭</button>
+                  </div>
+                  <div className="max-h-32 overflow-y-auto space-y-1">
+                    {highlights.map((hl, i) => (
+                      <button
+                        key={i}
+                        onClick={() => {
+                          openSourcePreview(hl.asset_id)
+                          setSourcePlayhead(hl.source_start)
+                        }}
+                        className="w-full text-left p-1 rounded bg-[#1A1C24] hover:bg-[#242836] text-[10px] flex items-center justify-between gap-1 transition"
+                        title="点击在源监视器试看该段高光镜头"
+                      >
+                        <span className="truncate text-zinc-200">
+                          #{i + 1} {hl.asset_name} ({hl.source_start.toFixed(0)}-{hl.source_end.toFixed(0)}s) · {hl.reason}
+                        </span>
+                        <span className="font-mono text-amber-300 shrink-0">{Math.round(hl.score * 100)}分</span>
+                      </button>
+                    ))}
+                  </div>
+                  {highlights.length > 0 && (
+                    <div className="grid grid-cols-2 gap-1">
+                      <button
+                        onClick={() => {
+                          buildHighlightRoughCut(highlights, true)
+                          setHighlights(null)
+                        }}
+                        className="py-1 rounded bg-amber-500 hover:bg-amber-400 text-[#090B0E] font-semibold text-[10px]"
+                      >
+                        新序列生成高光
+                      </button>
+                      <button
+                        onClick={() => {
+                          if (trackLocks.V1) {
+                            showToast('V1 已锁定，请先解锁轨道', 'info')
+                            return
+                          }
+                          buildHighlightRoughCut(highlights, false)
+                          setHighlights(null)
+                        }}
+                        className="py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-medium text-[10px]"
+                      >
+                        覆盖当前 V1
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+                </div>}
               {batchSelectMode && (
                 <div className="bg-[#121318] border border-[#00D4DA]/40 rounded p-1.5 space-y-1 text-[10px]">
                   <div className="flex items-center justify-between text-zinc-300">
@@ -762,6 +1055,10 @@ export const LeftPanel: React.FC = () => {
                     <div className="grid grid-cols-4 gap-1">
                       <button
                         onClick={() => {
+                          if (trackLocks.V1) {
+                            showToast('V1 已锁定，请先解锁轨道', 'info')
+                            return
+                          }
                           selectedAssetIds.forEach((id) => addAssetToTimeline(id, 'V1'))
                           showToast(`已将 ${selectedAssetIds.length} 个素材依次加入 V1 主轨`, 'success')
                         }}
@@ -817,296 +1114,45 @@ export const LeftPanel: React.FC = () => {
                   )}
                 </div>
               )}
-              {/* Quick Screening Filter Bar: 全部 / 保留 / 待定 / 跳过 */}
-              <div className="grid grid-cols-4 gap-1">
-                {(
-                  [
-                    { id: 'all', label: '全部' },
-                    { id: 'highlight', label: '★保留' },
-                    { id: 'maybe', label: '?待定' },
-                    { id: 'reject', label: '×跳过' },
-                  ] as const
-                ).map((f) => (
-                  <button
-                    key={f.id}
-                    onClick={() => setMediaFilter(f.id)}
-                    className={`py-0.5 rounded text-[10px] border transition ${
-                      mediaFilter === f.id
-                        ? 'bg-[#252A36] border-[#00D4DA]/60 text-[#00D4DA]'
-                        : 'bg-[#121318] border-[#252832] text-zinc-400 hover:text-zinc-200'
-                    }`}
-                  >
-                    {f.label}
-                  </button>
-                ))}
-              </div>
 
-              {/* Jianying-Style Media Folders (log视频 / pics / Custom Folders) */}
-              <div className="flex items-center gap-1 flex-wrap pt-0.5">
-                {[
-                  { id: '__all__', label: '全部素材' },
-                  { id: '__video__', label: '视频' },
-                  { id: '__image__', label: '图片' },
-                  ...(project.media_folders || []).map((fn) => ({ id: fn, label: `📁 ${fn}` })),
-                ].map((f) => (
-                  <button
-                    key={f.id}
-                    onClick={() => setActiveFolder(f.id)}
-                    className={`px-1.5 py-0.5 rounded text-[9px] border transition ${
-                      activeFolder === f.id
-                        ? 'bg-[#00D4DA]/20 border-[#00D4DA]/60 text-[#00D4DA]'
-                        : 'bg-[#121318] border-[#242731] text-zinc-400 hover:text-zinc-200'
-                    }`}
-                  >
-                    {f.label}
-                  </button>
-                ))}
-                <button
-                  onClick={() => setShowNewFolder((v) => !v)}
-                  className="px-1.5 py-0.5 rounded text-[9px] bg-[#1E212B] hover:bg-[#2A2E3C] text-zinc-300"
-                  title="新建素材分类文件夹（如 log视频 / pics）"
-                >
-                  +文件夹
-                </button>
-              </div>
-              {showNewFolder && (
-                <div className="flex items-center gap-1">
-                  <input
-                    value={newFolderInput}
-                    onChange={(e) => setNewFolderInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && newFolderInput.trim()) {
-                        createMediaFolder(newFolderInput.trim())
-                        setActiveFolder(newFolderInput.trim())
-                        setNewFolderInput('')
-                        setShowNewFolder(false)
-                      }
-                    }}
-                    placeholder="文件夹名（如 log视频 / pics）"
-                    className="flex-1 bg-[#121316] border border-[#2E323C] rounded px-1.5 py-0.5 text-[10px] text-zinc-100 outline-none focus:border-[#00D4DA]"
-                  />
-                  <button
-                    onClick={() => {
-                      if (newFolderInput.trim()) {
-                        createMediaFolder(newFolderInput.trim())
-                        setActiveFolder(newFolderInput.trim())
-                        setNewFolderInput('')
-                        setShowNewFolder(false)
-                      }
-                    }}
-                    className="px-2 py-0.5 rounded bg-[#00D4DA] text-[#090B0E] text-[10px] font-semibold"
-                  >
-                    建
-                  </button>
-                </div>
-              )}
-
-              {/* Stage 4: Local Semantic Shot Search + Auto Highlight Picker */}
-              <div className="flex items-center gap-1 pt-0.5">
-                <div className="relative flex-1">
-                  <Search className="w-3 h-3 text-zinc-500 absolute left-2 top-1.5" />
-                  <input
-                    value={visualQuery}
-                    onChange={(e) => setVisualQuery(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') handleVisualSearch()
-                    }}
-                    placeholder="搜画面/台词（如：夜景街道）"
-                    className="w-full bg-[#121316] border border-[#2A2D35] focus:border-[#00D4DA] rounded pl-6 pr-1.5 py-1 text-[10px] text-zinc-100 outline-none"
-                  />
-                </div>
-                <button
-                  onClick={handleVisualSearch}
-                  disabled={searchingVisual}
-                  className="px-1.5 py-1 rounded bg-[#232734] hover:bg-[#2E3446] text-[10px] text-zinc-200 shrink-0"
-                >
-                  {searchingVisual ? '...' : '搜'}
-                </button>
-                <button
-                  onClick={handleIndexVisuals}
-                  className="px-1.5 py-1 rounded bg-violet-500/15 hover:bg-violet-500/25 border border-violet-500/35 text-violet-200 text-[10px] shrink-0"
-                  title="用本地中文 CLIP 建立视觉索引，支持离线搜画面"
-                >
-                  建索引
-                </button>
-                <button
-                  onClick={handleAutoHighlights}
-                  disabled={analyzingHl}
-                  className="px-1.5 py-1 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 text-[10px] shrink-0"
-                  title="按画面清晰度/色彩/运镜/口播自动挑选候选精彩镜头"
-                >
-                  {analyzingHl ? '...' : '挑高光'}
-                </button>
-              </div>
-
-              {visualHits !== null && (
-                <div className="bg-[#121318] border border-violet-500/40 rounded-md p-2 space-y-1.5">
-                  <div className="flex items-center justify-between text-[10px]">
-                    <span className="text-violet-300 font-semibold">
-                      语义搜镜头 ({visualHits.length}) {visualIndexed ? '· 视觉索引已启用' : '· 仅台词'}
-                    </span>
-                    <button onClick={() => setVisualHits(null)} className="text-zinc-400 hover:text-zinc-200">关闭</button>
-                  </div>
-                  <div className="max-h-32 overflow-y-auto space-y-1">
-                    {visualHits.map((h, i) => (
-                      <button
-                        key={i}
-                        onClick={() => {
-                          if (h.timeline_time !== null) setPlayhead(h.timeline_time)
-                          else openSourcePreview(h.asset_id)
-                        }}
-                        className="w-full text-left p-1 rounded bg-[#1A1C24] hover:bg-[#232734] text-[10px] flex items-center justify-between gap-1"
-                      >
-                        <span className="truncate text-zinc-200">{h.asset_name} · {h.reason}</span>
-                        <span className="font-mono text-[#00D4DA] shrink-0">{h.source_time.toFixed(1)}s</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {highlights !== null && (
-                <div className="bg-[#121318] border border-amber-500/40 rounded-md p-2 space-y-1.5">
-                  <div className="flex items-center justify-between text-[10px]">
-                    <span className="text-amber-300 font-semibold">本地候选精彩镜头 ({highlights.length})</span>
-                    <button onClick={() => setHighlights(null)} className="text-zinc-400 hover:text-zinc-200">关闭</button>
-                  </div>
-                  <div className="max-h-32 overflow-y-auto space-y-1">
-                    {highlights.map((hl, i) => (
-                      <button
-                        key={i}
-                        onClick={() => {
-                          openSourcePreview(hl.asset_id)
-                          setSourcePlayhead(hl.source_start)
-                        }}
-                        className="w-full text-left p-1 rounded bg-[#1A1C24] hover:bg-[#242836] text-[10px] flex items-center justify-between gap-1 transition"
-                        title="点击在源监视器试看该段高光镜头"
-                      >
-                        <span className="truncate text-zinc-200">
-                          #{i + 1} {hl.asset_name} ({hl.source_start.toFixed(0)}-{hl.source_end.toFixed(0)}s) · {hl.reason}
-                        </span>
-                        <span className="font-mono text-amber-300 shrink-0">{Math.round(hl.score * 100)}分</span>
-                      </button>
-                    ))}
-                  </div>
-                  {highlights.length > 0 && (
-                    <div className="grid grid-cols-2 gap-1">
-                      <button
-                        onClick={() => {
-                          buildHighlightRoughCut(highlights, true)
-                          setHighlights(null)
-                        }}
-                        className="py-1 rounded bg-amber-500 hover:bg-amber-400 text-[#090B0E] font-semibold text-[10px]"
-                      >
-                        新序列生成高光
-                      </button>
-                      <button
-                        onClick={() => {
-                          buildHighlightRoughCut(highlights, false)
-                          setHighlights(null)
-                        }}
-                        className="py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-medium text-[10px]"
-                      >
-                        覆盖当前 V1
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* Import Dropzone + Native Desktop Picker / Direct Local Path */}
-            <div className="p-2.5 border-b border-[#24272E] space-y-2">
-              {nativeApp ? (
-                <div className="grid grid-cols-2 gap-1.5">
-                  <button
-                    onClick={() => handleNativePickMedia(false)}
-                    disabled={uploading}
-                    className="py-2.5 px-2 rounded-lg bg-[#00D4DA]/15 hover:bg-[#00D4DA]/25 border border-[#00D4DA]/45 text-[#00D4DA] text-xs font-semibold flex flex-col items-center gap-1 transition"
-                  >
-                    <Upload className="w-4 h-4" />
-                    <span>选择视频 (零拷贝)</span>
-                  </button>
-                  <button
-                    onClick={() => handleNativePickMedia(true)}
-                    disabled={uploading}
-                    className="py-2.5 px-2 rounded-lg bg-[#1C1E25] hover:bg-[#262A34] border border-[#303542] text-zinc-200 text-xs font-medium flex flex-col items-center gap-1 transition"
-                  >
-                    <FolderOpen className="w-4 h-4 text-amber-300" />
-                    <span>整文件夹导入</span>
-                  </button>
-                </div>
-              ) : (
-                <div
-                  onDragOver={(e) => e.preventDefault()}
-                  onDrop={(e) => {
-                    e.preventDefault()
-                    handleUploadFiles(e.dataTransfer.files)
-                  }}
-                  onClick={() => fileInputRef.current?.click()}
-                  className="border border-dashed border-[#343844] hover:border-[#00D4DA] bg-[#1B1D22] hover:bg-[#1F232A] rounded-lg p-3 text-center cursor-pointer transition"
-                >
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept="video/*,image/*,.mp4,.mov,.mkv,.m4v,.jpg,.jpeg,.png,.webp"
-                    multiple
-                    className="hidden"
-                    onChange={(e) => handleUploadFiles(e.target.files)}
-                  />
-                  <Upload className="w-4 h-4 mx-auto mb-1 text-[#00D4DA]" />
-                  <div className="text-xs text-zinc-200 font-medium">
-                    {uploading ? '正在导入处理...' : '点击或拖入视频 / 图片素材'}
-                  </div>
-                  <div className="text-[10px] text-zinc-500 mt-0.5">自动识别 10-bit Log、支持拖到任意视频轨</div>
-                </div>
-              )}
-
-              <button
-                onClick={() => setShowPathBox((v) => !v)}
-                className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-md bg-[#1E2025] hover:bg-[#272A32] border border-[#2C303A] text-[11px] text-zinc-300 transition"
-              >
-                <FolderInput className="w-3.5 h-3.5 text-[#00D4DA]" />
-                <span>粘贴本机路径直导（零拷贝）</span>
-              </button>
-
-              {showPathBox && (
-                <div className="bg-[#121316] p-2 rounded-md border border-[#2C303A] space-y-1.5">
-                  <textarea
-                    rows={3}
-                    value={localPathInput}
-                    onChange={(e) => setLocalPathInput(e.target.value)}
-                    placeholder={'粘贴完整文件路径或文件夹路径（每行一个），例如：\nF:\\Vlog\\DJI_20261206_0001_D.MP4'}
-                    className="w-full bg-[#1A1C21] border border-[#2E323C] rounded p-1.5 text-[11px] text-zinc-200 outline-none focus:border-[#00D4DA]"
-                  />
-                  <div className="flex justify-end gap-1.5">
-                    <button
-                      onClick={() => setShowPathBox(false)}
-                      className="px-2 py-1 text-[11px] text-zinc-400 hover:text-zinc-200"
-                    >
-                      取消
-                    </button>
-                    <button
-                      onClick={handleImportLocalPaths}
-                      disabled={uploading}
-                      className="px-2.5 py-1 rounded bg-[#00D4DA] text-[#090B0E] font-semibold text-[11px] hover:bg-[#22E5EA]"
-                    >
-                      直接导入
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Asset Cards Grid */}
-            <div className="flex-1 overflow-y-auto p-2.5 space-y-2">
+                {hasMedia && filtered && <button className="vc-filter-clear" onClick={()=>{setMediaFilter('all');setActiveFolder('__all__')}}>
+                  已筛选 · {filteredAssets.length} 项 <X size={13}/> 清除
+                </button>}
+              </>}
               {filteredAssets.length === 0 ? (
-                <div className="text-center py-10 text-xs text-zinc-500 space-y-1">
-                  <p>{project.assets.length === 0 ? '素材库还是空的' : '当前筛选条件下暂无素材'}</p>
-                  <p className="text-[11px]">拖入视频即可自动生成流畅代理与波形</p>
+                <div className="vc-bin-empty">
+                  {hasMedia ? <><Search size={24}/><strong>没有匹配的素材</strong>
+                    <button className="vc-btn" onClick={()=>{setMediaSearch(''); setActiveFolder('__all__'); setMediaFilter('all')}}>清除筛选</button>
+                  </> : <>
+                    <FolderPlus size={28} strokeWidth={1.4}/>
+                    <strong>还没有素材</strong>
+                    <span>{nativeApp?'可导入视频、图片或整个文件夹':'点击导入，或把视频和图片拖到这里'}</span>
+                    <button className="vc-btn" onClick={()=>setShowPathBox(true)}>从本机路径添加</button>
+                  </>}
                 </div>
-              ) : (
-                filteredAssets.map((asset) => (
+              ) : <div className={compact ? 'vc-thumbs' : 'vc-detail-list'}>
+                {filteredAssets.map((asset, assetIndex) => compact && details !== asset.id && !asset.source_missing ? (
+                  <article key={asset.id} draggable className="vc-asset"
+                    data-selected={batchSelectMode ? selectedAssetIds.includes(asset.id) : asset.id===currentAsset}
+                    onDragStart={e=>{e.dataTransfer.setData('application/x-vlogcut-asset-id',asset.id); e.dataTransfer.effectAllowed='copy'}}>
+                    <button className="vc-thumb" title={'预剪 '+asset.name}
+                      onClick={()=>batchSelectMode ? toggleAssetBatchSelect(asset.id) : openSourcePreview(asset.id)}>
+                      <MediaThumbnail asset={asset} index={assetIndex}/>
+                      <span className="vc-thumb-time">{asset.media_type==='image'?'图片':formatShortDur(asset.duration)}</span>
+                      {batchSelectMode ? <span className="vc-thumb-tag">{selectedAssetIds.includes(asset.id)?'已选择':'选择'}</span>
+                        : asset.tag==='highlight' ? <span className="vc-thumb-tag">保留</span>
+                        : asset.tag==='reject' ? <span className="vc-thumb-tag">跳过</span>
+                        : asset.tag==='maybe' ? <span className="vc-thumb-tag">待定</span>
+                        : used.has(asset.id) && <span className="vc-thumb-tag">已使用</span>}
+                    </button>
+                    {!batchSelectMode && <button className="vc-asset-add" onClick={()=>addAssetToTimeline(asset.id,'V1')}
+                      aria-label={'添加到主轨 '+asset.name} title="添加到主轨"><Plus size={14}/></button>}
+                    <div className="vc-file-name">
+                      <button title={asset.name} onClick={()=>openSourcePreview(asset.id)}>{asset.name}</button>
+                      <button title="更多操作与素材信息" aria-label="更多素材操作" onClick={()=>setDetails(asset.id)}><MoreHorizontal size={15}/></button>
+                    </div>
+                  </article>
+                ) : (
                   <div
                     key={asset.id}
                     draggable
@@ -1114,7 +1160,8 @@ export const LeftPanel: React.FC = () => {
                       e.dataTransfer.setData('application/x-vlogcut-asset-id', asset.id)
                       e.dataTransfer.effectAllowed = 'copy'
                     }}
-                    className={`rounded-lg bg-[#1C1E24] border overflow-hidden transition cursor-grab active:cursor-grabbing ${
+                    data-selected={batchSelectMode ? selectedAssetIds.includes(asset.id) : asset.id===currentAsset}
+                    className={`vc-detail rounded-lg bg-[#1C1E24] border overflow-hidden transition cursor-grab active:cursor-grabbing ${
                       asset.source_missing
                         ? 'border-amber-500/70'
                         : asset.tag === 'highlight'
@@ -1126,6 +1173,9 @@ export const LeftPanel: React.FC = () => {
                               : 'border-[#2A2D35] hover:border-[#3A3F4B]'
                     }`}
                   >
+                    {compact && !asset.source_missing && <button className="vc-btn vc-back-grid" onClick={()=>setDetails(null)}>
+                      <LayoutGrid size={13}/>收起详情
+                    </button>}
                     {asset.source_missing && (
                       <button
                         onClick={() => handleRelinkAsset(asset.id)}
@@ -1142,22 +1192,13 @@ export const LeftPanel: React.FC = () => {
                       </button>
                     )}
                     <div className="flex gap-2 p-2">
-                      <div
-                        onClick={() => openSourcePreview(asset.id)}
+                      <button
+                        onClick={() => batchSelectMode ? toggleAssetBatchSelect(asset.id) : openSourcePreview(asset.id)}
+                        aria-label={'预剪 ' + asset.name}
                         className="relative w-24 h-14 bg-black rounded overflow-hidden shrink-0 cursor-pointer group ring-1 ring-transparent hover:ring-[#00D4DA]"
                         title="点击进入「素材预剪」：在预览器里先拖动前后选区再加入时间轴"
                       >
-                        {asset.thumbnail_url || asset.image_url ? (
-                          <img
-                            src={resolveApiUrl(asset.thumbnail_url || asset.image_url)}
-                            alt={asset.name}
-                            className="w-full h-full object-cover group-hover:scale-105 transition"
-                          />
-                        ) : (
-                          <div className="w-full h-full flex items-center justify-center text-[10px] text-zinc-500">
-                            {asset.proxy_status === 'done' ? '无图' : '代理中...'}
-                          </div>
-                        )}
+                        <MediaThumbnail asset={asset} index={assetIndex}/>
                         <div className="absolute inset-0 bg-black/0 group-hover:bg-black/35 flex items-center justify-center opacity-0 group-hover:opacity-100 transition">
                           <span className="text-[9px] bg-[#00D4DA] text-black font-bold px-1.5 py-0.5 rounded">
                             {asset.media_type === 'image' ? '预览' : '预剪'}
@@ -1175,7 +1216,7 @@ export const LeftPanel: React.FC = () => {
                             10-bit
                           </span>
                         ) : null}
-                      </div>
+                      </button>
 
                       <div className="flex-1 min-w-0 flex flex-col justify-between">
                         <div>
@@ -1389,16 +1430,15 @@ export const LeftPanel: React.FC = () => {
                       </span>
                     </div>
                   </div>
-                ))
-              )}
+                ))}
+              </div>}
             </div>
-          </div>
+          </section>
         )}
-
         {/* === TAB 2: TEXT-BASED ROUGH CUT (TRANSCRIPT) === */}
         {leftTab === 'transcript' && (
           <div className="flex flex-col h-full min-h-0">
-            <div className="px-3 py-2.5 border-b border-[#24272E] space-y-2">
+            <div className="px-3 py-2.5 border-b border-[#24272E] space-y-2 max-h-[60%] overflow-y-auto shrink-0">
               <div className="flex items-center justify-between gap-1">
                 <span className="text-xs font-semibold text-zinc-100 truncate">文本粗剪 · 删字即删画面</span>
                 <div className="flex items-center gap-1 shrink-0">
@@ -1497,7 +1537,7 @@ export const LeftPanel: React.FC = () => {
                     className="w-24"
                   />
                   <button
-                    onClick={handleExportSrtOnly}
+                    onClick={() => handleExportSrtOnly()}
                     className="text-[#00D4DA] hover:underline shrink-0"
                     title="不渲染视频，直接单独导出 .srt 字幕文件"
                   >
@@ -1798,6 +1838,7 @@ export const LeftPanel: React.FC = () => {
               )}
 
               {/* Search Transcript + Batch Find & Replace */}
+              {speakerReview.panel}
               <div className="flex gap-1.5">
                 <div className="relative flex-1">
                   <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-2" />
@@ -1851,10 +1892,10 @@ export const LeftPanel: React.FC = () => {
             <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
               {filteredSubtitles.length === 0 ? (
                 <div className="text-center py-10 text-xs text-zinc-500 space-y-1 px-4">
-                  <p>暂无转写文稿</p>
-                  <p className="text-[11px]">
+                  <p>{project.subtitles.length ? '没有匹配的台词，请检查筛选条件。' : '暂无转写文稿'}</p>
+                  {!project.subtitles.length && <p className="text-[11px]">
                     建议先在「人声」页分离人声，再点击上方一键提取文字，户外 Vlog 识别率更高！
-                  </p>
+                  </p>}
                 </div>
               ) : (
                 filteredSubtitles.map((sub) => {
@@ -1913,6 +1954,7 @@ export const LeftPanel: React.FC = () => {
                         </div>
                       </div>
 
+                      {speakerReview.badge(sub)}
                       {sub.is_silence ? (
                         <div className={`text-[11px] text-amber-300/90 ${sub.deleted ? 'line-through' : ''}`}>
                           {sub.text}
@@ -1998,7 +2040,8 @@ export const LeftPanel: React.FC = () => {
 
         {/* === TAB 3: VOCAL & BACKGROUND SEPARATION === */}
         {leftTab === 'audio' && (
-          <div className="flex flex-col h-full min-h-0">
+          <div className="h-full overflow-y-auto">
+            <SoundTools key={project.id + '/' + project.active_sequence_id} project={project} />
             <div className="px-3 py-2.5 border-b border-[#24272E] space-y-2.5">
               <div className="text-xs font-semibold text-zinc-100">
                 AI 人声 / 背景音分离 ({systemInfo?.gpu_name || (systemInfo?.cuda_available ? 'CUDA GPU' : '本地推理')})
@@ -2236,7 +2279,6 @@ export const LeftPanel: React.FC = () => {
         {/* === TAB 5: INDEPENDENT SUBTITLE TRACKS + STYLES + VLOG TITLE / LOCATION OVERLAYS === */}
         {leftTab === 'subtitle' && (() => {
           const subTrackCount = getSubtitleTrackCount(project)
-          const mappedSubsAll = mapSubtitlesToTimeline(project)
           const safeTargetTrack = Math.min(targetSubTrack, subTrackCount - 1)
           return (
           <div className="flex flex-col h-full min-h-0">
@@ -2255,7 +2297,7 @@ export const LeftPanel: React.FC = () => {
               }}
             />
 
-            <div className="p-2 border-b border-[#24272E] grid grid-cols-3 gap-1">
+            <div className="p-2 border-b border-[#24272E] grid grid-cols-5 gap-1">
               <button
                 onClick={() => setSubTab('tracks')}
                 className={`py-1.5 rounded text-[11px] font-medium transition ${
@@ -2264,7 +2306,7 @@ export const LeftPanel: React.FC = () => {
                     : 'text-zinc-400 hover:text-zinc-200'
                 }`}
               >
-                字幕轨 ({mappedSubsAll.length})
+                字幕轨
               </button>
               <button
                 onClick={() => setSubTab('style')}
@@ -2274,7 +2316,7 @@ export const LeftPanel: React.FC = () => {
                     : 'text-zinc-400 hover:text-zinc-200'
                 }`}
               >
-                字幕样式
+                样式
               </button>
               <button
                 onClick={() => setSubTab('overlay')}
@@ -2285,11 +2327,34 @@ export const LeftPanel: React.FC = () => {
                 }`}
               >
                 <MapPin className="w-3 h-3" />
-                <span>贴片/标题</span>
+                <span>标题</span>
+              </button>
+              <button onClick={() => setSubTab('lyrics')}
+                className={`py-1.5 rounded text-[11px] font-medium ${subTab === 'lyrics' ? 'bg-[#252830] text-[#00D4DA]' : 'text-zinc-400 hover:text-zinc-200'}`}>
+                歌词
+              </button>
+              <button onClick={() => setSubTab('review')}
+                className={`py-1.5 rounded text-[11px] font-medium ${subTab === 'review' ? 'bg-[#252830] text-[#00D4DA]' : 'text-zinc-400 hover:text-zinc-200'}`}>
+                字幕质检
               </button>
             </div>
 
-            {subTab === 'tracks' ? (
+            <div className={subTab === 'lyrics' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
+              <LyricsPanel key={project.id + '/' + project.active_sequence_id} project={project} mapped={mappedSubsAll} />
+            </div>
+            {subTab === 'lyrics' ? null : subTab === 'review' ? (
+              <SubtitleReview
+                key={project.id + '/' + project.active_sequence_id}
+                subs={mappedSubsAll}
+                portrait={project.aspect_ratio === '9:16'}
+                onExport={handleExportSrtOnly}
+                onJump={sub => {
+                  setIsPlaying(false)
+                  selectSubtitle(sub.id)
+                  setPlayhead(sub.start)
+                }}
+              />
+            ) : subTab === 'tracks' ? (
               <div className="flex-1 flex flex-col min-h-0">
                 {/* Direct Add to Independent Subtitle Track Box */}
                 <div className="p-2.5 border-b border-[#24272E] space-y-2 bg-[#16181D]">
@@ -2428,6 +2493,7 @@ export const LeftPanel: React.FC = () => {
                               className="w-full bg-[#121316] border border-[#2B2F3A] focus:border-amber-400 rounded px-2 py-1 text-xs text-zinc-100 outline-none"
                             />
                           )}
+                          {isSel && raw && <SubtitleKeywords key={raw.style_override?.highlight_terms?.join(',')} sub={raw} />}
                         </div>
                       )
                     })
@@ -2982,7 +3048,7 @@ export const LeftPanel: React.FC = () => {
         {/* === TAB 6: BGM MUSIC + BUILT-IN OFFLINE SFX LIBRARY + SVIP AI NEURAL TTS === */}
         {leftTab === 'bgm' && (
           <div className="flex flex-col h-full min-h-0">
-            <div className="p-2 border-b border-[#24272E] grid grid-cols-3 gap-1">
+            <div className="p-2 border-b border-[#24272E] grid grid-cols-4 gap-1">
               <button
                 onClick={() => setBgmTab('bgm')}
                 className={`py-1.5 rounded text-[11px] font-medium transition ${
@@ -3012,9 +3078,15 @@ export const LeftPanel: React.FC = () => {
                 <Mic className="w-3 h-3" />
                 <span>AI 朗读</span>
               </button>
+              <button
+                className={`py-1.5 rounded text-[11px] font-medium ${bgmTab === 'package' ? 'bg-[#252830] text-[#00D4DA]' : 'text-zinc-400 hover:text-white'}`}
+                onClick={() => setBgmTab('package')}
+              >智能包装</button>
             </div>
 
-            {bgmTab === 'bgm' ? (
+            {bgmTab === 'package' ? (
+              <VlogPackagePanel project={project} key={project.id + '/' + project.active_sequence_id}/>
+            ) : bgmTab === 'bgm' ? (
               <>
                 <div className="p-3 border-b border-[#24272E] space-y-2">
                   <div className="flex items-center justify-between">
@@ -3164,6 +3236,32 @@ export const LeftPanel: React.FC = () => {
                                   : '一键自动踩点（离线卡点黄点）'}
                             </span>
                           </button>
+                          {(bgm.beat_markers?.length || 0) >= 2 && (
+                            <div className="pt-1 border-t border-[#262A34] space-y-1">
+                              <div className="text-[10px] text-yellow-200/90 flex items-center justify-between">
+                                <span>按鼓点自动卡点剪辑 (V1 主轨)</span>
+                                <span className="text-[9px] text-zinc-500">支持 Ctrl+Z</span>
+                              </div>
+                              <div className="grid grid-cols-3 gap-1">
+                                {([1, 2, 4] as const).map((step) => (
+                                  <button
+                                    key={step}
+                                    onClick={() => autoBeatCutClips(bgm.id, step, 'v1')}
+                                    className="py-1 rounded bg-yellow-500/15 hover:bg-yellow-500/30 border border-yellow-400/40 text-yellow-200 text-[10px] font-medium transition"
+                                  >
+                                    每 {step} 拍对齐
+                                  </button>
+                                ))}
+                              </div>
+                              <button
+                                onClick={() => autoBeatCutClips(bgm.id, 2, 'selected')}
+                                className="w-full py-1 rounded bg-[#202430] hover:bg-[#2A3040] border border-[#343B4E] text-zinc-200 text-[10px] transition"
+                                title="仅对当前时间线选中的 V1 片段执行鼓点卡点/自动切分"
+                              >
+                                仅对当前选中片段卡点切分（每 2 拍）
+                              </button>
+                            </div>
+                          )}
                         </div>
                       </div>
                     ))

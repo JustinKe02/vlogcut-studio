@@ -110,27 +110,91 @@ def _infer_vlog_mode(text: str, fallback: VlogMode) -> VlogMode:
     return fallback
 
 
+_QUOTED = re.compile(r"""[‘“「『"']([^’”」』"']+)[’”」』"']""")
+
+# Share one grammar for recognising a cut, reading its length and removing the
+# controls from the visual brief. A following Chinese character is not a boundary.
+_NUM = r"(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百]{1,8})"
+_SEC = r"(?:秒钟?|(?:seconds?|secs?|s)(?![a-z]))"
+_DURATION = re.compile(
+    r"(?:(?:目标|成片|视频|总)?时长(?:控制在|设为|为|是|在|[:：])?\s*)?"
+    r"(?:(?:控制在|不(?:要)?超过|最多)\s*)?(?:(?:大约|大概|约为|约)\s*)?"
+    rf"(?:(?P<minutes>{_NUM}|半)\s*(?:分钟|分(?!镜|屏|辨率|割|组|析|类|之)|(?:minutes?|min)(?![a-z]))"
+    rf"(?:\s*(?:(?P<half>半)钟?|(?P<extra>{_NUM})\s*{_SEC}|(?P<short>\d{{1,2}})(?=\s|$|[，,。])))?"
+    rf"|(?P<seconds>{_NUM})\s*{_SEC})(?:以内|内(?!容)|左右)?",
+    re.I,
+)
+_KEEP_ONLY = re.compile(
+    r"(?:只|仅)(?:用|使用|选|选择)(?:已经?|标记为)?(?:保留|精选|keep)|仅已保留|"
+    r"仅保留(?=镜头|片段|素材|的|，|,|$)|only keep", re.I,
+)
+
+
+def _duration_number(number: str) -> float:
+    if number == "半":
+        return 0.5
+    if number[0].isdigit():
+        return float(number)
+    total = current = 0
+    for char in number:
+        if char in "十百":
+            total += (current or 1) * (10 if char == "十" else 100)
+            current = 0
+        else:
+            current = current * 10 + _CN_NUMS.get(char, 0)
+    return float(total + current)
+
+
+def _duration_seconds(match: re.Match) -> float:
+    minutes = _duration_number(match["minutes"] or "0")
+    seconds = 30 if match["half"] else _duration_number(
+        match["seconds"] or match["extra"] or match["short"] or "0"
+    )
+    return minutes * 60 + seconds
+
+
 def _parse_target_duration_sec(text: str, default: float = 60.0) -> float:
-    low = text.lower()
-    # e.g. "1分30秒"
-    m = re.search(r"(\d+(?:\.\d+)?)\s*分(?:钟)?\s*(\d+(?:\.\d+)?)\s*秒?", low)
-    if m:
-        sec = float(m.group(1)) * 60.0 + float(m.group(2))
-        return max(10.0, min(1800.0, sec))
-    # e.g. "2分钟" / "1.5 min"
-    m = re.search(r"(\d+(?:\.\d+)?)\s*(?:分钟|分|min|minutes?)\b", low)
-    if m:
-        sec = float(m.group(1)) * 60.0
-        return max(10.0, min(1800.0, sec))
-    # e.g. "60秒" / "45s" / "90 sec"
-    m = re.search(r"(\d+(?:\.\d+)?)\s*(?:秒钟|秒|sec|seconds?|s)\b", low)
-    if m:
-        return max(10.0, min(1800.0, float(m.group(1))))
-    # Chinese minutes like "一分钟" / "两分钟"
-    for cn, val in _CN_NUMS.items():
-        if f"{cn}分钟" in text:
-            return max(10.0, min(1800.0, float(val * 60)))
-    return default
+    match = _DURATION.search(_QUOTED.sub(" ", text))
+    return max(10.0, min(1800.0, _duration_seconds(match))) if match else default
+
+
+def _story_options(instruction: str) -> dict:
+    """Separate edit controls from what should actually be visible or audible."""
+    lines = []
+    def protect(match):
+        lines.append(match[0])
+        return f"\x00{len(lines)-1}\x00"
+    instruction = _QUOTED.sub(protect, instruction)
+    aspect = ("9:16" if re.search(r"竖(?:屏|版|向)|9[:：]16", instruction) else
+              "16:9" if re.search(r"横(?:屏|版|向)|16[:：]9", instruction) else "auto")
+    refine = bool(re.search(r"精定位|精选瞬间|捕捉瞬间|短事件", instruction))
+    story = bool(re.search(r"故事|导剪|主题|分镜", instruction))
+    instruction = _DURATION.sub("", instruction)
+    # “只用已保留的海边镜头” constrains both the review status and the scene.
+    # Keep the visual operator so e.g. “优先日落” cannot add an inland shot.
+    def review_scope(match):
+        rest = instruction[match.end():].lstrip("的 ")
+        return "只用" if rest and not re.match(r"镜头|片段|素材|生成|制作|粗剪|[，,。；;]", rest) else ""
+
+    instruction = _KEEP_ONLY.sub(review_scope, instruction)
+    brief = re.sub(
+        r"包含待定|加上待定|含待定|include maybe|"
+        r"按内容(?:决定|定长)?|以内容为主|不限时|不限制时长|自动配乐|挑选音乐|仅保留原声|不要配乐|只留原声|保留原调色|"
+        r"(?:不要|不加|关闭|加上|添加|自动生成|自动)(?:中文)?字幕|自动识别对白|"
+        r"精定位|精选瞬间|捕捉瞬间|短事件|故事(?:模式)?|导剪|主题|分镜|剪辑方案|自动剪辑?|"
+        r"初剪|粗剪|rough cut|edit plan|auto (?:rough|cut)|硬切|无转场|cut only|rhythmic|"
+        r"横(?:屏|版|向)|竖(?:屏|版|向)|(?:16[:：]9|9[:：]16)|"
+        r"请帮我|帮我|请给我|给我|生成|做成|制作|剪成|剪辑|[做剪](?=一[段个支条版]|[横竖，,的]|$)|"
+        r"一(?:段|个|支|条|版)|(?:日常|旅行|生活|混剪)?\s*vlog|成片|时间线",
+        "", instruction, flags=re.I,
+    ).strip(" \t，,。:：；;、的")
+    if re.fullmatch(r"(?:做|请|日常|旅[游行]|生活|混剪|综合|美食|口播|散步|节奏|风格|模式|镜头|片段|素材|的|[\s，,])*", brief):
+        brief = ""
+    if re.fullmatch(r"(?:make|create|generate|please|an?|daily|travel|mixed|second[s]?|[\s,.-]|\d)+", brief, re.I):
+        brief = ""
+    brief = re.sub(r"\x00(\d+)\x00", lambda m: lines[int(m[1])] if int(m[1]) < len(lines) else m[0], brief)
+    return dict(story_mode=bool(brief or story or refine or aspect != "auto"),
+                story_brief=brief, target_aspect=aspect, refine_moments=refine)
 
 
 def _detect_status_in_clause(clause: str) -> Optional[str]:
@@ -237,6 +301,8 @@ def _search_topic_segments(
         pass
 
     # 2. Bilingual synonym & structured metadata match (works even without CLIP index)
+    from vision.embedding_index import query_concepts, supports_concepts
+    concepts = query_concepts(topic)
     terms = _expand_topic_terms(topic)
     for seg in pool:
         fields: List[Tuple[str, str, float]] = [
@@ -250,6 +316,8 @@ def _search_topic_segments(
         ]
         best_sc = 0.0
         best_reason = ""
+        if concepts and not supports_concepts(concepts, " ".join(field[1] for field in fields)):
+            continue
         for field_label, haystack, weight in fields:
             if not haystack:
                 continue
@@ -474,7 +542,9 @@ def handle_natural_intent(
     bridge = StoreBridge(project_id)
     segments = bridge.list_segments()
     transcripts = bridge.list_transcripts()
-    low = instruction.lower()
+    # A quoted subtitle is data, even when it contains an edit verb or a duration.
+    controls = _QUOTED.sub(" ", instruction)
+    low = controls.lower()
     warnings: List[str] = []
 
     # ---------------- Intent 1: UNDO ---------------- #
@@ -518,12 +588,16 @@ def handle_natural_intent(
     is_rough_cut = any(
         k in low
         for k in ("粗剪", "初剪", "剪辑方案", "自动剪", "rough cut", "edit plan", "auto cut", "auto rough")
-    ) or bool(re.search(r"(?:生成|做|剪|排).{0,12}(?:vlog|时间线|成片)", low))
+    ) or bool(re.search(r"(?:生成|做|剪|排).{0,20}(?:vlog|时间线|成片)|导剪", low))
+    duration = _DURATION.search(controls)
+    if duration and re.search(r"剪成?\s*(?:一[段个支条版])?\s*(?:[横竖][版屏])?\s*(?:16[:：]9|9[:：]16)?\s*$",
+                              controls[:duration.start()]):
+        is_rough_cut = True
 
     if is_rough_cut:
-        vlog_mode = _infer_vlog_mode(instruction, req.vlog_mode)
-        target_sec = _parse_target_duration_sec(instruction, default=60.0)
-        only_keep = any(k in low for k in ("仅已保留", "只用保留", "仅保留", "只用精选", "只用keep", "only keep"))
+        vlog_mode = _infer_vlog_mode(controls, req.vlog_mode)
+        target_sec = _parse_target_duration_sec(controls, default=60.0)
+        only_keep = bool(_KEEP_ONLY.search(controls))
         include_maybe = any(k in low for k in ("包含待定", "加上待定", "含待定", "include maybe"))
         if any(k in low for k in ("硬切", "无转场", "cut only")):
             tr_style = "cut_only"
@@ -532,7 +606,19 @@ def handle_natural_intent(
         else:
             tr_style = "gentle_dissolve"
 
+        flexible = bool(re.search(r"按内容|以内容为主|不限时|不限制时长", controls))
+        limit = None
+        if duration and re.search(r"内$|不(?:要)?超过|最多", duration[0]):
+            limit = _duration_seconds(duration)
+        fixed = duration is not None and (not flexible or limit is not None)
+        options = _story_options(instruction)
+        options["story_mode"] = True
         plan_req = GenerateEditPlanRequest(
+            **options,
+            duration_mode="target" if fixed else "content",
+            music_id="none" if re.search(r"仅保留原声|不要配乐|只留原声", controls) else "auto",
+            action_lut="保留原调色" not in controls,
+            auto_subtitles=not re.search(r"(?:不要|不加|关闭)(?:中文)?字幕", controls),
             vlog_mode=vlog_mode,
             target_duration_sec=target_sec,
             include_maybe=include_maybe,
@@ -540,6 +626,14 @@ def handle_natural_intent(
             transition_style=tr_style,  # type: ignore[arg-type]
         )
         plan = generate_edit_plan(proj, segments, plan_req)
+        # A manually trimmed shot is immutable. Never auto-apply a plan which
+        # violates an explicit ceiling, even below the planner's 10 s minimum.
+        over_limit = limit is not None and plan.estimated_duration_sec > limit + 0.001
+        if over_limit:
+            note = (f"方案预计 {plan.estimated_duration_sec:g} 秒，超过指定的 {limit:g} 秒上限。"
+                    "请调整入出点或放宽时长后重新生成。")
+            plan.warnings.append(note)
+            plan.explanation += " " + note
         warnings.extend(plan.warnings)
 
         segs_by_id = {s.segment_id: s for s in segments}
@@ -554,7 +648,7 @@ def handle_natural_intent(
         ]
 
         proposed: List[ProjectCommandRequest] = []
-        if plan.clips:
+        if plan.clips and not over_limit:
             proposed.append(
                 ProjectCommandRequest(
                     projectId=project_id,

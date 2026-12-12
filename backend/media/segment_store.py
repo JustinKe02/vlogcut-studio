@@ -430,6 +430,24 @@ class SegmentStore:
         with self._transaction() as conn:
             conn.execute(self._UPSERT_SEG_SQL, self._segment_row_tuple(seg))
 
+    def save_caption(self, original: SceneSegment, key: str, description: str) -> bool:
+        """Write just the caption into the current row, preserving concurrent reviews."""
+        with self._transaction() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM scene_segments WHERE segment_id = ?", (original.segment_id,)
+            ).fetchone()
+            if not row:
+                return False
+            seg = SceneSegment.model_validate_json(row["payload_json"])
+            if (seg.asset_id != original.asset_id or seg.keyframe_paths != original.keyframe_paths
+                    or seg.source_start_us != original.source_start_us or seg.source_end_us != original.source_end_us):
+                return False
+            seg.summary = description
+            seg.caption_key = key
+            seg.updated_at = _now_iso()
+            conn.execute(self._UPSERT_SEG_SQL, self._segment_row_tuple(seg))
+            return True
+
     def upsert_segments(self, segments: List[SceneSegment]) -> None:
         if not segments:
             return
@@ -923,6 +941,7 @@ class SegmentStore:
                         start_time=round(start_sec, 4),
                         end_time=round(end_sec, 4),
                         text=str(sub.text or ""),
+                        speaker_id=sub.speaker_id or "speaker_0",
                         words=word_items,
                         is_silence=bool(getattr(sub, "is_silence", False)),
                     )

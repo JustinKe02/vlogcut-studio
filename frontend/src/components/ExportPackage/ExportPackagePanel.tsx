@@ -148,7 +148,9 @@ export const ExportPackagePanel: React.FC = () => {
     setSyncResult(null)
     setActiveTaskId(null)
     try {
-      await flushPendingSave()
+      if (!await flushPendingSave() || useEditorStore.getState().project?.id !== project.id ||
+          useEditorStore.getState().saveStatus !== 'saved')
+        throw new Error('当前工程尚未保存或已切换，请确认后再导出')
       const res = await api.exportSelectionPackage(
         project.id,
         {

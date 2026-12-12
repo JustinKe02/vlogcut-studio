@@ -1,7 +1,11 @@
+import { starterPen } from './PenMask'
+import { ensureTimelineSaved } from '../store/editorStore'
 import React, { useState } from 'react'
 import {
   AudioWaveform,
   Bookmark,
+  ChevronRight,
+  ClipboardPaste,
   Copy,
   Crop,
   Crosshair,
@@ -10,22 +14,17 @@ import {
   EyeOff,
   Headphones,
   Image as ImageIcon,
+  MousePointer2,
   Palette,
   Plus,
-  RefreshCw,
   Rewind,
   RotateCcw,
   RotateCw,
-  Shield,
-  ShieldCheck,
   Sliders,
   Smartphone,
-  Sparkles,
   Subtitles,
   Trash2,
-  UserCheck,
   Volume2,
-  Wand2,
 } from 'lucide-react'
 import { api } from '../api/client'
 import { useEditorStore, type InspectorTab } from '../store/editorStore'
@@ -41,6 +40,7 @@ import type {
   HdrToneMapMode,
   KeyframeEasing,
   MaskType,
+  RelightMode,
   TextFontPreset,
 } from '../types'
 import {
@@ -59,6 +59,10 @@ import {
 import { ColorScopesCanvas, ThreeWayColorWheels } from './ColorScopesCanvas'
 import { SpeedCurveEditor } from './SpeedCurveEditor'
 import { ToneCurveEditor } from './ToneCurveEditor'
+import { evaluateMaskAtLocalTime } from '../utils/maskKeyframes'
+import { VOICE_FX_CATALOG } from '../utils/voiceFxAudio'
+import { VisualRestorePanel } from './VisualRestorePanel'
+import './InspectorPanel.css'
 
 const FILTER_PRESETS: Array<{ id: FilterPreset; label: string; swatch: string }> = [
   { id: 'none', label: '原片', swatch: 'from-zinc-700 to-zinc-800' },
@@ -78,6 +82,73 @@ const HSL_COLORS: Array<{ id: string; label: string; dot: string }> = [
   { id: 'cyan', label: '青', dot: 'bg-cyan-400' },
   { id: 'blue', label: '蓝', dot: 'bg-blue-500' },
 ]
+
+const AUDIO_MODES: Array<{ id: AudioMode; label: string }> = [
+  { id: 'original', label: '原声' },
+  { id: 'vocals_only', label: '仅人声' },
+  { id: 'background_only', label: '仅背景' },
+  { id: 'custom', label: '自定义' },
+]
+
+function InspectorSection({ title, action, expanded = false, children }: {
+  title: string
+  action?: React.ReactNode
+  expanded?: boolean
+  children: React.ReactNode
+}) {
+  const [open, setOpen] = useState(expanded)
+  const panelId = React.useId()
+  return (
+    <section className="inspector-section">
+      <div className="inspector-section-heading">
+        <button className="inspector-disclosure" aria-expanded={open} aria-controls={panelId} onClick={() => setOpen(!open)}>
+          <ChevronRight size={14} />
+          {title}
+        </button>
+        {action}
+      </div>
+      <div id={panelId} hidden={!open} className="inspector-section-body">{children}</div>
+    </section>
+  )
+}
+
+function AudioSlider({ label, value, min = 0, max, step, seconds = false, semitones = false, onBegin, onChange }: {
+  label: string
+  value: number
+  min?: number
+  max: number
+  step: number
+  seconds?: boolean
+  semitones?: boolean
+  onBegin: () => void
+  onChange: (value: number, drag: boolean) => void
+}) {
+  const dragging = React.useRef(false)
+  const display = semitones ? (value > 0 ? '+' : '') + value
+    : seconds ? `${value.toFixed(1)} s` : `${Math.round(value * 100)}%`
+  return (
+    <label className="inspector-level">
+      <span>{label}</span>
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        aria-label={label}
+        aria-valuetext={display}
+        onPointerDown={e => {
+          dragging.current = true
+          e.currentTarget.setPointerCapture(e.pointerId)
+          onBegin()
+        }}
+        onLostPointerCapture={() => { dragging.current = false }}
+        onChange={e => onChange(e.target.valueAsNumber, dragging.current)}
+      />
+      <span className="inspector-value">{display}</span>
+    </label>
+  )
+}
 
 export const InspectorPanel: React.FC = () => {
   const {
@@ -99,12 +170,25 @@ export const InspectorPanel: React.FC = () => {
     stabilizeCropPreview,
     trackPointPickMode,
     pickedTrackPoint,
+    removalBoxPickMode,
+    pickedRemovalBox,
+    showMaskGizmo,
+    copiedAttributes,
     setProjectName,
     setAspectRatio,
     setProjectFps,
     setAudioAbBypass,
     setStabilizeCropPreview,
     setTrackPointPickMode,
+    setRemovalBoxPickMode,
+    setPickedRemovalBox,
+    setShowMaskGizmo,
+    copyClipAttributes,
+    setPasteAttributesModalOpen,
+    addMaskKeyframeAtPlayhead,
+    deleteMaskKeyframe,
+    clearMaskKeyframes,
+    autoBeatCutClips,
     setPlayhead,
     setInspectorTab,
     refreshPresets,
@@ -195,6 +279,7 @@ export const InspectorPanel: React.FC = () => {
   const [privacyRadius, setPrivacyRadius] = useState<number>(0.08)
   const [privacyStrength, setPrivacyStrength] = useState<number>(24)
   const [privacyTrackMotion, setPrivacyTrackMotion] = useState<boolean>(true)
+  const [removalMode, setRemovalMode] = useState<'delogo' | 'tracked_patch'>('delogo')
   const [extractKind, setExtractKind] = useState<'original' | 'vocals' | 'background'>('original')
   const [replaceAssetId, setReplaceAssetId] = useState('')
 
@@ -255,6 +340,7 @@ export const InspectorPanel: React.FC = () => {
   const triggerStabilize = async () => {
     if (!clip) return
     try {
+      await ensureTimelineSaved(project)
       const task = await api.stabilizeClip(project.id, clip.id, stabStrength)
       pushTaskUpdate(task)
       showToast(`已启动 FFmpeg 滤镜防抖 deshake（${stabStrength}），完成后自动替换片段`, 'info')
@@ -266,6 +352,7 @@ export const InspectorPanel: React.FC = () => {
   const triggerPortraitMatting = async () => {
     if (!clip) return
     try {
+      await ensureTimelineSaved(project)
       const task = await api.portraitMatting(project.id, clip.id, mattingMode, bokehBlur)
       pushTaskUpdate(task)
       const tip =
@@ -283,6 +370,7 @@ export const InspectorPanel: React.FC = () => {
   const triggerReverseClip = async () => {
     if (!clip) return
     try {
+      await ensureTimelineSaved(project)
       const task = await api.reverseClip(project.id, clip.id)
       pushTaskUpdate(task)
       showToast('已启动本地视频倒放渲染，完成后自动替换当前片段', 'info')
@@ -324,6 +412,7 @@ export const InspectorPanel: React.FC = () => {
   const triggerAutoReframe = async () => {
     if (!clip) return
     try {
+      await ensureTimelineSaved(project)
       const task = await api.autoReframeClip(project.id, clip.id, 0.72)
       pushTaskUpdate(task)
       showToast('已启动 9:16 横转竖自动追人重构图，完成后自动写入平滑关键帧', 'info')
@@ -336,6 +425,7 @@ export const InspectorPanel: React.FC = () => {
     if (!clip) return
     try {
       setTrackPointPickMode(null)
+      await ensureTimelineSaved(project)
       const task = await api.trackSubject(project.id, {
         clip_id: clip.id,
         label_text: trackLabel.trim() || '📍 主体跟随',
@@ -360,6 +450,7 @@ export const InspectorPanel: React.FC = () => {
     if (!clip) return
     try {
       setTrackPointPickMode(null)
+      await ensureTimelineSaved(project)
       const task = await api.privacyBlurClip(project.id, {
         clip_id: clip.id,
         x: pickedTrackPoint.x,
@@ -371,7 +462,7 @@ export const InspectorPanel: React.FC = () => {
       pushTaskUpdate(task)
       showToast(
         privacyTrackMotion
-          ? '已启动本地光流跟踪局部隐私打码，完成后自动替换当前片段'
+          ? '已启动本地模板跟踪打码，完成后请检查目标是否始终被遮住'
           : '已启动定点局部马赛克隐私打码，完成后自动替换当前片段',
         'info',
       )
@@ -380,16 +471,35 @@ export const InspectorPanel: React.FC = () => {
     }
   }
 
-  const curHsl = clip?.color.hsl?.[activeHslColor] || { hue: 0, sat: 0, lum: 0 }
-  const curMask = clip?.mask || {
-    type: 'none' as MaskType,
-    center_x: 0.5,
-    center_y: 0.5,
-    size: 0.55,
-    angle: 0,
-    feather: 0.08,
-    invert: false,
+  const triggerObjectRemoval = async () => {
+    if (!clip) return
+    try {
+      setRemovalBoxPickMode(null)
+      await ensureTimelineSaved(project)
+      const task = await api.objectRemovalClip(project.id, {
+        clip_id: clip.id,
+        x: pickedRemovalBox.x,
+        y: pickedRemovalBox.y,
+        w: pickedRemovalBox.w,
+        h: pickedRemovalBox.h,
+        mode: removalMode,
+      })
+      pushTaskUpdate(task)
+      showToast(
+        removalMode === 'tracked_patch'
+          ? '已启动本地跟踪局部消除修复，完成后自动替换当前片段'
+          : '已启动本地 Delogo 水印/静态区域消除，完成后自动替换当前片段',
+        'info',
+      )
+    } catch (e) {
+      showToast(`局部消除启动失败: ${String(e)}`, 'error')
+    }
   }
+
+  const curHsl = clip?.color.hsl?.[activeHslColor] || { hue: 0, sat: 0, lum: 0 }
+  const clipLocalPlayhead = clip ? Math.max(0, Math.min(clipDuration(clip), playhead - clip.timeline_start)) : 0
+  const curMask = evaluateMaskAtLocalTime(clip?.mask, clipLocalPlayhead)
+  const maskKeyframes = clip?.mask?.keyframes || []
   const curChroma = clip?.chroma_key || {
     enabled: false,
     color: '#00B140',
@@ -398,36 +508,47 @@ export const InspectorPanel: React.FC = () => {
   }
 
   return (
-    <aside className="w-[310px] h-full bg-[#16171A] border-l border-[#262930] flex flex-col shrink-0 select-none">
-      {/* Inspector Tab Header */}
-      <div className="h-9 px-2 border-b border-[#24272E] flex items-center gap-1 shrink-0">
-        {tabs.map((t) => {
-          const active = inspectorTab === t.id
-          return (
-            <button
-              key={t.id}
-              onClick={() => setInspectorTab(t.id)}
-              className={`flex-1 flex items-center justify-center gap-1 py-1.5 rounded text-xs font-medium transition ${
-                active
-                  ? 'bg-[#252830] text-[#00D4DA]'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-[#1D1F25]'
-              }`}
-            >
-              {t.icon}
-              <span>{t.label}</span>
-            </button>
-          )
-        })}
-      </div>
+    <aside className="vc-inspector w-full min-w-0 h-full flex flex-col select-none" aria-label="属性面板">
+      <nav className="inspector-tabs" aria-label="属性类别">
+        {tabs.map(t => (
+          <button key={t.id} aria-pressed={inspectorTab === t.id} onClick={() => setInspectorTab(t.id)}>
+            {t.icon}
+            {t.label}
+          </button>
+        ))}
+      </nav>
 
-      {/* Inspector Body */}
-      <div className="flex-1 overflow-y-auto p-3 space-y-4">
+      {clip && inspectorTab !== 'subtitle' && (
+        <div className="inspector-clip">
+          <span className="truncate" title={asset?.name}>{asset?.name || '片段'}</span>
+          <span className="inspector-duration">{clipDuration(clip).toFixed(1)} s</span>
+          <div className="inspector-actions">
+            <button
+              onClick={() => copyClipAttributes(clip.id)}
+              aria-label="复制属性"
+              title="复制片段属性 (Ctrl+Shift+C)"
+            >
+              <Copy size={13} />复制
+            </button>
+            <button
+              onClick={() => setPasteAttributesModalOpen(true)}
+              disabled={!copiedAttributes}
+              aria-label="粘贴属性"
+              title={copiedAttributes ? '选择要粘贴的属性 (Ctrl+Shift+V)' : '请先复制片段属性'}
+            >
+              <ClipboardPaste size={13} />粘贴
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="inspector-body flex-1 min-h-0 overflow-y-auto" key={inspectorTab}>
         {/* === SELECTED ADJUSTMENT LAYER (调节层统一调色面板) === */}
         {selectedAdj && inspectorTab !== 'subtitle' && (
           <div className="space-y-3">
-            <div className="bg-amber-500/10 border border-amber-400/50 rounded-lg p-2.5 space-y-2">
+            <div className="inspector-block space-y-2">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-amber-300">调节层 · 统一跨片段调色</span>
+                <span className="text-xs font-semibold text-zinc-200">调节层</span>
                 <button
                   onClick={() => deleteAdjustmentClip(selectedAdj.id)}
                   className="text-zinc-400 hover:text-red-400"
@@ -439,7 +560,7 @@ export const InspectorPanel: React.FC = () => {
               <input
                 value={selectedAdj.name}
                 onChange={(e) => updateAdjustmentClip(selectedAdj.id, { name: e.target.value })}
-                className="w-full bg-[#121316] border border-[#2E323C] rounded px-2 py-1 text-xs text-zinc-100 outline-none focus:border-amber-400"
+                className="w-full bg-[#121316] border border-[#2E323C] rounded px-2 py-1 text-xs text-zinc-100 outline-none focus:border-[#30353f]"
               />
               <div className="grid grid-cols-2 gap-1.5 text-[10px]">
                 <div>
@@ -495,7 +616,7 @@ export const InspectorPanel: React.FC = () => {
                     onClick={() => updateAdjustmentColor(selectedAdj.id, { filter_preset: fp.id })}
                     className={`py-1 rounded text-[10px] border transition ${
                       (selectedAdj.color.filter_preset || 'none') === fp.id
-                        ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                        ? 'inspector-picked'
                         : 'bg-[#1B1D24] border-[#2B2F3A] text-zinc-300'
                     }`}
                   >
@@ -579,9 +700,9 @@ export const InspectorPanel: React.FC = () => {
         {/* === SELECTED EFFECT CLIP INSPECTOR === */}
         {!selectedAdj && selectedEffect && inspectorTab !== 'subtitle' && (
           <div className="space-y-3">
-            <div className="bg-indigo-500/10 border border-indigo-400/50 rounded-lg p-2.5 space-y-2">
+            <div className="inspector-block space-y-2">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-indigo-300">特效轨 · {selectedEffect.name}</span>
+                <span className="text-xs font-semibold text-zinc-200">特效轨 · {selectedEffect.name}</span>
                 <button onClick={() => deleteEffectClip(selectedEffect.id)} className="text-zinc-400 hover:text-red-400" title="删除特效">
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>
@@ -589,7 +710,7 @@ export const InspectorPanel: React.FC = () => {
               <div>
                 <div className="flex justify-between text-[11px] text-zinc-400 mb-0.5">
                   <span>特效强度</span>
-                  <span className="font-mono text-indigo-200">{Math.round(selectedEffect.intensity * 100)}%</span>
+                  <span className="font-mono text-zinc-200">{Math.round(selectedEffect.intensity * 100)}%</span>
                 </div>
                 <input
                   type="range"
@@ -632,9 +753,9 @@ export const InspectorPanel: React.FC = () => {
         {/* === SELECTED STICKER INSPECTOR === */}
         {!selectedAdj && !selectedEffect && selectedSticker && inspectorTab !== 'subtitle' && (
           <div className="space-y-3">
-            <div className="bg-emerald-500/10 border border-emerald-400/50 rounded-lg p-2.5 space-y-2">
+            <div className="inspector-block space-y-2">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-emerald-300">
+                <span className="text-xs font-semibold text-zinc-200">
                   贴纸 · {selectedSticker.kind === 'emoji' ? selectedSticker.content : '🖼️'} {selectedSticker.name}
                 </span>
                 <button onClick={() => deleteStickerClip(selectedSticker.id)} className="text-zinc-400 hover:text-red-400" title="删除贴纸">
@@ -672,9 +793,9 @@ export const InspectorPanel: React.FC = () => {
         {/* === SELECTED TEXT OVERLAY (花字/标题贴片) INSPECTOR === */}
         {!selectedAdj && !selectedEffect && !selectedSticker && selectedOverlay && inspectorTab !== 'subtitle' && (
           <div className="space-y-3">
-            <div className="bg-fuchsia-500/10 border border-fuchsia-400/50 rounded-lg p-2.5 space-y-2">
+            <div className="inspector-block space-y-2">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-fuchsia-300">花字 / 标题贴片（画布可双击编辑）</span>
+                <span className="text-xs font-semibold text-zinc-200">花字与标题</span>
                 <button onClick={() => deleteTextOverlay(selectedOverlay.id)} className="text-zinc-400 hover:text-red-400" title="删除贴片">
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>
@@ -682,7 +803,7 @@ export const InspectorPanel: React.FC = () => {
               <input
                 value={selectedOverlay.text}
                 onChange={(e) => updateTextOverlay(selectedOverlay.id, { text: e.target.value })}
-                className="w-full bg-[#121316] border border-[#2E323C] rounded px-2 py-1 text-xs text-white outline-none focus:border-fuchsia-400"
+                className="w-full bg-[#121316] border border-[#2E323C] rounded px-2 py-1 text-xs text-white outline-none focus:border-[#30353f]"
                 placeholder="主标题"
               />
               <input
@@ -707,7 +828,7 @@ export const InspectorPanel: React.FC = () => {
                     onClick={() => updateTextOverlay(selectedOverlay.id, { font_preset: fp.id })}
                     className={`py-1 rounded text-[10px] border ${
                       (selectedOverlay.font_preset || 'default') === fp.id
-                        ? 'bg-fuchsia-500/25 border-fuchsia-400 text-fuchsia-100'
+                        ? 'inspector-picked'
                         : 'bg-[#121316] border-[#2A2D35] text-zinc-400'
                     }`}
                   >
@@ -853,9 +974,9 @@ export const InspectorPanel: React.FC = () => {
           const effDur = Math.max(0.2, s1 - s0)
           return (
             <div className="space-y-3">
-              <div className="bg-sky-500/10 border border-sky-400/45 rounded-lg p-2.5 space-y-2">
+              <div className="inspector-block space-y-2">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-sky-300 truncate">{item.name}</span>
+                  <span className="text-xs font-semibold text-zinc-200 truncate">{item.name}</span>
                   <span className="text-[10px] font-mono text-zinc-400 shrink-0">A{curTrack + 1} · {effDur.toFixed(1)}s</span>
                 </div>
                 <div className="grid grid-cols-2 gap-1.5 text-[10px]">
@@ -868,7 +989,7 @@ export const InspectorPanel: React.FC = () => {
                         if (isBgm) moveBgmClip(selectedBgm!.id, selectedBgm!.timeline_start, ti)
                         else moveVoiceoverClip(selectedVo!.id, selectedVo!.timeline_start, ti)
                       }}
-                      className="w-full bg-[#121316] border border-[#2E323C] rounded px-1.5 py-1 text-[11px] text-sky-200"
+                      className="w-full bg-[#121316] border border-[#2E323C] rounded px-1.5 py-1 text-[11px] text-zinc-200"
                     >
                       {Array.from({ length: audioTrackCount }, (_, i) => (
                         <option key={i} value={i}>A{i + 1} 音频轨</option>
@@ -968,7 +1089,7 @@ export const InspectorPanel: React.FC = () => {
                       <div>
                         <div className="flex justify-between text-[10px] text-zinc-400 mb-0.5">
                           <span>闪避压低至</span>
-                          <span className="font-mono text-sky-200">
+                          <span className="font-mono text-zinc-200">
                             {Math.round((selectedBgm!.ducking_volume ?? 0.25) * 100)}%
                           </span>
                         </div>
@@ -987,7 +1108,7 @@ export const InspectorPanel: React.FC = () => {
                       </div>
                     )}
                     <label className="flex items-center justify-between text-[11px] text-zinc-300 cursor-pointer">
-                      <span>循环铺满全片（导出/预览同步）</span>
+                      <span>循环播放至片尾</span>
                       <input
                         type="checkbox"
                         checked={Boolean(selectedBgm!.loop)}
@@ -1003,7 +1124,7 @@ export const InspectorPanel: React.FC = () => {
                   <div>
                     <div className="flex justify-between text-[10px] text-zinc-400 mb-0.5">
                       <span>音频变速 (Speed)</span>
-                      <span className="font-mono text-sky-200">{(item.speed ?? 1).toFixed(2)}x</span>
+                      <span className="font-mono text-zinc-200">{(item.speed ?? 1).toFixed(2)}x</span>
                     </div>
                     <input
                       type="range"
@@ -1048,23 +1169,43 @@ export const InspectorPanel: React.FC = () => {
                         if (isBgm) addBgmVolumeKeyframe(selectedBgm!.id, local, selectedBgm!.volume)
                         else addVoiceoverVolumeKeyframe(selectedVo!.id, local, selectedVo!.volume)
                       }}
-                      className="py-1 rounded bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/45 text-sky-200 text-[10px] font-medium"
+                      className="py-1 rounded bg-[#23272f] hover:bg-[#303641] border border-[#30353f] text-zinc-200 text-[10px] font-medium"
                     >
                       ◆ 打音量关键帧
                     </button>
                     {isBgm && (
                       <button
                         onClick={() => detectBgmBeats(selectedBgm!.id, 0.55)}
-                        className="py-1 rounded bg-yellow-500/20 hover:bg-yellow-500/30 border border-yellow-400/45 text-yellow-200 text-[10px] font-medium"
+                        className="py-1 rounded bg-[#23272f] hover:bg-[#303641] border border-[#30353f] text-zinc-200 text-[10px] font-medium"
                       >
                         ⚡ 自动踩点 ({selectedBgm!.beat_markers?.length || 0})
                       </button>
                     )}
                   </div>
+                  {isBgm && (selectedBgm!.beat_markers?.length || 0) >= 2 && (
+                    <div className="bg-[#121318] border border-[#30353f] rounded p-2 space-y-1.5">
+                      <div className="text-[10px] text-zinc-200 font-medium flex items-center justify-between">
+                        <span>一键按鼓点自动卡点剪辑</span>
+                        <span className="text-[9px] text-zinc-400">可 Ctrl+Z</span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1">
+                        {([1, 2, 4] as const).map((step) => (
+                          <button
+                            key={step}
+                            onClick={() => autoBeatCutClips(selectedBgm!.id, step, 'v1')}
+                            className="py-1 rounded bg-[#23272f] hover:bg-[#303641] border border-[#30353f] text-zinc-200 text-[10px] font-medium transition"
+                            title={`按每 ${step} 个鼓点自动裁齐 V1 片段节奏`}
+                          >
+                            每 {step} 拍卡点
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                   {(item.volume_keyframes?.length || 0) > 0 && (
                     <div className="flex flex-wrap gap-1">
                       {item.volume_keyframes!.map((kf) => (
-                        <span key={kf.id} className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#121318] border border-sky-500/35 text-[9px] font-mono text-sky-200">
+                        <span key={kf.id} className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#121318] border border-[#30353f] text-[9px] font-mono text-zinc-200">
                           <span>◆ {kf.time.toFixed(1)}s · {Math.round(kf.volume * 100)}%</span>
                           <button
                             onClick={() => {
@@ -1116,350 +1257,240 @@ export const InspectorPanel: React.FC = () => {
 
         {/* === JIANYING-STYLE DRAFT PARAMETERS PANEL (when nothing is selected!) === */}
         {inspectorTab !== 'subtitle' && !clip && !selectedAdj && !selectedBgm && !selectedVo && !selectedEffect && !selectedSticker && !selectedOverlay ? (
-          <div className="space-y-3">
-            <div className="text-xs font-semibold text-zinc-100 pb-1.5 border-b border-[#24272E]">
-              草稿参数
+          <div className="inspector-project">
+            <div className="inspector-empty">
+              <MousePointer2 size={16} />
+              <span>选择时间线片段，可编辑对应属性</span>
             </div>
-            <div className="space-y-2 text-[11px]">
-              <div>
-                <label className="block text-zinc-400 mb-0.5">草稿名称</label>
-                <input
-                  value={project.name}
-                  onChange={(e) => setProjectName(e.target.value)}
-                  className="w-full bg-[#121316] border border-[#2E323C] focus:border-[#00D4DA] rounded px-2 py-1 text-xs text-zinc-100 outline-none"
-                />
+            <InspectorSection title="草稿参数" expanded>
+              <label className="inspector-form-row">
+                <span>草稿名称</span>
+                <input value={project.name} onChange={e => setProjectName(e.target.value)} />
+              </label>
+              <div className="inspector-form-row">
+                <span>画布比例</span>
+                <div className="inspector-choice">
+                  {(['16:9', '9:16', '4:3'] as const).map(r => (
+                    <button key={r} onClick={() => setAspectRatio(r)} aria-pressed={project.aspect_ratio === r}>{r}</button>
+                  ))}
+                </div>
               </div>
-              <div className="flex items-center justify-between py-1 border-b border-[#22252C]">
-                <span className="text-zinc-400">本地存储</span>
-                <span
-                  className="font-mono text-[10px] text-zinc-300 truncate max-w-[165px]"
-                  title={systemInfo?.projects_dir ? `${systemInfo.projects_dir}\\${project.id}` : project.id}
-                >
+              <div className="inspector-form-row">
+                <span>帧率</span>
+                <div className="inspector-choice">
+                  {[24, 30, 60].map(fps => (
+                    <button key={fps} onClick={() => setProjectFps(fps)} aria-pressed={Math.round(project.fps) === fps}>
+                      {fps} fps
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <label className="inspector-toggle">
+                <span>导出时统一响度至 -14 LUFS</span>
+                <input type="checkbox" checked={project.normalize_loudness} onChange={e => setNormalizeLoudness(e.target.checked)} />
+              </label>
+            </InspectorSection>
+            <InspectorSection title="时间线轨道" expanded>
+              <div className="inspector-tracks">
+                <span>视频 {videoTrackCount}</span>
+                <span>音频 {audioTrackCount}</span>
+                <span>字幕 {subTrackCount}</span>
+                <button onClick={() => addVideoTrack()}><Plus size={13} />视频轨</button>
+                <button onClick={() => addAudioTrack()}><Plus size={13} />音频轨</button>
+                <button onClick={() => addAdjustmentClip()}><Plus size={13} />调节层</button>
+              </div>
+            </InspectorSection>
+            <InspectorSection title="项目详情">
+              <div className="inspector-form-row">
+                <span>本地存储</span>
+                <span className="truncate" title={systemInfo?.projects_dir ? `${systemInfo.projects_dir}\\${project.id}` : project.id}>
                   {systemInfo?.projects_dir || '本地工程目录'}
                 </span>
               </div>
-              <div className="flex items-center justify-between py-1 border-b border-[#22252C]">
-                <span className="text-zinc-400">画布比例</span>
-                <div className="flex gap-1">
-                  {(['16:9', '9:16', '4:3'] as const).map((r) => (
-                    <button
-                      key={r}
-                      onClick={() => setAspectRatio(r)}
-                      className={`px-1.5 py-0.5 rounded text-[10px] ${
-                        project.aspect_ratio === r ? 'bg-[#00D4DA] text-[#090B0E] font-semibold' : 'bg-[#20232C] text-zinc-300'
-                      }`}
-                    >
-                      {r}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div className="flex items-center justify-between py-1 border-b border-[#22252C]">
-                <span className="text-zinc-400">时间线帧率</span>
-                <div className="flex gap-1">
-                  {[24, 30, 60].map((fps) => (
-                    <button
-                      key={fps}
-                      onClick={() => setProjectFps(fps)}
-                      className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${
-                        Math.round(project.fps) === fps ? 'bg-[#00D4DA] text-[#090B0E] font-semibold' : 'bg-[#20232C] text-zinc-300'
-                      }`}
-                    >
-                      {fps}fps
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div className="flex items-center justify-between py-1 border-b border-[#22252C]">
-                <span className="text-zinc-400">色彩空间</span>
-                <span className="text-zinc-200">Rec.709 / 10-bit Log</span>
-              </div>
-              <div className="flex items-center justify-between py-1 border-b border-[#22252C]">
-                <span className="text-zinc-400">当前多轨状态</span>
-                <span className="font-mono text-[#00D4DA]">
-                  {videoTrackCount} 视频轨 · {audioTrackCount} 音频轨 · {subTrackCount} 字幕轨
-                </span>
-              </div>
-              <label className="flex items-center justify-between py-1 cursor-pointer">
-                <span className="text-zinc-400">导出响度标准化 (-14 LUFS)</span>
-                <input
-                  type="checkbox"
-                  checked={project.normalize_loudness}
-                  onChange={(e) => setNormalizeLoudness(e.target.checked)}
-                  className="accent-[#00D4DA]"
-                />
-              </label>
-            </div>
-            <div className="grid grid-cols-3 gap-1.5 pt-2 border-t border-[#24272E]">
-              <button onClick={() => addVideoTrack()} className="py-1.5 rounded bg-violet-500/15 hover:bg-violet-500/25 text-violet-200 text-[10px]">
-                +视频轨
-              </button>
-              <button onClick={() => addAudioTrack()} className="py-1.5 rounded bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 text-[10px]">
-                +音频轨
-              </button>
-              <button onClick={() => addAdjustmentClip()} className="py-1.5 rounded bg-yellow-500/15 hover:bg-yellow-500/25 text-yellow-200 text-[10px]">
-                +调节层
-              </button>
-            </div>
+              <div className="inspector-form-row"><span>色彩空间</span><span>Rec.709 / 10-bit Log</span></div>
+            </InspectorSection>
           </div>
         ) : null}
 
-        {/* === TAB 1: AUDIO (SEPARATION + SVIP DENOISE & VOICE ENHANCE) === */}
         {inspectorTab === 'audio' && clip && asset && (
-          <div className="space-y-4">
-            <div className="bg-[#1C1E24] rounded-lg p-2.5 border border-[#2A2D35]">
-              <div className="flex items-center justify-between mb-1">
-                <span className="text-xs font-semibold text-zinc-100 truncate pr-2">{asset.name}</span>
-                <span className="text-[10px] font-mono text-zinc-400 shrink-0">{clipDuration(clip).toFixed(1)}s</span>
-              </div>
-              {asset.separation_status === 'done' ? (
-                <div className="text-[11px] text-cyan-400 flex items-center gap-1">
-                  <AudioWaveform className="w-3.5 h-3.5" />
-                  <span>人声/背景已分离，可实时自由混音与切换</span>
-                </div>
-              ) : (
-                <div className="mt-1.5 space-y-1.5">
-                  <div className="text-[11px] text-amber-300">此素材尚未分离人声与背景音</div>
-                  <button
-                    onClick={triggerSingleSeparation}
-                    className="w-full py-1.5 rounded bg-[#00D4DA] hover:bg-[#22E5EA] text-[#090B0E] font-semibold text-xs transition"
-                  >
-                    立即分离此素材人声 / 背景音
-                  </button>
-                </div>
-              )}
+          asset.media_type === 'image' || asset.has_audio === false ? (
+            <div className="inspector-empty flex-col">
+              <AudioWaveform size={22} />
+              <span>当前素材没有音轨</span>
+              <button onClick={() => setInspectorTab('video')}>编辑画面</button>
             </div>
-
-            {/* 4-Mode Audio Retention Selector */}
-            <div className="space-y-1.5">
-              <div className="text-[11px] text-zinc-400 font-medium">当前片段音轨保留模式</div>
-              <div className="grid grid-cols-2 gap-1.5">
-                {(
-                  [
-                    { id: 'original', label: '保留原声', cls: 'border-zinc-400 text-zinc-100 bg-zinc-700/40' },
-                    { id: 'vocals_only', label: '仅保留人声', cls: 'border-cyan-400 text-cyan-200 bg-cyan-500/20' },
-                    { id: 'background_only', label: '仅保留背景', cls: 'border-amber-400 text-amber-200 bg-amber-500/20' },
-                    { id: 'custom', label: '自定义混音', cls: 'border-violet-400 text-violet-200 bg-violet-500/20' },
-                  ] as Array<{ id: AudioMode; label: string; cls: string }>
-                ).map((m) => (
-                  <button
-                    key={m.id}
-                    onClick={() => updateClipAudio(clip.id, { mode: m.id })}
-                    className={`py-2 rounded-md border text-xs font-medium transition ${
-                      clip.audio.mode === m.id
-                        ? m.cls
-                        : 'bg-[#1C1E24] border-[#2A2D35] text-zinc-400 hover:text-zinc-200'
-                    }`}
-                  >
-                    {m.label}
-                  </button>
+          ) : (
+            <div className="inspector-audio">
+              <InspectorSection title="音量与混音" expanded action={
+                asset.separation_status === 'done'
+                  ? <span className="inspector-status"><AudioWaveform size={14} />已分离</span>
+                  : <button
+                      className="inspector-tool"
+                      onClick={triggerSingleSeparation}
+                      disabled={asset.separation_status === 'running'}
+                      title="在本机分离人声和背景音"
+                    >
+                      <AudioWaveform size={14} />
+                      {asset.separation_status === 'running' ? '分离中…' : asset.separation_status === 'error' ? '重试分离' : '分离人声'}
+                    </button>
+              }>
+                <div className="inspector-choice" role="group" aria-label="音轨保留模式">
+                  {AUDIO_MODES.map(m => (
+                    <button
+                      key={m.id}
+                      aria-pressed={clip.audio.mode === m.id}
+                      onClick={() => updateClipAudio(clip.id, { mode: m.id })}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+                {asset.separation_status !== 'done' && clip.audio.mode !== 'original' && (
+                  <p className="inspector-note">先分离人声，才能单独调节人声与背景音。</p>
+                )}
+                <AudioSlider
+                  label={asset.separation_status === 'done' ? '人声音量' : '片段音量'}
+                  value={clip.audio.vocals_volume} max={2} step={0.05}
+                  onBegin={pushUndoSnapshot}
+                  onChange={(vocals_volume, drag) => updateClipAudio(clip.id, {
+                    ...(asset.separation_status === 'done' ? { mode: 'custom' } : {}),
+                    vocals_volume,
+                  }, drag)}
+                />
+                {asset.separation_status === 'done' && (
+                  <AudioSlider
+                    label="背景音量"
+                    value={clip.audio.background_volume} max={2} step={0.05}
+                    onBegin={pushUndoSnapshot}
+                    onChange={(background_volume, drag) => updateClipAudio(clip.id, { mode: 'custom', background_volume }, drag)}
+                  />
+                )}
+                {(['fade_in', 'fade_out'] as const).map(key => (
+                  <AudioSlider
+                    key={key} label={key === 'fade_in' ? '淡入' : '淡出'}
+                    value={clip.audio[key]} max={3} step={0.1} seconds
+                    onBegin={pushUndoSnapshot}
+                    onChange={(value, drag) => updateClipAudio(clip.id, { [key]: value }, drag)}
+                  />
                 ))}
-              </div>
-            </div>
+              </InspectorSection>
 
-            {/* Local Audio Denoise & Voice Enhancement with Real-Time A/B Bypass */}
-            <div className="bg-[#1A1C23] border border-amber-500/30 rounded-lg p-2.5 space-y-2.5">
-              <div className="flex items-center justify-between gap-1">
-                <span className="text-xs font-semibold text-amber-300 flex items-center gap-1">
-                  <Sparkles className="w-3.5 h-3.5" />
-                  本地降噪 & 人声增强
-                </span>
+              <InspectorSection title="降噪与增强" expanded action={
                 <button
+                  className="inspector-tool"
                   onClick={() => setAudioAbBypass(!audioAbBypass)}
-                  className={`px-1.5 py-0.5 rounded text-[10px] border flex items-center gap-1 transition ${
-                    audioAbBypass
-                      ? 'bg-amber-500/25 border-amber-400 text-amber-200 font-semibold'
-                      : 'bg-[#121318] border-[#2E323E] text-zinc-300 hover:text-white'
-                  }`}
-                  title="实时切换听原始声音 vs 降噪增强后效果"
+                  aria-pressed={audioAbBypass}
+                  title="切换原始音频与增强效果，仅影响试听"
                 >
-                  <Headphones className="w-3 h-3" />
-                  <span>{audioAbBypass ? 'A/B: 原声' : 'A/B: 效果'}</span>
+                  <Headphones size={14} />
+                  {audioAbBypass ? '原声试听' : '效果试听'}
                 </button>
-              </div>
-
-              <label className="flex items-center justify-between text-xs text-zinc-200 cursor-pointer">
-                <span>85Hz 切风噪 + FFT 自适应底噪减轻</span>
-                <input
-                  type="checkbox"
-                  checked={Boolean(clip.audio.denoise_enabled)}
-                  onChange={(e) => updateClipAudio(clip.id, { denoise_enabled: e.target.checked })}
-                  className="accent-[#00D4DA]"
-                />
-              </label>
-
-              {clip.audio.denoise_enabled && (
-                <div>
-                  <div className="flex justify-between text-[10px] text-zinc-400 mb-0.5">
-                    <span>降噪强度（建议 40%~70% 保持自然）</span>
-                    <span className="font-mono text-zinc-200">{Math.round((clip.audio.denoise_strength ?? 0.6) * 100)}%</span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0.1}
-                    max={1}
-                    step={0.05}
-                    value={clip.audio.denoise_strength ?? 0.6}
-                    onChange={(e) => updateClipAudio(clip.id, { denoise_strength: parseFloat(e.target.value) })}
-                    className="w-full"
+              }>
+                <label className="inspector-toggle" title="滤除低频风噪，自适应减轻底噪">
+                  <span>降低风噪和底噪</span>
+                  <input type="checkbox" checked={Boolean(clip.audio.denoise_enabled)}
+                    onChange={e => updateClipAudio(clip.id, { denoise_enabled: e.target.checked })} />
+                </label>
+                {clip.audio.denoise_enabled && (
+                  <AudioSlider
+                    label="降噪强度"
+                    value={clip.audio.denoise_strength ?? 0.6} min={0.1} max={1} step={0.05}
+                    onBegin={pushUndoSnapshot}
+                    onChange={(denoise_strength, drag) => updateClipAudio(clip.id, { denoise_strength }, drag)}
                   />
+                )}
+                <label className="inspector-toggle" title="通过均衡和动态压缩让人声更清晰">
+                  <span>人声增强</span>
+                  <input type="checkbox" checked={Boolean(clip.audio.voice_enhance)}
+                    onChange={e => updateClipAudio(clip.id, { voice_enhance: e.target.checked })} />
+                </label>
+                <AudioSlider
+                  label="齿音抑制" value={clip.audio.deess_strength ?? 0} max={1} step={0.01}
+                  onBegin={pushUndoSnapshot}
+                  onChange={(deess_strength, drag) => updateClipAudio(clip.id, { deess_strength }, drag)}
+                />
+                <AudioSlider
+                  label="音高（半音）" value={clip.audio.pitch_semitones ?? 0} min={-12} max={12} step={1} semitones
+                  onBegin={pushUndoSnapshot}
+                  onChange={(pitch_semitones, drag) => updateClipAudio(clip.id, { pitch_semitones }, drag)}
+                />
+                <p className="inspector-note">音高与变声可叠加。到左侧「人声」生成同响度试听。</p>
+                <label className="inspector-toggle" title="自动清理口播时，保留此片段的环境声和空镜">
+                  <span>保护环境声与空镜</span>
+                  <input type="checkbox" checked={Boolean(clip.ambient_protected || asset.ambient_protected)}
+                    onChange={() => toggleClipAmbientProtected(clip.id)} />
+                </label>
+              </InspectorSection>
+
+              <InspectorSection title="变声与音效" action={
+                <span className="inspector-note">{VOICE_FX_CATALOG.find(x => x.id === clip.audio.voice_fx)?.label || '原声'}</span>
+              }>
+                <div className="inspector-effects">
+                  {VOICE_FX_CATALOG.map(fx => (
+                    <button
+                      key={fx.id}
+                      title={fx.desc}
+                      aria-pressed={(clip.audio.voice_fx || 'none') === fx.id}
+                      onClick={() => updateClipAudio(clip.id, { voice_fx: fx.id })}
+                    >
+                      {fx.label}
+                    </button>
+                  ))}
                 </div>
-              )}
-
-              <label className="flex items-center justify-between text-xs text-zinc-200 cursor-pointer pt-1 border-t border-[#262932]">
-                <span>人声清晰度增强（EQ + 动态压缩）</span>
-                <input
-                  type="checkbox"
-                  checked={Boolean(clip.audio.voice_enhance)}
-                  onChange={(e) => updateClipAudio(clip.id, { voice_enhance: e.target.checked })}
-                  className="accent-[#00D4DA]"
-                />
-              </label>
-
-              <label className="flex items-center justify-between text-[11px] text-emerald-300 cursor-pointer pt-1 border-t border-[#262932]">
-                <span className="flex items-center gap-1">
-                  <Shield className="w-3 h-3" />
-                  保护环境声/空镜（防口播自动清理误删）
-                </span>
-                <input
-                  type="checkbox"
-                  checked={Boolean(clip.ambient_protected || asset.ambient_protected)}
-                  onChange={() => toggleClipAmbientProtected(clip.id)}
-                  className="accent-emerald-400"
-                />
-              </label>
-            </div>
-
-            {/* Dual Sliders */}
-            <div className="space-y-3 pt-2 border-t border-[#24272E]">
-              <div>
-                <div className="flex justify-between text-[11px] mb-1">
-                  <span className="text-cyan-300 font-medium">A1 人声音量</span>
-                  <span className="font-mono text-zinc-200">{Math.round(clip.audio.vocals_volume * 100)}%</span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={2}
-                  step={0.05}
-                  value={clip.audio.vocals_volume}
-                  onMouseDown={pushUndoSnapshot}
-                  onChange={(e) => updateClipAudio(clip.id, { mode: 'custom', vocals_volume: parseFloat(e.target.value) }, true)}
-                  className="w-full"
-                />
-              </div>
-
-              <div>
-                <div className="flex justify-between text-[11px] mb-1">
-                  <span className="text-amber-300 font-medium">A2 背景 / 环境音音量</span>
-                  <span className="font-mono text-zinc-200">{Math.round(clip.audio.background_volume * 100)}%</span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={2}
-                  step={0.05}
-                  value={clip.audio.background_volume}
-                  onMouseDown={pushUndoSnapshot}
-                  onChange={(e) => updateClipAudio(clip.id, { mode: 'custom', background_volume: parseFloat(e.target.value) }, true)}
-                  className="w-full"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <div className="flex justify-between text-[10px] text-zinc-400 mb-1">
-                    <span>淡入</span>
-                    <span className="font-mono">{clip.audio.fade_in.toFixed(1)}s</span>
+                {clip.audio.voice_fx && clip.audio.voice_fx !== 'none' && (
+                  <div className="flex flex-wrap items-center justify-between gap-1">
+                    <span className="inspector-note">{VOICE_FX_CATALOG.find(x => x.id === clip.audio.voice_fx)?.desc}</span>
+                    <button onClick={() => updateClipAudio(clip.id, { voice_fx: 'none' })}>关闭变声预设</button>
                   </div>
-                  <input type="range" min={0} max={3} step={0.1} value={clip.audio.fade_in} onChange={(e) => updateClipAudio(clip.id, { fade_in: parseFloat(e.target.value) })} className="w-full" />
-                </div>
-                <div>
-                  <div className="flex justify-between text-[10px] text-zinc-400 mb-1">
-                    <span>淡出</span>
-                    <span className="font-mono">{clip.audio.fade_out.toFixed(1)}s</span>
-                  </div>
-                  <input type="range" min={0} max={3} step={0.1} value={clip.audio.fade_out} onChange={(e) => updateClipAudio(clip.id, { fade_out: parseFloat(e.target.value) })} className="w-full" />
-                </div>
-              </div>
+                )}
+              </InspectorSection>
 
-              {/* J-Cut / L-Cut Audio Lead-In & Trail-Out */}
-              <div className="grid grid-cols-2 gap-2 pt-1 border-t border-[#23262F]">
-                <div>
-                  <div className="flex justify-between text-[10px] text-cyan-300/90 mb-0.5" title="J-Cut：本片段声音提前进入上一镜头末尾">
-                    <span>提前入声 (J-Cut)</span>
-                    <span className="font-mono">{(clip.audio.audio_lead_in ?? 0).toFixed(1)}s</span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={3}
-                    step={0.1}
-                    value={clip.audio.audio_lead_in ?? 0}
-                    onChange={(e) => updateClipAudio(clip.id, { audio_lead_in: parseFloat(e.target.value) })}
-                    className="w-full"
+              <InspectorSection title="声音衔接与响度">
+                {(['audio_lead_in', 'audio_trail_out'] as const).map(key => (
+                  <AudioSlider
+                    key={key} label={key === 'audio_lead_in' ? '提前入声' : '延后出声'}
+                    value={clip.audio[key] ?? 0} max={3} step={0.1} seconds
+                    onBegin={pushUndoSnapshot}
+                    onChange={(value, drag) => updateClipAudio(clip.id, { [key]: value }, drag)}
                   />
-                </div>
-                <div>
-                  <div className="flex justify-between text-[10px] text-amber-300/90 mb-0.5" title="L-Cut：本片段声音延续到下一镜头开头">
-                    <span>延后出声 (L-Cut)</span>
-                    <span className="font-mono">{(clip.audio.audio_trail_out ?? 0).toFixed(1)}s</span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={3}
-                    step={0.1}
-                    value={clip.audio.audio_trail_out ?? 0}
-                    onChange={(e) => updateClipAudio(clip.id, { audio_trail_out: parseFloat(e.target.value) })}
-                    className="w-full"
-                  />
-                </div>
-              </div>
-            </div>
+                ))}
+                <label className="inspector-toggle">
+                  <span>加速时自动静音</span>
+                  <input type="checkbox" checked={clip.audio.mute_on_speedup}
+                    onChange={e => updateClipAudio(clip.id, { mute_on_speedup: e.target.checked })} />
+                </label>
+                <label className="inspector-toggle">
+                  <span>全片响度统一至 -14 LUFS</span>
+                  <input type="checkbox" checked={project.normalize_loudness} onChange={e => setNormalizeLoudness(e.target.checked)} />
+                </label>
+              </InspectorSection>
 
-            <div className="space-y-2 pt-2 border-t border-[#24272E] text-xs">
-              <label className="flex items-center justify-between text-zinc-300 cursor-pointer">
-                <span>快进倍速时自动静音</span>
-                <input type="checkbox" checked={clip.audio.mute_on_speedup} onChange={(e) => updateClipAudio(clip.id, { mute_on_speedup: e.target.checked })} className="accent-[#00D4DA]" />
-              </label>
-              <label className="flex items-center justify-between text-zinc-300 cursor-pointer">
-                <span>全片响度统一 (-14 LUFS)</span>
-                <input type="checkbox" checked={project.normalize_loudness} onChange={(e) => setNormalizeLoudness(e.target.checked)} className="accent-[#00D4DA]" />
-              </label>
+              <button className="inspector-sync" onClick={() => applyAudioModeToAll(clip.audio)}>
+                <Copy size={14} />将音频设置应用到全部片段
+              </button>
             </div>
-
-            <button
-              onClick={() => applyAudioModeToAll(clip.audio)}
-              className="w-full py-1.5 rounded-md bg-[#22252D] hover:bg-[#2B303A] border border-[#323744] text-xs text-zinc-200 flex items-center justify-center gap-1.5 transition"
-            >
-              <Copy className="w-3.5 h-3.5 text-[#00D4DA]" />
-              <span>将此音频策略同步到全部片段</span>
-            </button>
-          </div>
+          )
         )}
 
         {/* === TAB 2: SVIP PRO COLOR (SCOPES + LUT + 3-WAY WHEELS + FILTERS + HSL + TONE CURVE) === */}
         {inspectorTab === 'color' && clip && asset && (
-          <div className="space-y-3.5">
+          <div className="inspector-color">
             {/* Live RGB Histogram & Luma Scope */}
             <ColorScopesCanvas />
 
             {/* 3D LUT & HDR Tone Mapping */}
-            <div className="bg-[#1C1E24] rounded-lg p-2.5 border border-[#2A2D35] space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-zinc-100">3D LUT 与 HDR 色彩管理</span>
-                <label className="flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer">
-                  <input type="checkbox" checked={clip.color.lut_enabled} onChange={(e) => updateClipColor(clip.id, { lut_enabled: e.target.checked })} className="accent-[#00D4DA]" />
-                  <span>启用</span>
-                </label>
-              </div>
+            <InspectorSection title="LUT 与 HDR" expanded action={
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <span>启用 LUT</span>
+                <input type="checkbox" checked={clip.color.lut_enabled} onChange={e => updateClipColor(clip.id, { lut_enabled: e.target.checked })} />
+              </label>
+            }>
               <select
                 value={clip.color.lut_id || ''}
                 onChange={(e) => updateClipColor(clip.id, { lut_id: e.target.value || null, lut_enabled: Boolean(e.target.value) })}
-                className="w-full bg-[#121316] border border-[#2E323C] rounded px-2 py-1.5 text-xs text-zinc-100 outline-none focus:border-[#00D4DA]"
+                className="w-full bg-[#121316] border border-[#2E323C] rounded px-2 py-1.5 text-xs text-zinc-100 outline-none focus:border-[#5ce5cb]"
               >
-                <option value="">无 LUT（保持原始灰片）</option>
+                <option value="">原片</option>
                 {luts.map((l) => (
                   <option key={l.id} value={l.id}>{l.name}</option>
                 ))}
@@ -1467,7 +1498,7 @@ export const InspectorPanel: React.FC = () => {
               <div>
                 <div className="flex justify-between text-[11px] text-zinc-400 mb-0.5">
                   <span>LUT 强度</span>
-                  <span className="font-mono text-[#00D4DA]">{Math.round(clip.color.lut_intensity * 100)}%</span>
+                  <span className="font-mono text-[#5ce5cb]">{Math.round(clip.color.lut_intensity * 100)}%</span>
                 </div>
                 <input
                   type="range"
@@ -1481,39 +1512,34 @@ export const InspectorPanel: React.FC = () => {
                 />
               </div>
               <div className="pt-1 border-t border-[#262932]">
-                <label className="block text-[10px] text-zinc-400 mb-0.5">HDR 色调映射（HLG / PQ 手机素材转 Rec.709）</label>
+                <label className="block mb-1 text-zinc-400">HDR 色调映射</label>
                 <select
                   value={clip.color.hdr_tone_map || 'none'}
                   onChange={(e) => updateClipColor(clip.id, { hdr_tone_map: e.target.value as HdrToneMapMode })}
-                  className="w-full bg-[#121316] border border-[#2E323C] rounded px-2 py-1 text-[11px] text-zinc-100 outline-none focus:border-[#00D4DA]"
+                  className="w-full bg-[#121316] border border-[#2E323C] rounded px-2 py-1 text-[11px] text-zinc-100 outline-none focus:border-[#5ce5cb]"
                 >
                   <option value="none">关闭（标准 SDR / Rec.709）</option>
                   <option value="hlg_to_709">HLG → Rec.709（iPhone / 相机 HLG HDR）</option>
                   <option value="pq_to_709">PQ (ST.2084 / HDR10) → Rec.709</option>
                 </select>
               </div>
-            </div>
+            </InspectorSection>
 
+            <VisualRestorePanel key={clip.id + asset.id} projectId={project.id} clip={clip} asset={asset} />
             {/* Honest Video Denoise + Edge Sharpen (Not AI Super-Resolution) */}
-            <div className="bg-[#1A1C23] border border-amber-500/30 rounded-lg p-2.5 space-y-2">
+            <InspectorSection title="导出去噪与锐化">
               <label className="flex items-center justify-between cursor-pointer">
-                <div>
-                  <div className="text-xs font-semibold text-amber-300 flex items-center gap-1">
-                    <Wand2 className="w-3.5 h-3.5" />
-                    画面去噪与边缘锐化（常规滤镜）
-                  </div>
-                  <div className="text-[10px] text-zinc-400">hqdn3d 时空去噪 + unsharp 边缘锐化（非 AI 超分）</div>
-                </div>
+                <span title="时空去噪与边缘锐化">降噪并锐化边缘</span>
                 <input
                   type="checkbox"
                   checked={Boolean(clip.color.enhance_quality)}
                   onChange={(e) => updateClipColor(clip.id, { enhance_quality: e.target.checked })}
-                  className="accent-[#00D4DA]"
+                  className="accent-[#5ce5cb]"
                 />
               </label>
               <div>
                 <div className="flex justify-between text-[10px] text-zinc-400 mb-0.5">
-                  <span>夜景/室内独立画面降噪 (导出 hqdn3d)</span>
+                  <span>夜景与室内降噪</span>
                   <span className="font-mono text-zinc-200">{Math.round((clip.color.video_denoise ?? 0) * 100)}%</span>
                 </div>
                 <input
@@ -1526,22 +1552,15 @@ export const InspectorPanel: React.FC = () => {
                   className="w-full"
                 />
               </div>
-            </div>
+            </InspectorSection>
 
             {/* Skin-Region Constrained Portrait Beauty (WebGL + Masked FFmpeg Export) */}
-            <div className="bg-[#1A1C23] border border-pink-500/30 rounded-lg p-2.5 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-pink-300 flex items-center gap-1">
-                  <Sparkles className="w-3.5 h-3.5" />
-                  轻度人像肤色修饰
-                </span>
-                <span className="text-[10px] text-cyan-400">仅肤色区 · 护背景</span>
-              </div>
+            <InspectorSection title="人像肤色修饰">
               <div className="grid grid-cols-4 gap-1">
                 {[
                   { label: '关闭', s: 0, w: 0, r: 0 },
                   { label: '自然素颜', s: 0.35, w: 0.18, r: 0.12 },
-                  { label: '清透Vlog', s: 0.58, w: 0.32, r: 0.22 },
+                  { label: '清透', s: 0.58, w: 0.32, r: 0.22 },
                   { label: '精致上镜', s: 0.8, w: 0.45, r: 0.32 },
                 ].map((bp) => {
                   const isAct =
@@ -1559,7 +1578,7 @@ export const InspectorPanel: React.FC = () => {
                       }
                       className={`py-1 rounded text-[10px] border transition ${
                         isAct
-                          ? 'border-pink-400 bg-pink-500/20 text-pink-200'
+                          ? 'inspector-picked'
                           : 'border-[#2A2D35] bg-[#121316] text-zinc-300 hover:border-zinc-500'
                       }`}
                     >
@@ -1577,7 +1596,7 @@ export const InspectorPanel: React.FC = () => {
                   <div key={item.key}>
                     <div className="flex justify-between text-[10px] text-zinc-400">
                       <span>{item.label}</span>
-                      <span className="font-mono text-pink-200">{Math.round(item.val * 100)}</span>
+                      <span className="font-mono text-zinc-200">{Math.round(item.val * 100)}</span>
                     </div>
                     <input
                       type="range"
@@ -1585,17 +1604,115 @@ export const InspectorPanel: React.FC = () => {
                       max={1}
                       step={0.02}
                       value={item.val}
-                      onChange={(e) => updateClipColor(clip.id, { [item.key]: parseFloat(e.target.value) })}
+                      onMouseDown={pushUndoSnapshot}
+                      onChange={(e) => updateClipColor(clip.id, { [item.key]: parseFloat(e.target.value) }, true)}
                       className="w-full"
                     />
                   </div>
                 ))}
               </div>
-            </div>
+            </InspectorSection>
+
+            {/* SVIP Wave-4: Smart Portrait Relighting (智能人像补光 — WebGL + 10-bit Baked LUT 1:1) */}
+            <InspectorSection title="人像补光">
+              <div className="grid grid-cols-3 gap-1">
+                {(
+                  [
+                    { id: 'portrait', label: '人像肤色' },
+                    { id: 'backlight', label: '逆光补偿' },
+                    { id: 'studio', label: '影棚主光' },
+                  ] as Array<{ id: RelightMode; label: string }>
+                ).map((rm) => {
+                  const act = (clip.color.relight_mode || 'portrait') === rm.id
+                  return (
+                    <button
+                      key={rm.id}
+                      onClick={() =>
+                        updateClipColor(clip.id, {
+                          relight_mode: rm.id,
+                          relight_intensity: (clip.color.relight_intensity ?? 0) > 0.01 ? clip.color.relight_intensity : 0.45,
+                        })
+                      }
+                      className={`py-1 rounded text-[10px] border transition ${
+                        act
+                          ? 'inspector-picked'
+                          : 'border-[#2A2D35] bg-[#121316] text-zinc-300 hover:border-zinc-500'
+                      }`}
+                    >
+                      {rm.label}
+                    </button>
+                  )
+                })}
+              </div>
+              <div className="grid grid-cols-4 gap-1">
+                {[
+                  { label: '关闭', i: 0, w: 0.15, m: 'portrait' as RelightMode },
+                  { label: '柔光补脸', i: 0.42, w: 0.15, m: 'portrait' as RelightMode },
+                  { label: '逆光强补', i: 0.65, w: 0.08, m: 'backlight' as RelightMode },
+                  { label: '暖阳金光', i: 0.52, w: 0.72, m: 'studio' as RelightMode },
+                ].map((rp) => {
+                  const isAct =
+                    Math.abs((clip.color.relight_intensity ?? 0) - rp.i) < 0.04 &&
+                    (rp.i === 0 || (clip.color.relight_mode || 'portrait') === rp.m)
+                  return (
+                    <button
+                      key={rp.label}
+                      onClick={() =>
+                        updateClipColor(clip.id, {
+                          relight_intensity: rp.i,
+                          relight_warmth: rp.w,
+                          relight_mode: rp.m,
+                        })
+                      }
+                      className={`py-1 rounded text-[10px] border transition ${
+                        isAct
+                          ? 'inspector-picked'
+                          : 'border-[#2A2D35] bg-[#121316] text-zinc-300 hover:border-zinc-500'
+                      }`}
+                    >
+                      {rp.label}
+                    </button>
+                  )
+                })}
+              </div>
+              <div className="space-y-1.5">
+                <div>
+                  <div className="flex justify-between text-[10px] text-zinc-400">
+                    <span>补光强度</span>
+                    <span className="font-mono text-zinc-200">{Math.round((clip.color.relight_intensity ?? 0) * 100)}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.02}
+                    value={clip.color.relight_intensity ?? 0}
+                    onMouseDown={pushUndoSnapshot}
+                    onChange={(e) => updateClipColor(clip.id, { relight_intensity: parseFloat(e.target.value) }, true)}
+                    className="w-full"
+                  />
+                </div>
+                <div>
+                  <div className="flex justify-between text-[10px] text-zinc-400">
+                    <span>光线色温（冷白 ↔ 暖阳）</span>
+                    <span className="font-mono text-zinc-200">{Math.round((clip.color.relight_warmth ?? 0.15) * 100)}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-1}
+                    max={1}
+                    step={0.04}
+                    value={clip.color.relight_warmth ?? 0.15}
+                    onMouseDown={pushUndoSnapshot}
+                    onChange={(e) => updateClipColor(clip.id, { relight_warmth: parseFloat(e.target.value) }, true)}
+                    className="w-full"
+                  />
+                </div>
+              </div>
+            </InspectorSection>
 
             {/* SVIP Master Filter Presets */}
-            <div className="space-y-1.5">
-              <div className="text-xs font-semibold text-zinc-200">电影级风格滤镜预设</div>
+            <InspectorSection title="滤镜预设">
               <div className="grid grid-cols-4 gap-1">
                 {FILTER_PRESETS.map((fp) => {
                   const active = (clip.color.filter_preset || 'none') === fp.id
@@ -1604,7 +1721,7 @@ export const InspectorPanel: React.FC = () => {
                       key={fp.id}
                       onClick={() => updateClipColor(clip.id, { filter_preset: fp.id })}
                       className={`p-1 rounded border text-center transition ${
-                        active ? 'border-[#00D4DA] bg-[#00D4DA]/15' : 'border-[#2A2D35] bg-[#1C1E24] hover:border-zinc-500'
+                        active ? 'inspector-picked' : 'border-[#2A2D35] bg-[#1C1E24] hover:border-zinc-500'
                       }`}
                     >
                       <div className={`h-4 rounded-sm bg-gradient-to-r ${fp.swatch} mb-1`} />
@@ -1613,12 +1730,10 @@ export const InspectorPanel: React.FC = () => {
                   )
                 })}
               </div>
-            </div>
+            </InspectorSection>
 
             {/* Pro Tone & Detail Sliders */}
-            <div className="space-y-2 pt-2 border-t border-[#24272E]">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-zinc-200">专业调色参数</span>
+            <InspectorSection title="基础调色" expanded action={
                 <button
                   onClick={() => {
                     const idCurve = [
@@ -1661,6 +1776,9 @@ export const InspectorPanel: React.FC = () => {
                       beauty_smooth: 0,
                       beauty_whiten: 0,
                       beauty_rosy: 0,
+                      relight_intensity: 0,
+                      relight_warmth: 0.15,
+                      relight_mode: 'portrait',
                     })
                   }}
                   className="text-[11px] text-zinc-400 hover:text-zinc-100 flex items-center gap-1"
@@ -1668,7 +1786,7 @@ export const InspectorPanel: React.FC = () => {
                   <RotateCcw className="w-3 h-3" />
                   <span>全部重置</span>
                 </button>
-              </div>
+            }>
 
               {[
                 { key: 'brightness', label: '亮度', min: -0.4, max: 0.4, step: 0.01, val: clip.color.brightness, fmt: (v: number) => `${Math.round(v * 100)}` },
@@ -1698,7 +1816,7 @@ export const InspectorPanel: React.FC = () => {
                   />
                 </div>
               ))}
-            </div>
+            </InspectorSection>
 
             {/* Interactive Master + R/G/B Tone Curves (WebGL + 10-bit 3D LUT Export Synced) */}
             <ToneCurveEditor
@@ -1712,18 +1830,14 @@ export const InspectorPanel: React.FC = () => {
             />
 
             {/* SVIP 6-Channel HSL Selective Color Grading */}
-            <div className="bg-[#1A1C22] border border-[#2B2F3A] rounded-lg p-2.5 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-zinc-100">HSL 分色独立调色</span>
-                <span className="text-[10px] text-cyan-400">WebGL + 导出同步</span>
-              </div>
+            <InspectorSection title="HSL 分色">
               <div className="flex items-center justify-between gap-1">
                 {HSL_COLORS.map((hc) => (
                   <button
                     key={hc.id}
                     onClick={() => setActiveHslColor(hc.id)}
                     className={`flex-1 py-1 rounded flex flex-col items-center gap-0.5 border transition ${
-                      activeHslColor === hc.id ? 'border-[#00D4DA] bg-[#252A36]' : 'border-transparent hover:bg-[#22252D]'
+                      activeHslColor === hc.id ? 'inspector-picked' : 'border-transparent hover:bg-[#22252D]'
                     }`}
                   >
                     <span className={`w-3.5 h-3.5 rounded-full ${hc.dot} ring-1 ring-white/25`} />
@@ -1757,7 +1871,7 @@ export const InspectorPanel: React.FC = () => {
                   </div>
                 ))}
               </div>
-            </div>
+            </InspectorSection>
 
             {/* 3-Way Film Color Wheels (Lift / Gamma / Gain + Y) */}
             <ThreeWayColorWheels
@@ -1767,8 +1881,7 @@ export const InspectorPanel: React.FC = () => {
             />
 
             {/* Shot Color Matching + Reusable Personal Color Presets */}
-            <div className="bg-[#1A1C22] border border-[#2B2F3A] rounded-lg p-2.5 space-y-2">
-              <div className="text-xs font-semibold text-zinc-100">镜头色彩匹配（对齐不同机位/光线）</div>
+            <InspectorSection title="镜头匹配与调色预设">
               <div className="flex items-center gap-1.5">
                 <select
                   value={refClipId}
@@ -1790,7 +1903,7 @@ export const InspectorPanel: React.FC = () => {
                 <button
                   onClick={triggerColorMatch}
                   disabled={matchingColor || !refClipId}
-                  className="px-2.5 py-1 rounded bg-[#00D4DA]/20 hover:bg-[#00D4DA]/30 disabled:opacity-40 border border-[#00D4DA]/45 text-[#00D4DA] text-[11px] font-medium shrink-0"
+                  className="px-2.5 py-1 rounded bg-[#23272f] hover:bg-[#303641] disabled:opacity-40 border border-transparent text-[#5ce5cb] text-[11px] font-medium shrink-0"
                 >
                   {matchingColor ? '匹配中...' : '匹配色彩'}
                 </button>
@@ -1803,13 +1916,13 @@ export const InspectorPanel: React.FC = () => {
                     value={newColorPresetName}
                     onChange={(e) => setNewColorPresetName(e.target.value)}
                     placeholder="保存当前调色组合为个人预设..."
-                    className="flex-1 bg-[#121316] border border-[#2E323C] rounded px-2 py-1 text-[10px] text-zinc-200 outline-none focus:border-[#00D4DA]"
+                    className="flex-1 bg-[#121316] border border-[#2E323C] rounded px-2 py-1 text-[10px] text-zinc-200 outline-none focus:border-[#5ce5cb]"
                   />
                   <button
                     onClick={handleSaveColorPreset}
                     className="px-2 py-1 rounded bg-[#232734] hover:bg-[#2E3446] text-zinc-200 text-[10px] flex items-center gap-0.5 shrink-0"
                   >
-                    <Bookmark className="w-3 h-3 text-[#00D4DA]" />
+                    <Bookmark className="w-3 h-3 text-[#5ce5cb]" />
                     <span>保存</span>
                   </button>
                 </div>
@@ -1840,11 +1953,11 @@ export const InspectorPanel: React.FC = () => {
                   </div>
                 )}
               </div>
-            </div>
+            </InspectorSection>
 
             <button
               onClick={() => applyColorToSameDevice(clip.id)}
-              className="w-full py-1.5 rounded-md bg-[#00D4DA]/15 hover:bg-[#00D4DA]/25 border border-[#00D4DA]/40 text-xs text-[#00D4DA] font-medium flex items-center justify-center gap-1.5 transition"
+              className="w-full py-1.5 rounded-md bg-[#23272f] hover:bg-[#303641] border border-transparent text-xs text-[#5ce5cb] font-medium flex items-center justify-center gap-1.5 transition"
             >
               <Copy className="w-3.5 h-3.5" />
               <span>应用到全部同设备片段</span>
@@ -1854,7 +1967,7 @@ export const InspectorPanel: React.FC = () => {
 
         {/* === TAB 3: VIDEO (PHOTO STUDIO + KEYFRAMES + SPEED/OPTICAL FLOW + STABILIZE + MASK + CHROMA KEY) === */}
         {inspectorTab === 'video' && clip && (
-          <div className="space-y-3.5">
+          <div className="inspector-video">
             {/* Dedicated Photo Editing & Crop Studio Card when an Image Clip is Selected */}
             {asset?.media_type === 'image' && (() => {
               const curDur = Math.round(clipDuration(clip) * 10) / 10
@@ -1885,11 +1998,11 @@ export const InspectorPanel: React.FC = () => {
                 }
               }
               return (
-                <div className="bg-gradient-to-br from-[#00D4DA]/12 via-[#1A1D26] to-[#1A1C23] border border-[#00D4DA]/45 rounded-lg p-2.5 space-y-2.5">
+                <div className="inspector-block space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-[#00D4DA] flex items-center gap-1">
+                    <span className="text-xs font-semibold text-zinc-100 flex items-center gap-1">
                       <ImageIcon className="w-3.5 h-3.5" />
-                      图片编辑与构图工作台
+                      图片构图
                     </span>
                     <span className="text-[10px] font-mono text-zinc-300 bg-black/40 px-1.5 py-0.5 rounded">
                       {asset.width}×{asset.height}
@@ -1898,15 +2011,15 @@ export const InspectorPanel: React.FC = () => {
 
                   <button
                     onClick={() => openCropModal(clip.id)}
-                    className="w-full py-2 rounded-md bg-[#00D4DA] hover:bg-[#22E5EA] text-[#090B0E] text-xs font-bold flex items-center justify-center gap-1.5 shadow transition"
+                    className="w-full py-2 rounded-md inspector-primary text-xs font-bold flex items-center justify-center gap-1.5 shadow transition"
                   >
                     <Crop className="w-3.5 h-3.5" />
-                    <span>打开可视化裁剪框（4:3→16:9 / 拖动构图）</span>
+                    <span>打开裁剪框</span>
                   </button>
 
                   {/* 1-Click Aspect Ratio Crop */}
                   <div className="space-y-1">
-                    <div className="text-[10px] text-zinc-400">快捷比例裁剪（自动满屏无黑边）</div>
+                    <div className="text-zinc-400">按比例裁剪</div>
                     <div className="grid grid-cols-3 gap-1">
                       {(
                         [
@@ -1923,7 +2036,7 @@ export const InspectorPanel: React.FC = () => {
                           onClick={() => quickPhotoCrop(r.id)}
                           className={`py-1 rounded text-[10px] border transition ${
                             crop.ratio === r.id
-                              ? 'bg-[#00D4DA]/20 border-[#00D4DA] text-[#00D4DA] font-semibold'
+                              ? 'inspector-picked'
                               : 'bg-[#121318] border-[#2B2F3B] text-zinc-300 hover:border-zinc-500'
                           }`}
                         >
@@ -1945,7 +2058,7 @@ export const InspectorPanel: React.FC = () => {
                           step={0.5}
                           value={curDur}
                           onChange={(e) => updateImageClipDuration(clip.id, parseFloat(e.target.value) || 4)}
-                          className="w-14 bg-[#121316] border border-[#2E323C] rounded px-1.5 py-0.5 text-right font-mono text-[11px] text-[#00D4DA]"
+                          className="w-14 bg-[#121316] border border-[#2E323C] rounded px-1.5 py-0.5 text-right font-mono text-[11px] text-[#5ce5cb]"
                         />
                         <span className="text-zinc-400">秒</span>
                       </div>
@@ -1957,7 +2070,7 @@ export const InspectorPanel: React.FC = () => {
                           onClick={() => updateImageClipDuration(clip.id, sec)}
                           className={`py-0.5 rounded text-[10px] font-mono border transition ${
                             Math.abs(curDur - sec) < 0.15
-                              ? 'bg-[#00D4DA]/20 border-[#00D4DA] text-[#00D4DA]'
+                              ? 'inspector-picked'
                               : 'bg-[#121318] border-[#2B2F3B] text-zinc-300 hover:bg-[#222633]'
                           }`}
                         >
@@ -1969,7 +2082,7 @@ export const InspectorPanel: React.FC = () => {
 
                   {/* Ken Burns Photo Motion Presets */}
                   <div className="space-y-1 pt-1.5 border-t border-[#28303E]">
-                    <div className="text-[10px] text-zinc-400">图片动感运镜 (Ken Burns)</div>
+                    <div className="text-zinc-400">图片运镜</div>
                     <div className="grid grid-cols-3 gap-1">
                       {(
                         [
@@ -1984,7 +2097,7 @@ export const InspectorPanel: React.FC = () => {
                         <button
                           key={kb.id}
                           onClick={() => applyPhotoKenBurns(clip.id, kb.id)}
-                          className="py-1 rounded text-[10px] bg-[#121318] hover:bg-[#232836] border border-[#2B2F3B] hover:border-[#00D4DA]/50 text-zinc-200 transition"
+                          className="py-1 rounded text-[10px] bg-[#121318] hover:bg-[#232836] border border-[#2B2F3B] hover:border-transparent text-zinc-200 transition"
                         >
                           {kb.label}
                         </button>
@@ -1995,42 +2108,146 @@ export const InspectorPanel: React.FC = () => {
               )
             })()}
 
-            {/* Keyframe Animation Controls */}
-            <div className="bg-[#1A1C23] border border-[#2C313E] rounded-lg p-2.5 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-[#00D4DA] flex items-center gap-1">
-                  <Diamond className="w-3.5 h-3.5 fill-current" />
-                  关键帧动画 ({clip.keyframes?.length || 0})
-                </span>
-                {(clip.keyframes?.length || 0) > 0 && (
-                  <button onClick={() => clearKeyframes(clip.id)} className="text-[10px] text-zinc-400 hover:text-red-300">
-                    清空
+            <InspectorSection title="画面变换" expanded>
+              <div className="grid grid-cols-3 gap-1">
+                {(
+                  [
+                    { id: 'contain', label: '完整居中' },
+                    { id: 'cover', label: '铺满裁切' },
+                    { id: 'blur_bg', label: '模糊背景' },
+                  ] as Array<{ id: FitMode; label: string }>
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    onClick={() => updateClipTransform(clip.id, { fit_mode: m.id })}
+                    className={`py-1 rounded text-[11px] border ${
+                      clip.transform.fit_mode === m.id ? 'inspector-picked' : 'bg-[#1C1E24] border-[#2A2D35] text-zinc-300'
+                    }`}
+                  >
+                    {m.label}
                   </button>
+                ))}
+              </div>
+
+              <div>
+                <div className="flex justify-between text-[11px] text-zinc-400 mb-0.5">
+                  <span>缩放</span>
+                  <span className="font-mono text-zinc-200">{Math.round(clip.transform.scale * 100)}%</span>
+                </div>
+                <input type="range" min={0.2} max={2.5} step={0.05} value={clip.transform.scale} onMouseDown={pushUndoSnapshot} onChange={(e) => updateClipTransform(clip.id, { scale: parseFloat(e.target.value) }, true)} className="w-full" />
+              </div>
+
+              <div>
+                <div className="flex justify-between text-[11px] text-zinc-400 mb-0.5">
+                  <span>不透明度</span>
+                  <span className="font-mono text-zinc-200">{Math.round((clip.transform.opacity ?? 1) * 100)}%</span>
+                </div>
+                <input type="range" min={0} max={1} step={0.02} value={clip.transform.opacity ?? 1} onMouseDown={pushUndoSnapshot} onChange={(e) => updateClipTransform(clip.id, { opacity: parseFloat(e.target.value) }, true)} className="w-full" />
+              </div>
+
+              <div>
+                <div className="flex justify-between text-[11px] text-zinc-400 mb-0.5">
+                  <span>旋转</span>
+                  <span className="font-mono text-zinc-200">{(clip.transform.rotation || 0).toFixed(1)}°</span>
+                </div>
+                <input
+                  type="range"
+                  min={-180}
+                  max={180}
+                  step={0.5}
+                  value={clip.transform.rotation || 0}
+                  onMouseDown={pushUndoSnapshot}
+                  onChange={(e) => updateClipTransform(clip.id, { rotation: parseFloat(e.target.value) }, true)}
+                  className="w-full"
+                />
+              </div>
+
+              {/* Blend Mode & V2..V8 Overlay Embedded Audio */}
+              <div className="space-y-2 pt-1.5 border-t border-[#24272E]">
+                <div>
+                  <label className="block text-[11px] text-zinc-400 mb-1">混合模式</label>
+                  <select
+                    value={clip.transform.blend_mode || 'normal'}
+                    onChange={(e) => updateClipBlendMode(clip.id, e.target.value as BlendMode)}
+                    className="w-full bg-[#121316] border border-[#2E323C] rounded px-2 py-1 text-xs text-zinc-100"
+                  >
+                    {BLEND_MODE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
+                  </select>
+                </div>
+                {clip.track !== 'V1' && (
+                  <label className="flex items-center justify-between text-[11px] text-zinc-200 cursor-pointer">
+                    <span>{clip.sync_master_id ? '多机位仅保留主机声音' : `画中画保留原视频声音 (${clip.track} 出声)`}</span>
+                    <input
+                      type="checkbox"
+                      disabled={!!clip.sync_master_id}
+                      checked={!clip.sync_master_id && (clip.overlay_audio_enabled ?? true)}
+                      onChange={() => toggleClipOverlayAudio(clip.id)}
+                      className="accent-[#5ce5cb]"
+                    />
+                  </label>
                 )}
               </div>
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] text-zinc-400">快捷操作</span>
+                <div className="flex items-center gap-1">
+                  <button
+                    onClick={() => updateClipTransform(clip.id, { flip_horizontal: !clip.transform.flip_horizontal })}
+                    className={`px-2 py-1 rounded border text-[11px] ${
+                      clip.transform.flip_horizontal ? 'inspector-picked' : 'bg-[#1E2026] border-[#2E323C] text-zinc-200'
+                    }`}
+                  >
+                    镜像
+                  </button>
+                  <button
+                    onClick={() => {
+                      let next = (((clip.transform.rotation + 90 + 180) % 360) + 360) % 360 - 180
+                      if (next === -180) next = 180
+                      updateClipTransform(clip.id, { rotation: Math.round(next) })
+                    }}
+                    className="px-2 py-1 rounded bg-[#1E2026] border border-[#2E323C] text-[11px] text-zinc-200 flex items-center gap-0.5"
+                    title="顺时针旋转 90°（自动归入 -180°~180°）"
+                  >
+                    <RotateCw className="w-3 h-3" />
+                    <span>{Math.round(clip.transform.rotation)}°</span>
+                  </button>
+                  <button
+                    onClick={() => updateClipTrack(clip.id, clip.track === 'V1' ? 'V2' : 'V1')}
+                    className="px-2 py-1 rounded bg-[#1E2026] border border-[#2E323C] text-[11px] text-zinc-200"
+                  >
+                    {clip.track}
+                  </button>
+                </div>
+              </div>
+            </InspectorSection>
+
+            <InspectorSection title={`关键帧动画 (${clip.keyframes?.length || 0})`} expanded action={
+              !!clip.keyframes?.length && <button onClick={() => clearKeyframes(clip.id)}>清空</button>
+            }>
               <div className="grid grid-cols-2 gap-1.5">
                 <button
                   onClick={() => addKeyframeAtPlayhead(clip.id)}
-                  className="py-1.5 rounded bg-[#00D4DA] hover:bg-[#22E5EA] text-[#090B0E] font-semibold text-[11px] flex items-center justify-center gap-1"
+                  className="py-1.5 rounded inspector-primary font-semibold text-[11px] flex items-center justify-center gap-1"
                 >
                   <Diamond className="w-3 h-3 fill-current" />
-                  <span>打关键帧</span>
+                  <span>添加关键帧</span>
                 </button>
                 <button
                   onClick={() => applySlowZoomKeyframes(clip.id)}
                   className="py-1.5 rounded bg-[#242834] hover:bg-[#2F3545] border border-[#353B4C] text-zinc-200 text-[11px]"
                   title="自动生成 Vlog 经典 1.0x → 1.15x 缓慢推进镜头"
                 >
-                  一键缓慢推进
+                  缓慢推进
                 </button>
               </div>
               {(clip.keyframes?.length || 0) > 0 && (
                 <div className="space-y-1 pt-1">
                   {clip.keyframes!.map((kf) => (
-                    <div key={kf.id} className="flex items-center justify-between gap-1 bg-[#121318] border border-cyan-500/35 rounded px-1.5 py-0.5 text-[10px]">
+                    <div key={kf.id} className="flex items-center justify-between gap-1 bg-[#121318] border border-[#30353f] rounded px-1.5 py-0.5 text-[10px]">
                       <button
                         onClick={() => setPlayhead(clip.timeline_start + kf.time)}
-                        className="font-mono text-cyan-300 hover:underline truncate"
+                        className="font-mono text-zinc-200 hover:underline truncate"
                       >
                         ◆ {kf.time.toFixed(1)}s ({Math.round(kf.scale * 100)}%)
                       </button>
@@ -2054,37 +2271,15 @@ export const InspectorPanel: React.FC = () => {
                   ))}
                 </div>
               )}
-            </div>
+            </InspectorSection>
 
             {/* Speed: Normal & Visual Curve Speed Editor + Optical Flow */}
-            <div className="bg-[#1A1C23] border border-[#2C313E] rounded-lg p-2.5 space-y-2">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1 bg-[#121318] p-0.5 rounded border border-[#262A34]">
-                  <button
-                    onClick={() => setSpeedTab('normal')}
-                    className={`px-2 py-0.5 rounded text-[11px] font-medium transition ${
-                      speedTab === 'normal'
-                        ? 'bg-[#252A36] text-[#00D4DA]'
-                        : 'text-zinc-400 hover:text-zinc-200'
-                    }`}
-                  >
-                    常规变速
-                  </button>
-                  <button
-                    onClick={() => setSpeedTab('curve')}
-                    className={`px-2 py-0.5 rounded text-[11px] font-medium transition flex items-center gap-1 ${
-                      speedTab === 'curve'
-                        ? 'bg-[#00D4DA]/20 text-[#00D4DA]'
-                        : 'text-zinc-400 hover:text-zinc-200'
-                    }`}
-                  >
-                    <span>曲线变速</span>
-                    {clipHasSpeedCurve(clip) && <span className="w-1.5 h-1.5 rounded-full bg-[#00D4DA]" />}
-                  </button>
-                </div>
-                <span className="font-mono text-[11px] text-[#00D4DA]">
-                  {clipHasSpeedCurve(clip) ? '曲线生效' : `${clip.speed.toFixed(2)}x`}
-                </span>
+            <InspectorSection title="变速" expanded action={
+              <span className="inspector-note">{clipHasSpeedCurve(clip) ? '曲线生效' : `${clip.speed.toFixed(2)}×`}</span>
+            }>
+              <div className="inspector-choice">
+                <button onClick={() => setSpeedTab('normal')} aria-pressed={speedTab === 'normal'}>常规变速</button>
+                <button onClick={() => setSpeedTab('curve')} aria-pressed={speedTab === 'curve'}>曲线变速</button>
               </div>
 
               {speedTab === 'normal' ? (
@@ -2096,7 +2291,7 @@ export const InspectorPanel: React.FC = () => {
                         onClick={() => updateClipSpeed(clip.id, sp)}
                         className={`py-1 rounded text-[11px] font-mono border transition ${
                           !clipHasSpeedCurve(clip) && Math.abs(clip.speed - sp) < 0.05
-                            ? 'bg-[#00D4DA]/20 border-[#00D4DA] text-[#00D4DA]'
+                            ? 'inspector-picked'
                             : 'bg-[#121318] border-[#2A2D35] text-zinc-300 hover:bg-[#252830]'
                         }`}
                       >
@@ -2126,29 +2321,22 @@ export const InspectorPanel: React.FC = () => {
               )}
 
               {(clip.speed < 0.99 || clipHasSpeedCurve(clip)) && (
-                <label className="flex items-center justify-between text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded px-2 py-1.5 cursor-pointer">
-                  <span>FFmpeg 光流补帧慢动作（minterpolate，非 RIFE）</span>
+                <label className="inspector-toggle" title="导出时使用 FFmpeg minterpolate 光流补帧">
+                  <span>慢动作光流补帧</span>
                   <input
                     type="checkbox"
                     checked={Boolean(clip.optical_flow)}
                     onChange={(e) => updateClipOpticalFlow(clip.id, e.target.checked)}
-                    className="accent-[#00D4DA]"
+                    className="accent-[#5ce5cb]"
                   />
                 </label>
               )}
-            </div>
+            </InspectorSection>
 
             {/* SVIP Wave-2: AI No-Green-Screen Portrait Matting & DSLR Bokeh */}
-            <div className="bg-[#1A1C23] border border-violet-500/35 rounded-lg p-2.5 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-violet-300 flex items-center gap-1">
-                  <UserCheck className="w-3.5 h-3.5" />
-                  AI 智能人像抠像
-                </span>
-                <span className="text-[10px] px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-200">
-                  无绿幕 · {systemInfo?.cuda_available ? 'GPU 加速' : '本地推理'}
-                </span>
-              </div>
+            <InspectorSection title="人像抠像与虚化" action={
+              <span className="inspector-note">{systemInfo?.cuda_available ? 'GPU 加速' : '本地处理'}</span>
+            }>
               <div className="grid grid-cols-3 gap-1">
                 {(
                   [
@@ -2162,7 +2350,7 @@ export const InspectorPanel: React.FC = () => {
                     onClick={() => setMattingMode(m.id)}
                     className={`py-1 rounded text-[10px] border transition ${
                       mattingMode === m.id
-                        ? 'bg-violet-500/25 border-violet-400 text-violet-100 font-medium'
+                        ? 'inspector-picked'
                         : 'bg-[#121316] border-[#2A2D35] text-zinc-400 hover:text-zinc-200'
                     }`}
                   >
@@ -2173,8 +2361,8 @@ export const InspectorPanel: React.FC = () => {
               {mattingMode === 'bokeh' && (
                 <div>
                   <div className="flex justify-between text-[10px] text-zinc-400">
-                    <span>大光圈背景虚化强度</span>
-                    <span className="font-mono text-violet-300">{bokehBlur}</span>
+                    <span>虚化强度</span>
+                    <span className="font-mono text-zinc-200">{bokehBlur}</span>
                   </div>
                   <input
                     type="range"
@@ -2189,38 +2377,29 @@ export const InspectorPanel: React.FC = () => {
               )}
               <button
                 onClick={triggerPortraitMatting}
-                className="w-full py-1.5 rounded bg-violet-500/25 hover:bg-violet-500/35 border border-violet-400/50 text-violet-100 text-[11px] font-semibold transition"
+                className="w-full py-1.5 rounded bg-[#23272f] hover:bg-[#303641] border border-[#30353f] text-zinc-200 text-[11px] font-semibold transition"
               >
                 {mattingMode === 'transparent'
-                  ? '一键无绿幕抠人像（自动叠 V2 透明轨）'
+                  ? '抠出人像并叠加到 V2'
                   : mattingMode === 'bokeh'
-                    ? '一键生成单反背景虚化片段'
-                    : '一键抠像输出纯绿幕素材'}
+                    ? '生成背景虚化片段'
+                    : '生成绿幕片段'}
               </button>
-            </div>
+            </InspectorSection>
 
             {/* Local Video Stabilization (with Crop Ratio Indicator) & Video Reverse */}
-            <div className="bg-[#1A1C23] border border-[#2C313E] rounded-lg p-2.5 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-zinc-100 flex items-center gap-1">
-                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                  本地滤镜防抖 (deshake) & 片段倒放
-                </span>
+            <InspectorSection title="防抖与倒放" action={
                 <button
                   onClick={() => {
                     const pct = stabStrength === 'mild' ? 5 : stabStrength === 'strong' ? 12 : 8
                     setStabilizeCropPreview(stabilizeCropPreview ? null : pct)
                   }}
-                  className={`px-1.5 py-0.5 rounded text-[10px] border transition ${
-                    stabilizeCropPreview
-                      ? 'bg-emerald-500/25 border-emerald-400 text-emerald-200'
-                      : 'bg-[#121318] border-[#2C303C] text-zinc-400 hover:text-zinc-200'
-                  }`}
                   title="在预览画布上显示防抖裁切安全框"
+                  aria-pressed={!!stabilizeCropPreview}
                 >
                   {stabilizeCropPreview ? `裁切框 -${stabilizeCropPreview}%` : '预览裁切框'}
                 </button>
-              </div>
+            }>
               <div className="flex items-center gap-1.5">
                 <select
                   value={stabStrength}
@@ -2233,7 +2412,7 @@ export const InspectorPanel: React.FC = () => {
                 </select>
                 <button
                   onClick={triggerStabilize}
-                  className="flex-1 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 text-[11px] font-medium"
+                  className="flex-1 py-1 rounded bg-[#23272f] hover:bg-[#303641] border border-[#30353f] text-zinc-200 text-[11px] font-medium"
                 >
                   生成防抖片段
                 </button>
@@ -2242,15 +2421,20 @@ export const InspectorPanel: React.FC = () => {
                 onClick={triggerReverseClip}
                 className="w-full py-1.5 rounded bg-[#222633] hover:bg-[#2C3142] border border-[#343A4C] text-zinc-200 text-[11px] flex items-center justify-center gap-1.5 transition"
               >
-                <Rewind className="w-3.5 h-3.5 text-[#00D4DA]" />
-                <span>一键生成本地倒放片段（画面+声音倒放）</span>
+                <Rewind className="w-3.5 h-3.5 text-[#5ce5cb]" />
+                <span>倒放片段与声音</span>
               </button>
-            </div>
+            </InspectorSection>
 
-            {/* SVIP Real-time Mask (Linear / Circle / Rect / Mirror) */}
-            <div className="bg-[#1A1C23] border border-[#2C313E] rounded-lg p-2.5 space-y-2">
-              <div className="text-xs font-semibold text-zinc-100">蒙版遮罩 (Mask · WebGL 实时)</div>
-              <div className="grid grid-cols-5 gap-1">
+            {/* SVIP Real-time Mask (Linear / Circle / Rect / Mirror + On-Canvas Gizmo + Keyframes) */}
+            <InspectorSection title="蒙版" action={
+              curMask.type !== 'none' && (
+                <button onClick={() => setShowMaskGizmo(!showMaskGizmo)} aria-pressed={showMaskGizmo}>
+                  {showMaskGizmo ? '隐藏手柄' : '显示手柄'}
+                </button>
+              )
+            }>
+              <div className="grid grid-cols-6 gap-1">
                 {(
                   [
                     { id: 'none', label: '无' },
@@ -2258,14 +2442,24 @@ export const InspectorPanel: React.FC = () => {
                     { id: 'circle', label: '圆形' },
                     { id: 'rect', label: '矩形' },
                     { id: 'mirror', label: '镜面' },
+                    { id: 'pen', label: '钢笔' },
                   ] as Array<{ id: MaskType; label: string }>
                 ).map((m) => (
                   <button
                     key={m.id}
-                    onClick={() => updateClipMask(clip.id, { type: m.id })}
+                    onClick={() => {
+                      if (m.id === 'pen') {
+                        setShowMaskGizmo(true)
+                        if (!curMask.points || curMask.points.length < 3) {
+                          updateClipMask(clip.id, {type:'pen', points:starterPen(), feather:0.02, keyframes:[]})
+                          return
+                        }
+                      }
+                      updateClipMask(clip.id, { type: m.id })
+                    }}
                     className={`py-1 rounded text-[10px] border ${
                       curMask.type === m.id
-                        ? 'bg-[#00D4DA]/20 border-[#00D4DA] text-[#00D4DA]'
+                        ? 'inspector-picked'
                         : 'bg-[#121316] border-[#2A2D35] text-zinc-400'
                     }`}
                   >
@@ -2275,45 +2469,110 @@ export const InspectorPanel: React.FC = () => {
               </div>
               {curMask.type !== 'none' && (
                 <div className="space-y-1.5 pt-1">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <button
+                      onClick={() => addMaskKeyframeAtPlayhead(clip.id)}
+                      className="flex-1 py-1 rounded bg-[#23272f] hover:bg-[#303641] border border-[#30353f] text-zinc-200 text-[10px] font-medium flex items-center justify-center gap-1 transition"
+                    >
+                      <Diamond className="w-2.5 h-2.5 fill-current" />
+                      <span>打蒙版关键帧 ({maskKeyframes.length})</span>
+                    </button>
+                    {maskKeyframes.length > 0 && (
+                      <button
+                        onClick={() => clearMaskKeyframes(clip.id)}
+                        className="px-2 py-1 rounded bg-[#121316] border border-[#2A2D35] text-[10px] text-zinc-400 hover:text-red-300"
+                      >
+                        清空
+                      </button>
+                    )}
+                  </div>
+                  {maskKeyframes.length > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      {maskKeyframes.map((mkf) => (
+                        <div
+                          key={mkf.id}
+                          className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#121318] border border-[#30353f] text-[9px]"
+                        >
+                          <button
+                            onClick={() => setPlayhead(clip.timeline_start + mkf.time)}
+                            className="font-mono text-zinc-200 hover:underline"
+                          >
+                            ◆ {mkf.time.toFixed(1)}s
+                          </button>
+                          <button
+                            onClick={() => deleteMaskKeyframe(clip.id, mkf.id)}
+                            className="text-zinc-500 hover:text-red-400"
+                          >
+                            ×
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {curMask.type === 'pen' ? <div className="text-[11px] text-zinc-300 space-y-1.5">
+                    <p>在画布拖动锚点。Alt 单击锚点切换曲线，再拖动黄色手柄调整弧度。</p>
+                    <p>{maskKeyframes.length ? '已锁定点数。移动播放头并拖点可生成动画。清空关键帧后可增删点。'
+                      : '单击画布加点，右键锚点删除。最多 64 点。先定好点数再打关键帧。'}</p>
+                    <div className="flex items-center justify-between">
+                      <label><input type="checkbox" checked={curMask.invert} onChange={e => updateClipMask(clip.id, {invert:e.target.checked})}/> 反转</label>
+                      <button className="rounded bg-zinc-700 px-2 py-1" disabled={!!maskKeyframes.length}
+                        onClick={()=>updateClipMask(clip.id,{points:starterPen()})}>重置路径</button>
+                    </div>
+                    <label>羽化 {Math.round(curMask.feather*100)}%
+                      <input type="range" min={0} max={0.45} step={0.01} value={curMask.feather} onMouseDown={pushUndoSnapshot}
+                        onChange={e=>updateClipMask(clip.id,{feather:Number(e.target.value)},true)} className="w-full"/>
+                    </label>
+                  </div> : <>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <div className="flex justify-between text-[10px] text-zinc-400"><span>中心 X</span><span>{Math.round(curMask.center_x * 100)}%</span></div>
+                      <input type="range" min={0} max={1} step={0.01} value={curMask.center_x} onMouseDown={pushUndoSnapshot} onChange={(e) => updateClipMask(clip.id, { center_x: parseFloat(e.target.value) }, true)} className="w-full" />
+                    </div>
+                    <div>
+                      <div className="flex justify-between text-[10px] text-zinc-400"><span>中心 Y</span><span>{Math.round(curMask.center_y * 100)}%</span></div>
+                      <input type="range" min={0} max={1} step={0.01} value={curMask.center_y} onMouseDown={pushUndoSnapshot} onChange={(e) => updateClipMask(clip.id, { center_y: parseFloat(e.target.value) }, true)} className="w-full" />
+                    </div>
+                  </div>
                   <div className="grid grid-cols-2 gap-2">
                     <div>
                       <div className="flex justify-between text-[10px] text-zinc-400"><span>尺寸</span><span>{Math.round(curMask.size * 100)}%</span></div>
-                      <input type="range" min={0.1} max={1} step={0.02} value={curMask.size} onMouseDown={pushUndoSnapshot} onChange={(e) => updateClipMask(clip.id, { size: parseFloat(e.target.value) }, true)} className="w-full" />
+                      <input type="range" min={0.08} max={1} step={0.02} value={curMask.size} onMouseDown={pushUndoSnapshot} onChange={(e) => updateClipMask(clip.id, { size: parseFloat(e.target.value) }, true)} className="w-full" />
                     </div>
                     <div>
                       <div className="flex justify-between text-[10px] text-zinc-400"><span>羽化</span><span>{Math.round(curMask.feather * 100)}%</span></div>
-                      <input type="range" min={0} max={0.4} step={0.01} value={curMask.feather} onMouseDown={pushUndoSnapshot} onChange={(e) => updateClipMask(clip.id, { feather: parseFloat(e.target.value) }, true)} className="w-full" />
+                      <input type="range" min={0} max={0.45} step={0.01} value={curMask.feather} onMouseDown={pushUndoSnapshot} onChange={(e) => updateClipMask(clip.id, { feather: parseFloat(e.target.value) }, true)} className="w-full" />
                     </div>
                   </div>
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex-1">
-                      <div className="flex justify-between text-[10px] text-zinc-400"><span>旋转角度</span><span>{curMask.angle}°</span></div>
-                      <input type="range" min={-180} max={180} step={5} value={curMask.angle} onMouseDown={pushUndoSnapshot} onChange={(e) => updateClipMask(clip.id, { angle: parseFloat(e.target.value) }, true)} className="w-full" />
+                      <div className="flex justify-between text-[10px] text-zinc-400"><span>旋转角度</span><span>{curMask.angle.toFixed(0)}°</span></div>
+                      <input type="range" min={-180} max={180} step={2} value={curMask.angle} onMouseDown={pushUndoSnapshot} onChange={(e) => updateClipMask(clip.id, { angle: parseFloat(e.target.value) }, true)} className="w-full" />
                     </div>
                     <label className="flex items-center gap-1 text-[10px] text-zinc-300 cursor-pointer pt-2">
-                      <input type="checkbox" checked={curMask.invert} onChange={(e) => updateClipMask(clip.id, { invert: e.target.checked })} className="accent-[#00D4DA]" />
+                      <input type="checkbox" checked={curMask.invert} onChange={(e) => updateClipMask(clip.id, { invert: e.target.checked })} className="accent-[#5ce5cb]" />
                       <span>反转</span>
                     </label>
                   </div>
+                  </>}
                 </div>
               )}
-            </div>
+            </InspectorSection>
 
             {/* SVIP Real-time Chroma Key (Green/Blue Screen) */}
-            <div className="bg-[#1A1C23] border border-[#2C313E] rounded-lg p-2.5 space-y-2">
+            <div className="inspector-block space-y-2">
               <label className="flex items-center justify-between text-xs font-semibold text-zinc-100 cursor-pointer">
-                <span>色度绿幕抠图 (Chroma Key)</span>
+                <span>色度抠图</span>
                 <input
                   type="checkbox"
                   checked={curChroma.enabled}
                   onChange={(e) => updateClipChromaKey(clip.id, { enabled: e.target.checked })}
-                  className="accent-[#00D4DA]"
+                  className="accent-[#5ce5cb]"
                 />
               </label>
               {curChroma.enabled && (
                 <div className="space-y-1.5 pt-1">
                   <div className="flex items-center justify-between text-[10px] text-zinc-400">
-                    <span>扣像颜色</span>
+                    <span>抠像颜色</span>
                     <div className="flex items-center gap-1.5">
                       <button onClick={() => updateClipChromaKey(clip.id, { color: '#00B140' })} className="w-4 h-4 rounded bg-[#00B140] border border-white/40" title="标准绿幕" />
                       <button onClick={() => updateClipChromaKey(clip.id, { color: '#0047BB' })} className="w-4 h-4 rounded bg-[#0047BB] border border-white/40" title="标准蓝幕" />
@@ -2334,88 +2593,7 @@ export const InspectorPanel: React.FC = () => {
               )}
             </div>
 
-            {/* Aspect Fit, Scale, Opacity, Flip/Rotate, Track */}
-            <div className="space-y-2.5 pt-2 border-t border-[#24272E]">
-              <div className="grid grid-cols-3 gap-1">
-                {(
-                  [
-                    { id: 'contain', label: '完整居中' },
-                    { id: 'cover', label: '铺满裁切' },
-                    { id: 'blur_bg', label: '模糊背景' },
-                  ] as Array<{ id: FitMode; label: string }>
-                ).map((m) => (
-                  <button
-                    key={m.id}
-                    onClick={() => updateClipTransform(clip.id, { fit_mode: m.id })}
-                    className={`py-1 rounded text-[11px] border ${
-                      clip.transform.fit_mode === m.id ? 'bg-[#00D4DA]/20 border-[#00D4DA] text-[#00D4DA]' : 'bg-[#1C1E24] border-[#2A2D35] text-zinc-300'
-                    }`}
-                  >
-                    {m.label}
-                  </button>
-                ))}
-              </div>
-
-              <div>
-                <div className="flex justify-between text-[11px] text-zinc-400 mb-0.5">
-                  <span>画面缩放（画布四角可拖）</span>
-                  <span className="font-mono text-zinc-200">{Math.round(clip.transform.scale * 100)}%</span>
-                </div>
-                <input type="range" min={0.2} max={2.5} step={0.05} value={clip.transform.scale} onMouseDown={pushUndoSnapshot} onChange={(e) => updateClipTransform(clip.id, { scale: parseFloat(e.target.value) }, true)} className="w-full" />
-              </div>
-
-              <div>
-                <div className="flex justify-between text-[11px] text-zinc-400 mb-0.5">
-                  <span>不透明度</span>
-                  <span className="font-mono text-zinc-200">{Math.round((clip.transform.opacity ?? 1) * 100)}%</span>
-                </div>
-                <input type="range" min={0} max={1} step={0.02} value={clip.transform.opacity ?? 1} onMouseDown={pushUndoSnapshot} onChange={(e) => updateClipTransform(clip.id, { opacity: parseFloat(e.target.value) }, true)} className="w-full" />
-              </div>
-
-              <div>
-                <div className="flex justify-between text-[11px] text-zinc-400 mb-0.5">
-                  <span>自由旋转（画布顶部手柄也可拖）</span>
-                  <span className="font-mono text-zinc-200">{(clip.transform.rotation || 0).toFixed(1)}°</span>
-                </div>
-                <input
-                  type="range"
-                  min={-180}
-                  max={180}
-                  step={0.5}
-                  value={clip.transform.rotation || 0}
-                  onMouseDown={pushUndoSnapshot}
-                  onChange={(e) => updateClipTransform(clip.id, { rotation: parseFloat(e.target.value) }, true)}
-                  className="w-full"
-                />
-              </div>
-
-              {/* Blend Mode & V2..V8 Overlay Embedded Audio */}
-              <div className="space-y-2 pt-1.5 border-t border-[#24272E]">
-                <div>
-                  <label className="block text-[11px] text-zinc-400 mb-1">混合模式 (Blend Mode)</label>
-                  <select
-                    value={clip.transform.blend_mode || 'normal'}
-                    onChange={(e) => updateClipBlendMode(clip.id, e.target.value as BlendMode)}
-                    className="w-full bg-[#121316] border border-[#2E323C] rounded px-2 py-1 text-xs text-zinc-100"
-                  >
-                    {BLEND_MODE_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>{opt.label}</option>
-                    ))}
-                  </select>
-                </div>
-                {clip.track !== 'V1' && (
-                  <label className="flex items-center justify-between text-[11px] text-cyan-200 cursor-pointer">
-                    <span>画中画保留原视频声音 ({clip.track} 出声)</span>
-                    <input
-                      type="checkbox"
-                      checked={clip.overlay_audio_enabled ?? true}
-                      onChange={() => toggleClipOverlayAudio(clip.id)}
-                      className="accent-[#00D4DA]"
-                    />
-                  </label>
-                )}
-              </div>
-
+            <InspectorSection title="画面裁剪">
               {/* Free Crop (裁剪: Interactive Modal + Presets + Top/Bottom/Left/Right) */}
               {(() => {
                 const crop: CropSettings = clip.transform.crop || { top: 0, bottom: 0, left: 0, right: 0, ratio: 'free' }
@@ -2445,19 +2623,19 @@ export const InspectorPanel: React.FC = () => {
                   }
                 }
                 return (
-                  <div className="bg-[#1A1C23] border border-[#2C313E] rounded-lg p-2.5 space-y-2">
+                  <div className="space-y-2">
                     <div className="flex items-center justify-between">
-                      <span className="text-xs font-semibold text-zinc-100">自由画面裁剪 (Crop)</span>
+                      <span>裁剪比例</span>
                       <div className="flex items-center gap-2">
                         <button
                           onClick={() => openCropModal(clip.id)}
-                          className="text-[10px] px-1.5 py-0.5 rounded bg-[#00D4DA]/20 border border-[#00D4DA]/50 text-[#00D4DA] hover:bg-[#00D4DA]/30 font-medium"
+                          className="text-[10px] px-1.5 py-0.5 rounded bg-[#23272f] border border-transparent text-[#5ce5cb] hover:bg-[#303641] font-medium"
                         >
                           ✂ 可视化框选
                         </button>
                         <button
                           onClick={() => updateClipCrop(clip.id, { top: 0, bottom: 0, left: 0, right: 0, ratio: 'free' })}
-                          className="text-[10px] text-zinc-400 hover:text-[#00D4DA]"
+                          className="text-[10px] text-zinc-400 hover:text-[#5ce5cb]"
                         >
                           重置
                         </button>
@@ -2470,7 +2648,7 @@ export const InspectorPanel: React.FC = () => {
                           onClick={() => applyCropPreset(r)}
                           className={`py-1 rounded text-[10px] border ${
                             crop.ratio === r
-                              ? 'bg-[#00D4DA]/20 border-[#00D4DA] text-[#00D4DA]'
+                              ? 'inspector-picked'
                               : 'bg-[#121316] border-[#2A2D35] text-zinc-400'
                           }`}
                         >
@@ -2507,13 +2685,14 @@ export const InspectorPanel: React.FC = () => {
                   </div>
                 )
               })()}
+            </InspectorSection>
 
+            <InspectorSection title="入场与出场动画">
               {/* Clip In/Out Animations (入/出场动画) */}
               {(() => {
                 const anim = clip.animation || { in_type: 'none' as ClipAnimInType, in_duration: 0.5, out_type: 'none' as ClipAnimOutType, out_duration: 0.5 }
                 return (
-                  <div className="bg-[#1A1C23] border border-[#2C313E] rounded-lg p-2.5 space-y-2">
-                    <div className="text-xs font-semibold text-zinc-100">入场 / 出场动画 (Animation)</div>
+                  <div className="space-y-2">
                     <div className="grid grid-cols-2 gap-1.5 text-[10px]">
                       <div>
                         <label className="text-zinc-400">入场动画</label>
@@ -2555,52 +2734,15 @@ export const InspectorPanel: React.FC = () => {
                   </div>
                 )
               })()}
+            </InspectorSection>
 
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] text-zinc-400">旋转 / 镜像 / 轨道</span>
-                <div className="flex items-center gap-1">
-                  <button
-                    onClick={() => updateClipTransform(clip.id, { flip_horizontal: !clip.transform.flip_horizontal })}
-                    className={`px-2 py-1 rounded border text-[11px] ${
-                      clip.transform.flip_horizontal ? 'bg-[#00D4DA]/20 border-[#00D4DA] text-[#00D4DA]' : 'bg-[#1E2026] border-[#2E323C] text-zinc-200'
-                    }`}
-                  >
-                    镜像
-                  </button>
-                  <button
-                    onClick={() => {
-                      let next = (((clip.transform.rotation + 90 + 180) % 360) + 360) % 360 - 180
-                      if (next === -180) next = 180
-                      updateClipTransform(clip.id, { rotation: Math.round(next) })
-                    }}
-                    className="px-2 py-1 rounded bg-[#1E2026] border border-[#2E323C] text-[11px] text-zinc-200 flex items-center gap-0.5"
-                    title="顺时针旋转 90°（自动归入 -180°~180°）"
-                  >
-                    <RotateCw className="w-3 h-3" />
-                    <span>{Math.round(clip.transform.rotation)}°</span>
-                  </button>
-                  <button
-                    onClick={() => updateClipTrack(clip.id, clip.track === 'V1' ? 'V2' : 'V1')}
-                    className="px-2 py-1 rounded bg-[#1E2026] border border-[#2E323C] text-[11px] text-violet-300"
-                  >
-                    {clip.track}
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* Stage 3/4: Auto-Reframe 9:16, Subject Tracking (Canvas Point Picker) & Tracked Privacy Blur */}
-            <div className="bg-[#1A1C23] border border-cyan-500/30 rounded-lg p-2.5 space-y-2">
-              <div className="text-xs font-semibold text-[#00D4DA] flex items-center gap-1">
-                <Crosshair className="w-3.5 h-3.5" />
-                横竖屏重构图 & 主体跟踪
-              </div>
+            <InspectorSection title="智能构图与主体跟踪">
               <button
                 onClick={triggerAutoReframe}
-                className="w-full py-1.5 rounded bg-[#00D4DA]/15 hover:bg-[#00D4DA]/25 border border-[#00D4DA]/45 text-[#00D4DA] text-[11px] font-medium flex items-center justify-center gap-1.5 transition"
+                className="w-full py-1.5 rounded bg-[#23272f] hover:bg-[#303641] border border-transparent text-[#5ce5cb] text-[11px] font-medium flex items-center justify-center gap-1.5 transition"
               >
                 <Smartphone className="w-3.5 h-3.5" />
-                <span>一键横转竖自动追人 (9:16 关键帧)</span>
+                <span>跟随人物转为 9:16 竖屏</span>
               </button>
               <div className="pt-1.5 border-t border-[#252A36] space-y-1.5">
                 <div className="flex items-center gap-1">
@@ -2608,7 +2750,7 @@ export const InspectorPanel: React.FC = () => {
                     value={trackLabel}
                     onChange={(e) => setTrackLabel(e.target.value)}
                     placeholder="跟随文字标签..."
-                    className="flex-1 bg-[#121316] border border-[#2E323C] rounded px-2 py-1 text-[11px] text-zinc-100 outline-none focus:border-[#00D4DA]"
+                    className="flex-1 bg-[#121316] border border-[#2E323C] rounded px-2 py-1 text-[11px] text-zinc-100 outline-none focus:border-[#5ce5cb]"
                   />
                   <select
                     value={trackMode}
@@ -2629,8 +2771,8 @@ export const InspectorPanel: React.FC = () => {
                     }}
                     className={`px-2 py-1 rounded text-[10px] border flex items-center gap-1 transition ${
                       trackPointPickMode?.target === 'subject_track'
-                        ? 'bg-[#00D4DA]/25 border-[#00D4DA] text-[#00D4DA] font-semibold'
-                        : 'bg-[#121316] border-[#2E323C] text-zinc-300 hover:border-[#00D4DA]/60'
+                        ? 'inspector-picked'
+                        : 'bg-[#121316] border-[#2E323C] text-zinc-300 hover:border-transparent'
                     }`}
                   >
                     <Crosshair className="w-3 h-3" />
@@ -2658,14 +2800,12 @@ export const InspectorPanel: React.FC = () => {
                   onClick={triggerSubjectTrack}
                   className="w-full py-1 rounded bg-[#222634] hover:bg-[#2C3244] border border-[#343B4E] text-zinc-200 text-[11px] font-medium"
                 >
-                  {trackBindOverlayId ? '将跟踪轨迹绑定至所选贴片' : '生成主体跟踪文字贴片（预览+导出同步）'}
+                  {trackBindOverlayId ? '将跟踪轨迹绑定至所选贴片' : '生成跟随文字'}
                 </button>
               </div>
+            </InspectorSection>
 
-              {/* Tracked Local Privacy Blur / Mosaic */}
-              <div className="pt-2 border-t border-[#252A36] space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-semibold text-amber-300">局部隐私打码 / 路人车牌马赛克</span>
+            <InspectorSection title="隐私打码" action={
                   <button
                     onClick={() => {
                       const active =
@@ -2674,14 +2814,14 @@ export const InspectorPanel: React.FC = () => {
                     }}
                     className={`px-2 py-0.5 rounded text-[10px] border flex items-center gap-1 transition ${
                       trackPointPickMode?.target === 'privacy_blur'
-                        ? 'bg-amber-500/25 border-amber-400 text-amber-200 font-semibold'
-                        : 'bg-[#121316] border-[#2E323C] text-zinc-300 hover:border-amber-400/60'
+                        ? 'inspector-picked'
+                        : 'bg-[#121316] border-[#2E323C] text-zinc-300 border-[#30353f]'
                     }`}
                   >
                     <Crosshair className="w-3 h-3" />
                     <span>{trackPointPickMode?.target === 'privacy_blur' ? '点画布定位中' : '画布选位置'}</span>
                   </button>
-                </div>
+            }>
                 <div className="grid grid-cols-2 gap-2 text-[10px]">
                   <div>
                     <div className="flex justify-between text-zinc-400">
@@ -2715,7 +2855,7 @@ export const InspectorPanel: React.FC = () => {
                   </div>
                 </div>
                 <label className="flex items-center justify-between text-[10px] text-zinc-300 cursor-pointer">
-                  <span>启用光流运动跟踪（跟随移动人脸/车牌）</span>
+                  <span>跟踪选区，遮挡后请复核</span>
                   <input
                     type="checkbox"
                     checked={privacyTrackMotion}
@@ -2725,15 +2865,94 @@ export const InspectorPanel: React.FC = () => {
                 </label>
                 <button
                   onClick={triggerPrivacyBlur}
-                  className="w-full py-1.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/45 text-amber-200 text-[11px] font-medium transition"
+                  className="w-full py-1.5 rounded bg-[#23272f] hover:bg-[#303641] border border-[#30353f] text-zinc-200 text-[11px] font-medium transition"
                 >
-                  生成隐私打码片段 ({Math.round(pickedTrackPoint.x * 100)}%, {Math.round(pickedTrackPoint.y * 100)}%)
+                  生成打码片段 ({Math.round(pickedTrackPoint.x * 100)}%, {Math.round(pickedTrackPoint.y * 100)}%)
                 </button>
-              </div>
-            </div>
+            </InspectorSection>
+
+            {asset && <VisualRestorePanel key={clip.id + asset.id + clip.source_start} projectId={project.id} clip={clip} asset={asset} erase />}
+            <InspectorSection title="局部消除与去水印" action={
+                  <button
+                    onClick={() => {
+                      const active = removalBoxPickMode?.clipId === clip.id
+                      setRemovalBoxPickMode(active ? null : { clipId: clip.id })
+                    }}
+                    className={`px-2 py-0.5 rounded text-[10px] border flex items-center gap-1 transition ${
+                      removalBoxPickMode?.clipId === clip.id
+                        ? 'inspector-picked'
+                        : 'bg-[#121316] border-[#2E323C] text-zinc-300 border-[#30353f]'
+                    }`}
+                  >
+                    <Crosshair className="w-3 h-3" />
+                    <span>{removalBoxPickMode?.clipId === clip.id ? '画布框选中' : '画布框选区域'}</span>
+                  </button>
+            }>
+                <div className="grid grid-cols-2 gap-1">
+                  <button
+                    onClick={() => setRemovalMode('delogo')}
+                    className={`py-1 rounded text-[10px] border transition ${
+                      removalMode === 'delogo'
+                        ? 'inspector-picked'
+                        : 'bg-[#121316] border-[#2A2D35] text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    静态去水印
+                  </button>
+                  <button
+                    onClick={() => setRemovalMode('tracked_patch')}
+                    className={`py-1 rounded text-[10px] border transition ${
+                      removalMode === 'tracked_patch'
+                        ? 'inspector-picked'
+                        : 'bg-[#121316] border-[#2A2D35] text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    动态跟踪消除
+                  </button>
+                </div>
+                <div className="grid grid-cols-4 gap-1 text-[9px] text-zinc-400 font-mono">
+                  <div className="bg-[#121316] border border-[#262A34] rounded px-1.5 py-0.5 text-center">
+                    X {Math.round(pickedRemovalBox.x * 100)}%
+                  </div>
+                  <div className="bg-[#121316] border border-[#262A34] rounded px-1.5 py-0.5 text-center">
+                    Y {Math.round(pickedRemovalBox.y * 100)}%
+                  </div>
+                  <div className="bg-[#121316] border border-[#262A34] rounded px-1.5 py-0.5 text-center">
+                    W {Math.round(pickedRemovalBox.w * 100)}%
+                  </div>
+                  <div className="bg-[#121316] border border-[#262A34] rounded px-1.5 py-0.5 text-center">
+                    H {Math.round(pickedRemovalBox.h * 100)}%
+                  </div>
+                </div>
+                <div className="flex items-center gap-1 text-[9px]">
+                  {[
+                    { label: '右上水印', box: { x: 0.76, y: 0.04, w: 0.2, h: 0.08 } },
+                    { label: '右下角标', box: { x: 0.74, y: 0.87, w: 0.22, h: 0.09 } },
+                    { label: '左上台标', box: { x: 0.03, y: 0.04, w: 0.2, h: 0.08 } },
+                    { label: '底部日期', box: { x: 0.35, y: 0.88, w: 0.3, h: 0.08 } },
+                  ].map((preset) => (
+                    <button
+                      key={preset.label}
+                      onClick={() => {
+                        setPickedRemovalBox(preset.box)
+                        setRemovalBoxPickMode({ clipId: clip.id })
+                      }}
+                      className="flex-1 py-0.5 rounded bg-[#121316] hover:bg-[#232632] border border-[#2A2D35] text-zinc-400 hover:text-zinc-200 transition"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  onClick={triggerObjectRemoval}
+                  className="w-full py-1.5 rounded bg-[#23272f] hover:bg-[#303641] border border-[#30353f] text-zinc-200 text-[11px] font-medium transition"
+                >
+                  生成局部消除片段
+                </button>
+            </InspectorSection>
 
             {/* Multi-Track Assignment & Separate Audio to Independent Track */}
-            <div className="bg-[#1A1C23] border border-[#2C313E] rounded-lg p-2.5 space-y-2">
+            <InspectorSection title="轨道与音频提取">
               <div className="flex items-center justify-between gap-2 text-[11px]">
                 <span className="text-zinc-300 font-medium shrink-0">所属视频轨道</span>
                 <select
@@ -2749,7 +2968,7 @@ export const InspectorPanel: React.FC = () => {
                       moveOverlayClip(clip.id, clip.timeline_start, val)
                     }
                   }}
-                  className="bg-[#121316] border border-[#2E323C] rounded px-2 py-1 text-[11px] text-violet-200"
+                  className="bg-[#121316] border border-[#2E323C] rounded px-2 py-1 text-[11px] text-zinc-200"
                 >
                   <option value="V1">V1 主轨（磁吸）</option>
                   {Array.from({ length: Math.max(1, videoTrackCount - 1) }, (_, i) => `V${i + 2}`).map((tr) => (
@@ -2765,7 +2984,7 @@ export const InspectorPanel: React.FC = () => {
                     onChange={(e) =>
                       setExtractKind(e.target.value as 'original' | 'vocals' | 'background')
                     }
-                    className="bg-[#121316] border border-[#2E323C] rounded px-1.5 py-1.5 text-[10px] text-teal-200 shrink-0"
+                    className="bg-[#121316] border border-[#2E323C] rounded px-1.5 py-1.5 text-[10px] text-zinc-200 shrink-0"
                   >
                     <option value="original">原声</option>
                     <option value="vocals" disabled={asset.separation_status !== 'done'}>
@@ -2777,21 +2996,17 @@ export const InspectorPanel: React.FC = () => {
                   </select>
                   <button
                     onClick={() => extractClipAudioToTrack(clip.id, extractKind)}
-                    className="flex-1 py-1.5 rounded bg-teal-500/15 hover:bg-teal-500/25 border border-teal-500/40 text-teal-200 text-[11px] font-medium transition"
+                    className="flex-1 py-1.5 rounded bg-[#23272f] hover:bg-[#303641] border border-[#30353f] text-zinc-200 text-[11px] font-medium transition"
                   >
                     分离至独立音频轨
                   </button>
                 </div>
               )}
-            </div>
+            </InspectorSection>
 
             {/* Replace Clip Asset (Keep Cuts, LUT, Grading & Speed) */}
             {project.assets.length > 1 && (
-              <div className="bg-[#1A1C23] border border-[#2C313E] rounded-lg p-2.5 space-y-1.5">
-                <div className="text-[11px] font-semibold text-zinc-200 flex items-center gap-1">
-                  <RefreshCw className="w-3 h-3 text-[#00D4DA]" />
-                  替换此片段素材（保留切点与调色）
-                </div>
+              <InspectorSection title="替换片段素材" action={<span className="inspector-note">保留切点与调色</span>}>
                 <div className="flex items-center gap-1.5">
                   <select
                     value={replaceAssetId}
@@ -2813,17 +3028,17 @@ export const InspectorPanel: React.FC = () => {
                       }
                     }}
                     disabled={!replaceAssetId}
-                    className="px-2.5 py-1 rounded bg-[#00D4DA]/20 hover:bg-[#00D4DA]/30 disabled:opacity-35 text-[#00D4DA] text-[11px] font-medium shrink-0"
+                    className="px-2.5 py-1 rounded bg-[#23272f] hover:bg-[#303641] disabled:opacity-35 text-[#5ce5cb] text-[11px] font-medium shrink-0"
                   >
                     替换
                   </button>
                 </div>
-              </div>
+              </InspectorSection>
             )}
 
             <div className="pt-2 border-t border-[#24272E] flex gap-2">
               <button onClick={() => toggleClipDisabled(clip.id)} className="flex-1 py-1.5 rounded bg-[#22252D] hover:bg-[#2B303A] border border-[#323744] text-xs text-zinc-200 flex items-center justify-center gap-1">
-                {clip.disabled ? <Eye className="w-3.5 h-3.5 text-emerald-400" /> : <EyeOff className="w-3.5 h-3.5 text-amber-400" />}
+                {clip.disabled ? <Eye className="w-3.5 h-3.5 text-zinc-200" /> : <EyeOff className="w-3.5 h-3.5 text-zinc-200" />}
                 <span>{clip.disabled ? '恢复片段' : '跳过片段'}</span>
               </button>
               <button onClick={() => deleteClip(clip.id)} className="px-3 py-1.5 rounded bg-red-500/15 hover:bg-red-500/25 border border-red-500/35 text-xs text-red-300 flex items-center justify-center gap-1">
@@ -2841,17 +3056,17 @@ export const InspectorPanel: React.FC = () => {
             <div className="flex gap-1.5">
               <button
                 onClick={() => addStandaloneSubtitle()}
-                className="flex-1 py-1.5 px-2 rounded-md bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-amber-200 text-xs font-medium flex items-center justify-center gap-1 transition"
+                className="inspector-primary flex-1 flex items-center justify-center gap-1"
               >
                 <Plus className="w-3.5 h-3.5" />
-                <span>当前位置加字幕 (T)</span>
+                <span>添加字幕 (T)</span>
               </button>
               <button
                 onClick={() => addSubtitleTrack()}
-                className="px-2 py-1.5 rounded-md bg-[#22252D] hover:bg-amber-500/20 border border-[#303542] text-amber-300 text-[11px] shrink-0 transition"
+                className="px-2 py-1.5 rounded-md bg-[#22252D] hover:bg-[#303641] border border-[#303542] text-zinc-200 text-[11px] shrink-0 transition"
                 title="新增一条独立字幕轨道"
               >
-                +独立轨
+                + 字幕轨
               </button>
             </div>
 
@@ -2864,7 +3079,7 @@ export const InspectorPanel: React.FC = () => {
                   <div className="flex items-center gap-1">
                     <button
                       onClick={() => duplicateSubtitle(activeSubRaw.id)}
-                      className="p-1 rounded bg-[#252933] hover:bg-[#313644] text-zinc-300 hover:text-amber-300"
+                      className="p-1 rounded bg-[#252933] hover:bg-[#313644] text-zinc-300 hover:text-zinc-200"
                       title="复制此条字幕"
                     >
                       <Copy className="w-3 h-3" />
@@ -2887,13 +3102,13 @@ export const InspectorPanel: React.FC = () => {
                     value={activeSubRaw.text}
                     onChange={(e) => updateSubtitleText(activeSubRaw.id, e.target.value)}
                     placeholder="输入字幕内容..."
-                    className="w-full bg-[#121316] border border-[#2E323C] focus:border-[#00D4DA] rounded p-2 text-xs text-zinc-100 outline-none"
+                    className="w-full bg-[#121316] border border-[#2E323C] focus:border-[#5ce5cb] rounded p-2 text-xs text-zinc-100 outline-none"
                   />
                   <input
                     value={activeSubRaw.secondary_text || ''}
                     onChange={(e) => updateSubtitleSecondaryText(activeSubRaw.id, e.target.value)}
                     placeholder="双语/第二行副字幕（可选）"
-                    className="w-full bg-[#121316] border border-[#2E323C] focus:border-[#00D4DA] rounded px-2 py-1 text-[11px] text-zinc-200 outline-none"
+                    className="w-full bg-[#121316] border border-[#2E323C] focus:border-[#5ce5cb] rounded px-2 py-1 text-[11px] text-zinc-200 outline-none"
                   />
 
                   {/* Independent Track Selector & Exact Timing Controls */}
@@ -2910,7 +3125,7 @@ export const InspectorPanel: React.FC = () => {
                             parseInt(e.target.value, 10),
                           )
                         }
-                        className="w-full bg-[#121316] border border-[#2E323C] rounded px-1.5 py-1 text-[11px] text-amber-200"
+                        className="w-full bg-[#121316] border border-[#2E323C] rounded px-1.5 py-1 text-[11px] text-zinc-200"
                       >
                         {Array.from({ length: subTrackCount }, (_, i) => (
                           <option key={i} value={i}>
@@ -2953,7 +3168,7 @@ export const InspectorPanel: React.FC = () => {
                   {/* Per-Subtitle Individual Style Override */}
                   <div className="pt-2 border-t border-[#262934] space-y-1.5 text-[10px]">
                     <div className="flex items-center justify-between">
-                      <span className="text-amber-300 font-medium">本条字幕独立样式覆盖</span>
+                      <span className="text-zinc-200 font-medium">单独设置本条样式</span>
                       {activeSubRaw.style_override && (
                         <button
                           onClick={() => updateSubtitleStyleOverride(activeSubRaw.id, null)}
@@ -3010,7 +3225,7 @@ export const InspectorPanel: React.FC = () => {
                 </>
               ) : (
                 <div className="text-[11px] text-zinc-400 py-2 space-y-2">
-                  <div>当前播放头处暂无字幕，可点击上方按钮或直接双击时间轴 <b className="text-amber-300">T1 字幕</b> 轨道添加独立字幕。</div>
+                  <div>此处没有字幕。双击字幕轨道即可添加。</div>
                 </div>
               )}
             </div>
@@ -3031,7 +3246,7 @@ export const InspectorPanel: React.FC = () => {
                     onClick={() => updateSubtitleStyle(applySubtitlePreset(p.id, project.subtitle_style))}
                     className={`py-1.5 rounded text-xs border ${
                       project.subtitle_style.preset === p.id
-                        ? 'bg-[#00D4DA]/20 border-[#00D4DA] text-[#00D4DA]'
+                        ? 'inspector-picked'
                         : 'bg-[#1C1E24] border-[#2A2D35] text-zinc-300'
                     }`}
                   >

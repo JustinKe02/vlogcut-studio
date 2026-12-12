@@ -26,6 +26,21 @@ class AudioClipSettings(BaseModel):
     denoise_algorithm: Literal["auto", "rnnoise", "afftdn"] = "auto"
     voice_enhance: bool = False
     voice_enhance_strength: float = Field(default=0.7, ge=0.0, le=1.0)
+    wind_reduction: float = Field(default=0.0, ge=0.0, le=1.0)
+    deess_strength: float = Field(default=0.0, ge=0.0, le=1.0)
+    pitch_semitones: int = Field(default=0, ge=-12, le=12)
+    voice_fx: Literal[
+        "none",
+        "uncle",
+        "loli",
+        "chipmunk",
+        "robot",
+        "echo_valley",
+        "radio",
+        "telephone",
+        "megaphone",
+        "vinyl",
+    ] = "none"
 
 
 class HslChannel(BaseModel):
@@ -77,6 +92,9 @@ class ColorSettings(BaseModel):
     beauty_smooth: float = Field(default=0.0, ge=0.0, le=1.0)
     beauty_whiten: float = Field(default=0.0, ge=0.0, le=1.0)
     beauty_rosy: float = Field(default=0.0, ge=0.0, le=1.0)
+    relight_intensity: float = Field(default=0.0, ge=0.0, le=1.0)
+    relight_warmth: float = Field(default=0.15, ge=-1.0, le=1.0)
+    relight_mode: Literal["portrait", "backlight", "studio"] = "portrait"
 
 
 class SpeedCurvePoint(BaseModel):
@@ -84,14 +102,34 @@ class SpeedCurvePoint(BaseModel):
     y: float = Field(ge=0.1, le=6.0)
 
 
+class PenPoint(BaseModel):
+    x: float = Field(ge=0, le=1)
+    y: float = Field(ge=0, le=1)
+    dx: float = Field(default=0, ge=-1, le=1)
+    dy: float = Field(default=0, ge=-1, le=1)
+
+
+class MaskKeyframe(BaseModel):
+    points: List[PenPoint] = Field(default_factory=list, max_length=64)
+    id: str
+    time: float = Field(ge=0.0)
+    center_x: float = Field(default=0.5, ge=0.0, le=1.0)
+    center_y: float = Field(default=0.5, ge=0.0, le=1.0)
+    size: float = Field(default=0.55, ge=0.05, le=1.0)
+    angle: float = Field(default=0.0, ge=-180.0, le=180.0)
+    feather: float = Field(default=0.08, ge=0.0, le=0.5)
+
+
 class MaskSettings(BaseModel):
-    type: Literal["none", "linear", "circle", "rect", "mirror"] = "none"
+    type: Literal["none", "linear", "circle", "rect", "mirror", "pen"] = "none"
+    points: List[PenPoint] = Field(default_factory=list, max_length=64)
     center_x: float = Field(default=0.5, ge=0.0, le=1.0)
     center_y: float = Field(default=0.5, ge=0.0, le=1.0)
     size: float = Field(default=0.55, ge=0.05, le=1.0)
     angle: float = Field(default=0.0, ge=-180.0, le=180.0)
     feather: float = Field(default=0.08, ge=0.0, le=0.5)
     invert: bool = False
+    keyframes: List[MaskKeyframe] = Field(default_factory=list)
 
 
 class ChromaKeySettings(BaseModel):
@@ -117,7 +155,7 @@ class CropSettings(BaseModel):
     bottom: float = Field(default=0.0, ge=0.0, le=0.45)
     left: float = Field(default=0.0, ge=0.0, le=0.45)
     right: float = Field(default=0.0, ge=0.0, le=0.45)
-    ratio: Literal["free", "16:9", "9:16", "4:3", "1:1"] = "free"
+    ratio: Literal["free", "16:9", "9:16", "4:3", "3:4", "1:1", "2.35:1"] = "free"
 
 
 class ClipAnimation(BaseModel):
@@ -324,6 +362,7 @@ class TimelineClip(BaseModel):
     animation: ClipAnimation = Field(default_factory=ClipAnimation)
     optical_flow: bool = False
     overlay_audio_enabled: bool = True
+    sync_master_id: Optional[str] = None
     is_compound: bool = False
     compound_label: str = ""
     compound_children: List[Dict[str, object]] = Field(default_factory=list)
@@ -364,6 +403,7 @@ class TranscriptWord(BaseModel):
 class SubtitleSegment(BaseModel):
     id: str
     asset_id: str = ""
+    speaker_id: str = Field(default="", max_length=48)
     source_start: float = 0.0
     source_end: float = 0.0
     timeline_start: Optional[float] = None
@@ -400,6 +440,20 @@ class SubtitleStyle(BaseModel):
 
 
 class TimelineSequence(BaseModel):
+    # None marks pre-versioned timelines: inherit the project's saved values once.
+    aspect_ratio: Optional[Literal["16:9", "9:16", "4:3"]] = None
+    fps: Optional[float] = None
+    normalize_loudness: Optional[bool] = None
+    magnet_enabled: Optional[bool] = None
+    track_locks: Optional[Dict[str, bool]] = None
+    track_hidden: Optional[Dict[str, bool]] = None
+    track_muted: Optional[Dict[str, bool]] = None
+    track_solo: Optional[Dict[str, bool]] = None
+    track_volumes: Optional[Dict[str, float]] = None
+    track_pans: Optional[Dict[str, float]] = None
+    master_volume: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    subtitle_track_styles: Optional[Dict[str, Dict[str, object]]] = None
+    subtitle_style: Optional[SubtitleStyle] = None
     id: str
     name: str = "时间线01"
     clips: List[TimelineClip] = Field(default_factory=list)
@@ -459,6 +513,22 @@ class ProjectState(BaseModel):
             "standard": None,
         }
     )
+
+
+    def snapshot_sequence(self) -> TimelineSequence:
+        data = {key: getattr(self, key) for key in TimelineSequence.model_fields if key not in ("id", "name")}
+        return TimelineSequence(id=self.active_sequence_id, name=self.active_sequence_name, **data).model_copy(deep=True)
+
+    def for_sequence(self, sequence_id: Optional[str]) -> "ProjectState":
+        if not sequence_id or sequence_id == self.active_sequence_id:
+            return self
+        seq = next((s for s in self.sequences if s.id == sequence_id), None)
+        if seq is None:
+            raise ValueError(f"找不到指定时间线 {sequence_id}")
+        return self.model_copy(update={
+            "active_sequence_id": seq.id, "active_sequence_name": seq.name,
+            **{k: v for k, v in seq.model_copy(deep=True) if k not in ("id", "name") and v is not None},
+        })
 
 
 class ExtractAudioRequest(BaseModel):
@@ -622,7 +692,10 @@ class AddPresetRequest(BaseModel):
 
 
 class CleanCacheRequest(BaseModel):
-    targets: List[Literal["proxies", "thumbs", "exports"]] = Field(default_factory=lambda: ["proxies", "thumbs"])
+    model_config = {"extra": "forbid"}
+    targets: List[Literal["proxies", "thumbs", "exports"]] = Field(min_length=1, max_length=2)
+    project_id: Optional[str] = Field(default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
+    token: Optional[str] = Field(default=None, max_length=128, pattern=r"^[a-zA-Z0-9_-]+$")
 
 
 class AutoReframeRequest(BaseModel):
@@ -686,6 +759,15 @@ class PrivacyBlurRequest(BaseModel):
     radius: float = Field(default=0.14, ge=0.04, le=0.4)
     strength: int = Field(default=24, ge=8, le=60)
     track_motion: bool = True
+
+
+class ObjectRemovalRequest(BaseModel):
+    clip_id: str
+    x: float = Field(default=0.76, ge=0.0, le=0.96)
+    y: float = Field(default=0.05, ge=0.0, le=0.96)
+    w: float = Field(default=0.18, ge=0.02, le=0.7)
+    h: float = Field(default=0.08, ge=0.02, le=0.7)
+    mode: Literal["delogo", "tracked_patch"] = "delogo"
 
 
 class ExportBatchSequencesRequest(BaseModel):

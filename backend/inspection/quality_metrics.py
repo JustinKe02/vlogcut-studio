@@ -24,6 +24,7 @@ import numpy as np
 from PIL import Image
 
 from config import FFMPEG_BIN
+from media.analysis_source import resolve_analysis_source
 from inspection_schemas import FrameAnalysis, QualityMetrics, SceneSegment
 from models import MediaAsset
 
@@ -534,7 +535,7 @@ def analyze_segment_quality(
         pair_mags: List[float] = []
     else:
         strip = _decode_gray_motion_strip(
-            asset.source_path,
+            resolve_analysis_source(asset),
             seg.source_start,
             seg.source_end,
             w=_MOTION_W,

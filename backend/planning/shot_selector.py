@@ -297,16 +297,11 @@ def _greedy_diverse_select(
     return chosen, used_sec
 
 
-def select_shots_for_plan(
+def eligible_shots(
     segments: List[SceneSegment],
     req: GenerateEditPlanRequest,
 ) -> Tuple[List[SceneSegment], List[str]]:
-    """
-    Select an explainable, diverse subset of SceneSegments for an EditPlan.
-
-    Returns `(selected_segments, warnings)`.
-    """
-    profile = get_vlog_profile(req.vlog_mode)
+    """Apply reviewer decisions before either ranking strategy sees candidates."""
     warnings: List[str] = []
 
     if not segments:
@@ -345,6 +340,19 @@ def select_shots_for_plan(
             warnings.append("已开启「仅使用已保留(KEEP)镜头」，但当前工程没有任何 KEEP 镜头，请先标记保留镜头。")
         else:
             warnings.append("当前筛选条件下没有可用镜头。")
+        return [], warnings
+
+    return eligible, warnings
+
+
+def select_shots_for_plan(
+    segments: List[SceneSegment],
+    req: GenerateEditPlanRequest,
+) -> Tuple[List[SceneSegment], List[str]]:
+    """Select an explainable, diverse subset of SceneSegments for an EditPlan."""
+    profile = get_vlog_profile(req.vlog_mode)
+    eligible, warnings = eligible_shots(segments, req)
+    if not eligible:
         return [], warnings
 
     # 3. Suppress duplicate-group non-recommended siblings (never touching user KEEP)

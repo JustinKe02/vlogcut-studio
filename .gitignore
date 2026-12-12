@@ -1,5 +1,6 @@
 # Personal media, drafts, exports, and review fixtures
 /projects/
+/music_library/
 /user_presets.json
 
 # Downloaded AI models and local runtimes

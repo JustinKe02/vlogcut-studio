@@ -44,7 +44,7 @@ export const AudioMixerDrawer: React.FC = () => {
   const masterVol = project.master_volume ?? 1.0
 
   return (
-    <div className="fixed bottom-4 right-4 z-40 w-[min(92vw,680px)] bg-[#14161B]/98 border border-[#2C303B] rounded-xl shadow-2xl backdrop-blur-md overflow-hidden select-none">
+    <div className="fixed bottom-4 right-4 z-50 w-[min(92vw,680px)] bg-[#14161B]/98 border border-[#2C303B] rounded-xl shadow-2xl backdrop-blur-md overflow-hidden select-none">
       <div className="h-9 px-3.5 border-b border-[#242730] bg-[#191B22] flex items-center justify-between">
         <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
           <Sliders className="w-3.5 h-3.5 text-[#00D4DA]" />

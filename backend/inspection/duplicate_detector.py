@@ -1,12 +1,8 @@
 """
 Duplicate & Near-Duplicate Segment Detector (`inspection/duplicate_detector.py`).
-Combines:
-  - 64-bit pHash similarity (0.45)
-  - Offline Chinese-CLIP visual embedding cosine similarity (0.40)
-  - Capture-time proximity bonus within 180s (0.10)
-  - Tag Jaccard similarity (0.05)
-  (Weights are automatically re-normalized when embeddings or pHashes are absent.)
-Clusters segments via Union-Find and picks `recommended_keep_segment` honoring user
+Requires ordered, one-to-one visual matches across the shot. CLIP, tags and
+capture time can support a match but can't turn a shared setting into a retake.
+Each pair within a group must match directly. Picks `recommended_keep_segment` honoring user
 KEEP / FAVORITE decisions first, then `0.6 * score.overall + 0.4 * quality.blur_score`.
 Strictly advisory: NEVER auto-deletes or auto-rejects any segment!
 """
@@ -14,6 +10,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from itertools import combinations
 from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
@@ -85,26 +82,69 @@ def _tag_jaccard(tags_a: Set[str], tags_b: Set[str]) -> float:
     return inter / float(union) if union > 0 else 0.0
 
 
-class _UnionFind:
-    def __init__(self, n: int) -> None:
-        self.parent = list(range(n))
-        self.rank = [0] * n
+def _ordered_hashes(frames: List[FrameAnalysis]) -> List[Optional[int]]:
+    """Keep invalid and blank frames in the coverage denominator, never as matches."""
+    values = []
+    for frame in sorted(frames, key=lambda f: f.timestamp_us):
+        try:
+            value = int(frame.phash, 16)
+        except (TypeError, ValueError):
+            value = 0
+        values.append(value if 0 < value < (1 << 64) - 1 else None)
+    return values
 
-    def find(self, x: int) -> int:
-        while self.parent[x] != x:
-            self.parent[x] = self.parent[self.parent[x]]
-            x = self.parent[x]
-        return x
 
-    def union(self, a: int, b: int) -> None:
-        ra, rb = self.find(a), self.find(b)
-        if ra == rb:
-            return
-        if self.rank[ra] < self.rank[rb]:
-            ra, rb = rb, ra
-        self.parent[rb] = ra
-        if self.rank[ra] == self.rank[rb]:
-            self.rank[ra] += 1
+def _sequence_similarity(
+    a: List[Optional[int]], b: List[Optional[int]], max_distance: int,
+) -> Optional[float]:
+    """Match at least two thirds of *both* sequences in order, without reusing a frame.
+
+    Keyframe counts are adaptive (up to eight). Longest common subsequence
+    tolerates a skipped sample, with lower total Hamming distance breaking ties.
+    """
+    required = (2 * max(len(a), len(b)) + 2) // 3
+    if not required or min(len(a), len(b)) < required:
+        return None
+    prev = [(0, 0)] * (len(b) + 1)
+    for i, left in enumerate(a):
+        row = [(0, 0)]
+        for j, right in enumerate(b):
+            best = max(prev[j + 1], row[-1])
+            if left is not None and right is not None:
+                distance = (left ^ right).bit_count()
+                if distance <= max_distance:
+                    matches, neg_dist = prev[j]
+                    best = max(best, (matches + 1, neg_dist - distance))
+            row.append(best)
+        prev = row
+        if prev[-1][0] + len(a) - i - 1 < required:
+            return None
+    matches, neg_dist = prev[-1]
+    return 1.0 + neg_dist / (64 * matches)
+
+
+_Edge = Tuple[float, float, float, float]
+
+
+def _direct_match_groups(edges: Dict[Tuple[int, int], _Edge]) -> List[List[int]]:
+    """Grow disjoint cliques from strongest pairs. A-B and B-C cannot imply A-C."""
+    neighbors: Dict[int, Set[int]] = {}
+    for a, b in edges:
+        neighbors.setdefault(a, set()).add(b)
+        neighbors.setdefault(b, set()).add(a)
+    used: Set[int] = set()
+    groups = []
+    for a, b in sorted(edges, key=lambda pair: -edges[pair][0]):
+        if a in used or b in used:
+            continue
+        group = {a, b}
+        candidates = (neighbors[a] & neighbors[b]) - used
+        for other in sorted(candidates):
+            if group <= neighbors[other]:
+                group.add(other)
+        used.update(group)
+        groups.append(sorted(group))
+    return groups
 
 
 def _segment_keep_priority(seg: SceneSegment) -> Tuple[int, int, int, float, float]:
@@ -146,14 +186,16 @@ def detect_duplicate_segments(
         return []
 
     emb_map = embeddings or {}
-    phashes_by_idx: List[List[str]] = []
+    phashes_by_idx: List[List[Optional[int]]] = []
+    actions_by_idx: List[Set[str]] = []
     embs_by_idx: List[Optional[np.ndarray]] = []
     ts_by_idx: List[Optional[float]] = []
     tags_by_idx: List[Set[str]] = []
 
     for seg in segments:
         flist = frames_by_seg.get(seg.segment_id, [])
-        phashes_by_idx.append([f.phash.strip() for f in flist if (f.phash or "").strip()])
+        phashes_by_idx.append(_ordered_hashes(flist))
+        actions_by_idx.append(set(seg.actions) - {"移动", "静止观赏"})
 
         raw_e = emb_map.get(seg.segment_id)
         if raw_e is not None:
@@ -169,72 +211,56 @@ def detect_duplicate_segments(
             tset.add(seg.scene_type)
         tags_by_idx.append(tset)
 
-    uf = _UnionFind(n)
-    # Track matched edge details per pair (i, j)
-    matched_edges: List[Tuple[int, int, float, float, float, float]] = []
+    matched_edges: Dict[Tuple[int, int], _Edge] = {}
 
     for i in range(n):
         for j in range(i + 1, n):
+            a, b = segments[i], segments[j]
+            if a.media_type != b.media_type:
+                continue
+            if actions_by_idx[i] and actions_by_idx[j] and actions_by_idx[i].isdisjoint(actions_by_idx[j]):
+                continue
+
             ph_a, ph_b = phashes_by_idx[i], phashes_by_idx[j]
-            ph_sim: Optional[float] = None
-            if ph_a and ph_b:
-                ph_sim = max(phash_similarity(a, b) for a in ph_a for b in ph_b)
+            single_video = a.media_type == "video" and max(len(ph_a), len(ph_b)) == 1
+            if single_video and max(a.source_end - a.source_start, b.source_end - b.source_start) > 3.5:
+                # Incomplete sampling of a longer shot is insufficient evidence.
+                continue
+            if a.media_type == "image":
+                max_distance = 10
+            elif single_video:
+                max_distance = 2
+            else:
+                max_distance = 6 if a.asset_id == b.asset_id else 8
+            ph_sim = _sequence_similarity(ph_a, ph_b, max_distance)
+            if ph_sim is None and (a.media_type == "video" or (ph_a and ph_b)):
+                continue
 
             e_a, e_b = embs_by_idx[i], embs_by_idx[j]
             emb_sim: Optional[float] = None
             if e_a is not None and e_b is not None and e_a.shape == e_b.shape:
                 emb_sim = max(0.0, min(1.0, float(np.dot(e_a, e_b))))
 
-            # Require at least one visual signal (pHash or CLIP embedding)
-            if ph_sim is None and emb_sim is None:
+            # Only allow a semantic-only match for effectively identical stills.
+            if ph_sim is None and (emb_sim is None or emb_sim < 0.995):
+                continue
+            if single_video and ph_sim < 1.0 and (emb_sim is None or emb_sim < 0.96):
                 continue
 
             time_sim = _time_proximity_score(segments[i], ts_by_idx[i], segments[j], ts_by_idx[j], 180.0)
             tag_sim = _tag_jaccard(tags_by_idx[i], tags_by_idx[j])
 
-            # Weighted combination with automatic re-normalization when one modality is missing
-            weighted_sum = 0.0
-            weight_total = 0.0
-            if ph_sim is not None:
-                weighted_sum += 0.45 * ph_sim
-                weight_total += 0.45
-            if emb_sim is not None:
-                weighted_sum += 0.40 * emb_sim
-                weight_total += 0.40
-            weighted_sum += 0.10 * time_sim + 0.05 * tag_sim
-            weight_total += 0.15
-
-            combined = weighted_sum / max(1e-6, weight_total)
+            # Metadata only boosts existing visual evidence. Missing time/tags
+            # should not disqualify exact copies with no embedding cache.
+            visual = ph_sim if ph_sim is not None else emb_sim
+            if ph_sim is not None and emb_sim is not None:
+                visual = 0.65 * ph_sim + 0.35 * emb_sim
+            combined = visual + (1.0 - visual) * (0.10 * time_sim + 0.05 * tag_sim)
             if combined >= similarity_threshold:
-                uf.union(i, j)
-                matched_edges.append(
-                    (
-                        i,
-                        j,
-                        combined,
-                        ph_sim if ph_sim is not None else 0.0,
-                        emb_sim if emb_sim is not None else 0.0,
-                        time_sim,
-                    )
-                )
-
-    # Group indices by Union-Find root
-    clusters: Dict[int, List[int]] = {}
-    for idx in range(n):
-        root = uf.find(idx)
-        clusters.setdefault(root, []).append(idx)
-
-    # Collect edge metrics per root cluster
-    edges_by_root: Dict[int, List[Tuple[float, float, float, float]]] = {}
-    for i, j, comb, ph_s, emb_s, tm_s in matched_edges:
-        root = uf.find(i)
-        edges_by_root.setdefault(root, []).append((comb, ph_s, emb_s, tm_s))
+                matched_edges[i, j] = (combined, ph_sim or 0.0, emb_sim or 0.0, time_sim)
 
     groups: List[DuplicateGroup] = []
-    for root, idxs in clusters.items():
-        if len(idxs) < 2:
-            continue
-
+    for idxs in _direct_match_groups(matched_edges):
         group_id = f"dup_{uuid.uuid4().hex[:8]}"
         group_segs = [segments[idx] for idx in idxs]
         best_seg = max(group_segs, key=_segment_keep_priority)
@@ -243,8 +269,8 @@ def detect_duplicate_segments(
             seg.duplicate_group_id = group_id
             seg.is_duplicate_recommended = seg.segment_id == best_seg.segment_id
 
-        e_list = edges_by_root.get(root, [])
-        avg_sim = round(sum(e[0] for e in e_list) / len(e_list), 4) if e_list else round(similarity_threshold, 4)
+        e_list = [matched_edges[pair] for pair in combinations(idxs, 2)]
+        avg_sim = round(sum(e[0] for e in e_list) / len(e_list), 4)
         ph_vals = [e[1] for e in e_list if e[1] > 0.0]
         emb_vals = [e[2] for e in e_list if e[2] > 0.0]
         tm_vals = [e[3] for e in e_list if e[3] > 0.0]
@@ -267,7 +293,7 @@ def detect_duplicate_segments(
         else:
             keep_note = "推荐保留综合评分与清晰度最高的版本"
 
-        reason = f"{'、'.join(reason_parts)}；{keep_note}（其余镜头仅作对比提示，不会自动删除）"
+        reason = f"{'、'.join(reason_parts)}。{keep_note}（其余镜头仅作对比提示，不会自动删除）"
 
         groups.append(
             DuplicateGroup(

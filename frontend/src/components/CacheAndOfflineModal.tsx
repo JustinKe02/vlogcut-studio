@@ -7,12 +7,12 @@ import {
   Lock,
   RefreshCw,
   ShieldCheck,
-  Trash2,
   WifiOff,
   X,
   Zap,
 } from 'lucide-react'
 import { api } from '../api/client'
+import { ProjectCachePanel } from './ProjectCachePanel'
 import { useEditorStore } from '../store/editorStore'
 import type { CacheStats, OfflineModelsStatus, VramStatus } from '../types'
 
@@ -23,15 +23,12 @@ export const CacheAndOfflineModal: React.FC = () => {
   const tasks = useEditorStore((s) => s.tasks)
   const pushTaskUpdate = useEditorStore((s) => s.pushTaskUpdate)
   const project = useEditorStore((s) => s.project)
-  const rebuildProjectProxies = useEditorStore((s) => s.rebuildProjectProxies)
 
   const [cache, setCache] = useState<CacheStats | null>(null)
   const [offline, setOffline] = useState<OfflineModelsStatus | null>(null)
   const [vram, setVram] = useState<VramStatus | null>(null)
   const [loading, setLoading] = useState(false)
-  const [cleaning, setCleaning] = useState(false)
   const [busyModel, setBusyModel] = useState<string | null>(null)
-  const [justCleanedProxies, setJustCleanedProxies] = useState(false)
 
   const refresh = async () => {
     setLoading(true)
@@ -53,7 +50,6 @@ export const CacheAndOfflineModal: React.FC = () => {
 
   useEffect(() => {
     if (cacheModalOpen) {
-      setJustCleanedProxies(false)
       refresh()
     }
   }, [cacheModalOpen])
@@ -69,25 +65,6 @@ export const CacheAndOfflineModal: React.FC = () => {
 
   if (!cacheModalOpen) return null
 
-  const handleClean = async (targets: Array<'proxies' | 'thumbs' | 'exports'>) => {
-    if (targets.includes('exports')) {
-      const ok = window.confirm('确定清理所有工程的历史导出成品 (MP4/SRT/封面) 吗？此操作不可撤销。')
-      if (!ok) return
-    }
-    setCleaning(true)
-    try {
-      const res = await api.cleanCache(targets)
-      setCache(res.cache)
-      if (targets.includes('proxies') || targets.includes('thumbs')) {
-        setJustCleanedProxies(true)
-      }
-      showToast(`已清理本地缓存，释放 ${res.freed_mb.toFixed(1)} MB（原素材与工程草稿完好无损）`, 'success')
-    } catch (e) {
-      showToast(`清理缓存失败: ${String(e)}`, 'error')
-    } finally {
-      setCleaning(false)
-    }
-  }
 
   const handleToggleStrictOffline = async () => {
     const next = !(offline?.strict_offline ?? false)
@@ -299,65 +276,7 @@ export const CacheAndOfflineModal: React.FC = () => {
             </div>
           </div>
 
-          {/* Local Workspace Cache Usage */}
-          {cache && (
-            <div className="bg-[#121318] border border-[#2A2E38] rounded-lg p-3 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-zinc-100 flex items-center gap-1.5">
-                  <ShieldCheck className="w-3.5 h-3.5 text-[#00D4DA]" />
-                  工作区缓存占用明细（总计 {cache.total_mb.toFixed(1)} MB）
-                </span>
-              </div>
-              <div className="grid grid-cols-5 gap-1.5 text-center">
-                {[
-                  { label: '流畅代理', val: cache.proxies_mb },
-                  { label: '缩略图', val: cache.thumbs_mb },
-                  { label: '音轨/波形', val: cache.audio_mb },
-                  { label: '导出成品', val: cache.exports_mb },
-                  { label: '本地模型', val: cache.models_mb },
-                ].map((c) => (
-                  <div key={c.label} className="bg-[#1A1C24] border border-[#282C38] rounded p-2">
-                    <div className="text-[10px] text-zinc-400">{c.label}</div>
-                    <div className="font-mono text-xs text-zinc-100 font-semibold mt-0.5">{c.val} MB</div>
-                  </div>
-                ))}
-              </div>
-              <div className="text-[10px] text-zinc-500 font-mono truncate" title={cache.models_dir}>
-                模型目录：{cache.models_dir}
-              </div>
-              <div className="flex flex-wrap gap-2 pt-0.5">
-                <button
-                  onClick={() => handleClean(['proxies', 'thumbs'])}
-                  disabled={cleaning}
-                  className="px-2.5 py-1.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 text-[11px] flex items-center gap-1"
-                >
-                  <Trash2 className="w-3 h-3" />
-                  <span>清理代理与缩略图缓存</span>
-                </button>
-                <button
-                  onClick={() => handleClean(['exports'])}
-                  disabled={cleaning}
-                  className="px-2.5 py-1.5 rounded bg-[#22252F] hover:bg-[#2B303D] border border-[#343948] text-zinc-200 text-[11px]"
-                >
-                  清理历史导出文件
-                </button>
-                {project && (justCleanedProxies || project.assets.some((a) => a.proxy_status !== 'done')) && (
-                  <button
-                    onClick={() => {
-                      rebuildProjectProxies([], false)
-                      setJustCleanedProxies(false)
-                    }}
-                    className="px-2.5 py-1.5 rounded bg-[#00D4DA]/20 hover:bg-[#00D4DA]/30 border border-[#00D4DA]/50 text-[#00D4DA] text-[11px] font-medium"
-                  >
-                    重建当前工程丢失代理
-                  </button>
-                )}
-              </div>
-              <div className="text-[10px] text-zinc-500">
-                * 清理代理缓存不会删除原始素材、工程草稿 (`project.json`) 或已下载的 AI 模型，且会自动同步状态防止黑屏。
-              </div>
-            </div>
-          )}
+          {cache && <ProjectCachePanel key={project?.id || 'none'} cache={cache} onChange={setCache} />}
         </div>
       </div>
     </div>

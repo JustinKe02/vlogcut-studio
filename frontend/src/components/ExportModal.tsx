@@ -1,3 +1,4 @@
+import './ExportModal.css'
 import React, { useEffect, useState } from 'react'
 import {
   AlertTriangle,
@@ -13,7 +14,7 @@ import {
   X,
 } from 'lucide-react'
 import { api } from '../api/client'
-import { useEditorStore } from '../store/editorStore'
+import { confirmedRevision, useEditorStore } from '../store/editorStore'
 import {
   isTauriDesktop,
   launchJianyingApp,
@@ -22,12 +23,27 @@ import {
   revealInExplorer,
 } from '../utils/nativeBridge'
 import { ExportPackagePanel } from './ExportPackage/ExportPackagePanel'
+import { LoudnessReport } from './SoundTools'
+import { mapSubtitlesToTimeline } from '../utils/timeline'
 
 function clampExportFps(raw?: number): 24 | 30 | 60 {
   if (!raw) return 60
   if (raw <= 25) return 24
   if (raw <= 40) return 30
   return 60
+}
+
+function fileSize(bytes: number) {
+  return bytes >= 1e9 ? (bytes/1e9).toFixed(2)+' GB' : Math.max(.01, bytes/1e6).toFixed(2)+' MB'
+}
+
+function FileReport({ data }: { data: unknown }) {
+  if (!data || typeof data !== 'object') return null
+  const v = data as Record<string, string | number | null>
+  return <span className="block text-teal-200 text-[11px] break-words">
+    已读取成片　{[v.resolution, v.fps && v.fps+' fps', v.video, v.pixel_format, v.audio, v.duration+' 秒',
+      fileSize(Number(v.size_bytes))].filter(Boolean).join(' · ')}
+  </span>
 }
 
 export const ExportModal: React.FC = () => {
@@ -51,6 +67,21 @@ export const ExportModal: React.FC = () => {
   const [logMode, setLogMode] = useState<'raw_log' | 'lut_baked'>('raw_log')
   const [jySubs, setJySubs] = useState(true)
   const [registerInJianying, setRegisterInJianying] = useState(true)
+  const [draftReport, setDraftReport] = useState<Awaited<ReturnType<typeof api.checkJianying>> | null>(null)
+  const [draftError, setDraftError] = useState('')
+  const [retryCheck, setRetryCheck] = useState(0)
+  useEffect(() => {
+    setDraftReport(null)
+    setDraftError('')
+    if (!exportModalOpen || !project || tab !== 'jianying') return
+    let current = true
+    const timer = window.setTimeout(() => {
+      api.checkJianying(project, logMode, jySubs)
+        .then(report => { if (current) setDraftReport(report) })
+        .catch(error => { if (current) setDraftError(error instanceof Error ? error.message : '检查失败') })
+    }, 160)
+    return () => { current = false; window.clearTimeout(timer) }
+  }, [exportModalOpen, project, tab, logMode, jySubs, retryCheck])
 
   // Direct export options (MP4 / MP3 / WAV / GIF + I/O Range + Codec/Audio/OutputDir)
   const [mp4Name, setMp4Name] = useState('')
@@ -82,7 +113,36 @@ export const ExportModal: React.FC = () => {
     }
   }, [exportModalOpen, exportModalTab, project?.id, systemInfo?.jianying_draft_dir])
 
+  const [check, setCheck] = useState<Awaited<ReturnType<typeof api.preflight>> | null>(null)
+  const [checkError, setCheckError] = useState('')
+  const hasIoRange = timelineIn !== null && timelineOut !== null && timelineOut > timelineIn
+  useEffect(() => {
+    if (!exportModalOpen || !project || tab !== 'mp4') return
+    let current = true
+    setCheck(null)
+    setCheckError('')
+    const timer = window.setTimeout(() => {
+      api.preflight(project, {
+        filename: mp4Name || project.name, output_dir: outputDir || null, export_format: exportFormat,
+        resolution, fps, quality, audio_bitrate: audioBitrate, codec, bit_depth: codec === 'prores' ? 10 : bitDepth, export_srt: exportSrt, burn_subtitles: burnSubtitles,
+        range_start: exportIoOnly && hasIoRange ? timelineIn : null,
+        range_end: exportIoOnly && hasIoRange ? timelineOut : null,
+      }).then(result => { if (current) setCheck(result) })
+        .catch(e => { if (current) setCheckError(String(e)) })
+    }, 250)
+    return () => { current = false; window.clearTimeout(timer) }
+  }, [exportModalOpen, project, tab, mp4Name, outputDir, exportFormat, codec, bitDepth,
+    resolution, fps, quality, audioBitrate, exportSrt, burnSubtitles, exportIoOnly, hasIoRange, timelineIn, timelineOut])
+
+  const subtitleCount = React.useMemo(() => exportModalOpen && project && tab === 'mp4'
+    ? mapSubtitlesToTimeline(project).filter(s => s.text).length : 0, [exportModalOpen, project, tab])
   if (!exportModalOpen || !project) return null
+
+  const saveBeforeExport = async () => {
+    await flushPendingSave()
+    const state = useEditorStore.getState()
+    if (state.saveStatus !== 'saved' || state.project !== project) throw new Error('工程未保存或已更改，请重试')
+  }
 
   const activeTask = activeTaskId ? tasks.find((t) => t.id === activeTaskId) ?? null : null
   const isTaskBusy = activeTask?.status === 'running' || activeTask?.status === 'queued'
@@ -102,7 +162,7 @@ export const ExportModal: React.FC = () => {
 
   const handleExportJianying = async () => {
     try {
-      await flushPendingSave()
+      await saveBeforeExport()
       const task = await api.exportJianying(project.id, {
         draft_name: draftName || project.name,
         draft_root_dir: draftDir || undefined,
@@ -110,7 +170,7 @@ export const ExportModal: React.FC = () => {
         include_subtitles: jySubs,
         export_srt_copy: true,
         register_in_jianying: registerInJianying,
-      })
+      }, confirmedRevision(project))
       pushTaskUpdate(task)
       setActiveTaskId(task.id)
     } catch (e) {
@@ -136,11 +196,9 @@ export const ExportModal: React.FC = () => {
     }
   }
 
-  const hasIoRange = timelineIn !== null && timelineOut !== null && timelineOut > timelineIn + 0.05
-
   const handleExportMp4 = async () => {
     try {
-      await flushPendingSave()
+      await saveBeforeExport()
       const task = await api.exportMp4(project.id, {
         filename: mp4Name || project.name,
         output_dir: outputDir.trim() || null,
@@ -167,7 +225,7 @@ export const ExportModal: React.FC = () => {
   const handleBatchExportSequences = async () => {
     if (sequences.length <= 1) return
     try {
-      await flushPendingSave()
+      await saveBeforeExport()
       const task = await api.exportBatchSequences(
         project.id,
         sequences.map((s) => s.id),
@@ -203,63 +261,28 @@ export const ExportModal: React.FC = () => {
 
   return (
     <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-      <div className={`w-full ${tab === 'package' ? 'max-w-2xl' : 'max-w-xl'} max-h-[90vh] bg-[#181A1F] border border-[#2D313B] rounded-xl shadow-2xl overflow-hidden flex flex-col`}>
-        {/* Header */}
-        <div className="px-4 py-3 border-b border-[#262930] flex items-center justify-between shrink-0">
-          <div className="flex items-center gap-2">
-            <Download className="w-4 h-4 text-[#00D4DA]" />
-            <span className="font-semibold text-sm text-white">导出工程</span>
-            <span className="text-[11px] px-1.5 py-0.5 rounded bg-[#23262F] text-zinc-400">
-              {project.aspect_ratio} · {project.fps || 30}fps
-            </span>
-          </div>
-          <button
-            onClick={() => setExportModalOpen(false)}
-            className="p-1 rounded hover:bg-[#262A33] text-zinc-400 hover:text-white"
-          >
-            <X className="w-4 h-4" />
+      <div role="dialog" aria-modal="true" aria-labelledby="export-heading" className="vc-export-dialog" data-tab={tab}>
+        <div className="vc-export-heading">
+          <Download size={18} />
+          <h2 id="export-heading">导出</h2>
+          <span className="truncate" title={project.name}>{project.name}</span>
+          <span className="shrink-0">{project.aspect_ratio} · {project.fps || 30} fps</span>
+          <button className="vc-btn" aria-label="关闭导出窗口" onClick={() => setExportModalOpen(false)}>
+            <X size={17} />
           </button>
         </div>
-
-        {/* Tab Selector */}
-        <div className="p-3 pb-0 grid grid-cols-3 gap-2 shrink-0">
-          <button
-            onClick={() => setTab('package')}
-            className={`py-2 px-2 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
-              tab === 'package'
-                ? 'bg-emerald-500/15 border-emerald-400 text-emerald-300'
-                : 'bg-[#121316] border-[#262930] text-zinc-400 hover:text-zinc-200'
-            }`}
-          >
-            <Package className="w-4 h-4 shrink-0" />
-            <span className="truncate">精选素材包</span>
-          </button>
-          <button
-            onClick={() => setTab('mp4')}
-            className={`py-2 px-2 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
-              tab === 'mp4'
-                ? 'bg-[#00D4DA]/15 border-[#00D4DA] text-[#00D4DA]'
-                : 'bg-[#121316] border-[#262930] text-zinc-400 hover:text-zinc-200'
-            }`}
-          >
-            <Film className="w-4 h-4 shrink-0" />
-            <span className="truncate">直接渲染导出</span>
-          </button>
-          <button
-            onClick={() => setTab('jianying')}
-            className={`py-2 px-2 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
-              tab === 'jianying'
-                ? 'bg-[#00D4DA]/15 border-[#00D4DA] text-[#00D4DA]'
-                : 'bg-[#121316] border-[#262930] text-zinc-400 hover:text-zinc-200'
-            }`}
-          >
-            <Clapperboard className="w-4 h-4 shrink-0" />
-            <span className="truncate">一键导入剪映</span>
-          </button>
+        <div className="vc-export-tabs" role="group" aria-label="导出方式">
+          {([
+            ['mp4', '导出成片', Film],
+            ['jianying', '剪映草稿', Clapperboard],
+            ['package', '精选素材包', Package],
+          ] as const).map(([value, label, Icon]) => (
+            <button key={value} aria-pressed={tab === value} onClick={() => setTab(value)}>
+              <Icon size={16} />{label}
+            </button>
+          ))}
         </div>
-
-        {/* Body */}
-        <div className="p-4 space-y-3.5 overflow-y-auto flex-1">
+        <div key={tab} className="vc-export-body space-y-3.5">
           {tab === 'package' ? (
             <ExportPackagePanel />
           ) : tab === 'jianying' ? (
@@ -297,7 +320,7 @@ export const ExportModal: React.FC = () => {
                   >
                     <div className="text-xs font-semibold text-zinc-100">极速无损原片（推荐）</div>
                     <div className="text-[10px] text-zinc-400 mt-0.5 leading-relaxed">
-                      秒导出、零重编码，直接链接 10-bit Log 原片，进剪映后可自由套 LUT 精调色
+                      直接链接原片，可在剪映中重新调色。请保留原素材路径。
                     </div>
                   </button>
                   <button
@@ -310,22 +333,13 @@ export const ExportModal: React.FC = () => {
                   >
                     <div className="text-xs font-semibold text-zinc-100">10-bit 色彩预还原</div>
                     <div className="text-[10px] text-zinc-400 mt-0.5 leading-relaxed">
-                      将保留片段烘焙 10-bit 3D LUT / 调色后导出为 Rec.709，进剪映即见成色
+                      为启用 LUT 的普通视频预渲染色彩。已渲染的参数无法在剪映中拆开调整。
                     </div>
                   </button>
                 </div>
               </div>
 
               <div className="bg-[#121316] border border-[#262930] rounded-lg p-2.5 text-[11px] text-zinc-400 space-y-1">
-                <div className="text-zinc-200 font-medium">导出草稿将完整保留（无缝进剪映精剪）：</div>
-                <div>
-                  • 主轨切点（含非磁吸间隙与复合片段展开）、倍速、转场、V2~V8 多视频轨 +{' '}
-                  <span className="text-[#00D4DA]">照片原生裁剪比例</span>
-                </div>
-                <div>
-                  • <span className="text-cyan-300">A1 纯人声轨</span> 与{' '}
-                  <span className="text-amber-300">A2 背景音轨</span> 及 A1~A8 独立音频轨，进剪映随时微调
-                </div>
                 <label className="flex items-center gap-2 pt-1 text-zinc-200 cursor-pointer">
                   <input
                     type="checkbox"
@@ -345,32 +359,64 @@ export const ExportModal: React.FC = () => {
                   <span>自动注册到剪映草稿首页并生成封面（打开剪映直接可见）</span>
                 </label>
               </div>
+              <div className="vc-preflight" aria-live="polite" data-draft-check>
+                <div className="flex items-center justify-between gap-2">
+                  <strong>剪映交接检查 · {project.active_sequence_name || '当前序列'}</strong>
+                  <button className="vc-btn" onClick={() => setRetryCheck(n => n + 1)}>重新检查</button>
+                </div>
+                {draftError ? <div className="text-rose-300 break-words">{draftError}</div> : !draftReport ?
+                  <span>正在核对轨道和原片…</span> : <>
+                  <div>{draftReport.clip_count} 段画面 · {draftReport.audio_count} 段独立音频 · {draftReport.subtitle_count} 条字幕</div>
+                  {draftReport.errors.map(e => <div key={e} className="text-rose-300 break-words">{e}</div>)}
+                  {draftReport.warnings.map(w => <div key={w} className="text-amber-300 break-words">{w}</div>)}
+                  {!draftReport.errors.length && !draftReport.warnings.length &&
+                    <span className="text-teal-300">未发现已知转换限制。导入剪映后请核对切点、转场和画面。</span>}
+                </>}
+              </div>
             </>
           ) : (
             <>
+              <div className="vc-preflight" aria-live="polite">
+                <div className="flex flex-wrap justify-between gap-x-2 text-zinc-300">
+                  <strong className="flex gap-2 items-center">
+                    {checkError || !!check?.errors.length ? <AlertTriangle className="text-rose-300" size={15} />
+                      : check?.warnings.length ? <AlertTriangle className="text-amber-300" size={15} />
+                      : check ? <CheckCircle2 className="text-[var(--vc-mint)]" size={15} />
+                      : <Loader2 className="animate-spin" size={15} />}
+                    当前序列预检
+                  </strong>
+                  {check ? <span>{check.aspect} · {check.duration.toFixed(2)} 秒 · 可用 {check.free_gb ?? '—'} GB</span>
+                    : <span>{checkError ? '预检失败' : '正在检查…'}</span>}
+                </div>
+                {check && <div className="flex flex-wrap gap-x-3">
+                  <span>预计成片 {fileSize(check.estimated_bytes)}</span>
+                  {check.temp_bytes > 0 && <span>工程盘临时文件约 {fileSize(check.temp_bytes)}</span>}
+                  <span>轨道 {check.tracks.join(' · ') || '无'}</span>
+                </div>}
+                {checkError && <div className="text-rose-300 break-words">{checkError}</div>}
+                {check?.errors.map(e => <div key={e} className="text-rose-300 break-words">{e}</div>)}
+                {check?.warnings.map(w => <div key={w} className="text-amber-300 break-words">{w}</div>)}
+              </div>
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
                   <label className="block text-[11px] text-zinc-400 mb-1">导出文件名</label>
                   <input
+                    aria-label="导出文件名"
                     value={mp4Name}
                     onChange={(e) => setMp4Name(e.target.value)}
                     className="w-full bg-[#121316] border border-[#2D313B] focus:border-[#00D4DA] rounded-md px-2.5 py-1.5 text-xs text-zinc-100 outline-none"
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] text-zinc-400 mb-1">导出格式（成片/音频/动图）</label>
-                  <div className="grid grid-cols-4 gap-1">
+                  <label className="block text-[11px] text-zinc-400 mb-1">导出格式</label>
+                  <div className="vc-formats grid grid-cols-4 gap-1">
                     {(['mp4', 'mp3', 'wav', 'gif'] as const).map((fmt) => (
                       <button
                         key={fmt}
                         onClick={() => setExportFormat(fmt)}
-                        className={`py-1.5 rounded text-[11px] font-mono uppercase border transition ${
-                          exportFormat === fmt
-                            ? 'bg-[#00D4DA]/20 border-[#00D4DA] text-[#00D4DA] font-semibold'
-                            : 'bg-[#121316] border-[#2A2D35] text-zinc-400 hover:text-zinc-200'
-                        }`}
+                        aria-pressed={exportFormat === fmt}
                       >
-                        {fmt}
+                        {fmt === 'mp4' && codec === 'prores' ? 'MOV' : fmt}
                       </button>
                     ))}
                   </div>
@@ -380,12 +426,14 @@ export const ExportModal: React.FC = () => {
               {/* Custom Output Directory */}
               <div>
                 <label className="block text-[11px] text-zinc-400 mb-1">
-                  输出目录（留空则保存至当前工程 exports 文件夹）
+                  输出目录 <span className="text-[var(--vc-dim)]">· 留空保存在工程的 exports 文件夹</span>
                 </label>
                 <div className="flex gap-1.5">
                   <input
+                    aria-label="输出目录"
                     value={outputDir}
                     onChange={(e) => setOutputDir(e.target.value)}
+                    title={outputDir || (systemInfo?.projects_dir ? `${systemInfo.projects_dir}\\${project.id}\\exports` : undefined)}
                     placeholder={
                       systemInfo?.projects_dir
                         ? `${systemInfo.projects_dir}\\${project.id}\\exports`
@@ -410,7 +458,7 @@ export const ExportModal: React.FC = () => {
                 <span className="text-zinc-300">
                   导出范围：
                   {hasIoRange
-                    ? `已设 I/O 选区 (${timelineIn!.toFixed(1)}s → ${timelineOut!.toFixed(1)}s)`
+                    ? `已设 I/O 选区 (${timelineIn!.toFixed(3)}s → ${timelineOut!.toFixed(3)}s)`
                     : '整条时间线（按 I / O 键可设选区）'}
                 </span>
                 {hasIoRange && (
@@ -455,7 +503,7 @@ export const ExportModal: React.FC = () => {
                   </div>
 
                   <div>
-                    <label className="block text-[11px] text-zinc-400 mb-1">编码格式 (Codec)</label>
+                    <label className="block text-[11px] text-zinc-400 mb-1">视频编码</label>
                     <select
                       value={codec}
                       onChange={(e) => {
@@ -486,7 +534,7 @@ export const ExportModal: React.FC = () => {
                   </div>
 
                   <div>
-                    <label className="block text-[11px] text-zinc-400 mb-1">码率画质档位</label>
+                    <label className="block text-[11px] text-zinc-400 mb-1">画质与码率</label>
                     <select
                       value={quality}
                       onChange={(e) => setQuality(e.target.value as 'high' | 'medium' | 'low')}
@@ -499,7 +547,7 @@ export const ExportModal: React.FC = () => {
                   </div>
 
                   <div>
-                    <label className="block text-[11px] text-zinc-400 mb-1">音频码率 (AAC)</label>
+                    <label className="block text-[11px] text-zinc-400 mb-1">音频码率 · AAC</label>
                     <select
                       value={audioBitrate}
                       onChange={(e) =>
@@ -553,9 +601,19 @@ export const ExportModal: React.FC = () => {
                       className="accent-[#00D4DA]"
                     />
                     <span>
-                      将当前样式字幕（含卡拉OK逐词高亮与双语样式）烧录进画面
+                      将字幕烧录进画面
                     </span>
                   </label>
+                )}
+                {(exportFormat === 'mp4' || exportFormat === 'gif') && burnSubtitles && subtitleCount > 0 &&
+                (!project.subtitle_style.enabled || project.track_muted?.T || project.subtitle_style.animation === 'karaoke') && (
+                  <div className="text-[11px] text-zinc-400 leading-5">
+                    {!project.subtitle_style.enabled
+                      ? '全局字幕已关闭，本次不会烧录。请先在字幕样式中启用。'
+                      : project.track_muted?.T
+                        ? '字幕轨已静音，本次不会烧录字幕。'
+                        : '卡拉 OK 跟随逐词时间戳。缺少时间戳或改字后无法匹配时，按句长逐字高亮。'}
+                  </div>
                 )}
                 <label className="flex items-center gap-2 cursor-pointer">
                   <input
@@ -623,7 +681,7 @@ export const ExportModal: React.FC = () => {
                   {batchOutputs.length > 0 && (
                     <div className="space-y-1 pt-1">
                       <div className="text-zinc-200 font-medium">
-                        已批量导出 {batchOutputs.length} 个序列：
+                        已批量导出 {batchOutputs.length} 个序列
                       </div>
                       {batchOutputs.map((out, idx) => (
                         <div
@@ -631,7 +689,8 @@ export const ExportModal: React.FC = () => {
                           className="flex items-center justify-between gap-2 bg-[#181B22] rounded px-2 py-1 text-[10px]"
                         >
                           <span className="truncate text-zinc-300">
-                            {out.sequence_name || `序列 ${idx + 1}`}: {out.mp4_path}
+                            {out.sequence_name || `序列 ${idx + 1}`} · {out.mp4_path}
+                            <FileReport data={(out as { verified?: unknown }).verified} />
                           </span>
                           {isTauriDesktop() && out.mp4_path ? (
                             <button
@@ -653,11 +712,15 @@ export const ExportModal: React.FC = () => {
                       ))}
                     </div>
                   )}
+                  <FileReport data={activeTask.result.verified} />
+                  <LoudnessReport data={activeTask.result.loudness} />
+                  {batchOutputs.map((out, i) => <LoudnessReport key={i} name={out.sequence_name}
+                    data={(out as { loudness?: unknown }).loudness} />)}
                   {resultWarnings.length > 0 && (
                     <div className="bg-amber-500/10 border border-amber-500/35 rounded-md p-2 text-[10px] text-amber-200 space-y-1">
                       <div className="flex items-center gap-1 font-semibold">
                         <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                        <span>剪映格式兼容提示 ({resultWarnings.length})</span>
+                        <span>导出提示 ({resultWarnings.length})</span>
                       </div>
                       <ul className="list-disc pl-4 space-y-0.5 text-amber-200/90">
                         {resultWarnings.map((w, i) => (
@@ -719,12 +782,12 @@ export const ExportModal: React.FC = () => {
         </div>
 
         {/* Footer */}
-        <div className="px-4 py-3 border-t border-[#262930] bg-[#141519] flex items-center justify-between gap-2 shrink-0">
+        <div className="vc-export-footer">
           <div>
             {tab === 'mp4' && sequences.length > 1 && (
               <button
                 onClick={handleBatchExportSequences}
-                disabled={isTaskBusy}
+                disabled={isTaskBusy || !check || check.errors.length > 0}
                 className="px-2.5 py-1.5 rounded-md bg-violet-500/15 hover:bg-violet-500/25 border border-violet-500/40 disabled:opacity-50 text-violet-200 text-xs font-medium flex items-center gap-1.5 transition"
                 title="依次渲染并导出当前工程下的全部多序列"
               >
@@ -759,12 +822,13 @@ export const ExportModal: React.FC = () => {
             {tab !== 'package' && (
               <button
                 onClick={tab === 'jianying' ? handleExportJianying : handleExportMp4}
-                disabled={isTaskBusy}
-                className="px-4 py-1.5 rounded-md bg-[#00D4DA] hover:bg-[#22E5EA] disabled:opacity-50 text-[#090B0E] font-semibold text-xs transition"
+                disabled={isTaskBusy || (tab === 'mp4' ? !check || check.errors.length > 0 :
+                  !draftReport || draftReport.errors.length > 0)}
+                className="vc-primary"
               >
                 {tab === 'jianying'
-                  ? '立即生成剪映草稿'
-                  : `开始渲染导出 ${exportFormat === 'mp4' && codec === 'prores' ? 'MOV' : exportFormat.toUpperCase()}`}
+                  ? '生成剪映草稿'
+                  : `导出 ${exportFormat === 'mp4' && codec === 'prores' ? 'MOV' : exportFormat.toUpperCase()}`}
               </button>
             )}
           </div>

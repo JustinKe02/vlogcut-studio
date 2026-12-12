@@ -69,6 +69,35 @@ _QUERY_TAG_HINTS: Dict[str, List[str]] = {
     "暗": ["underexposed", "夜景"],
 }
 
+# Compound queries must describe the same shot. Synonyms are alternatives
+# within a concept. A single match for "夜" cannot satisfy "夜间骑行".
+_CONCEPTS = (
+    ("夜间", "夜里", "夜晚", "夜景", "夜色", "灯火", "夜骑", "晚上"),
+    ("骑行", "骑车", "骑着", "夜骑", "骑单车", "骑自行车"),
+    ("林荫道", "林阴道", "树荫", "绿树成荫", "树木成荫", "树影", "林荫"),
+    ("隧道", "涵洞", "地下通道"),
+    ("包裹", "快递", "纸箱"),
+    ("货架", "置物架"),
+    ("手机", "智能机"),
+    ("楼梯", "楼道", "楼梯间", "楼梯口"),
+    ("红灯", "绿灯", "红绿灯", "信号灯", "交通灯"),
+    ("路口", "十字街头", "交叉口"),
+    ("斑马线", "人行横道"),
+    ("海边", "海滩", "沙滩", "海岸", "海面", "大海", "海浪"),
+    ("吃饭", "用餐", "进餐", "吃东西", "美食", "餐桌", "食物"),
+    ("日落", "夕阳", "晚霞", "落日"),
+    ("雨后", "雨天", "湿漉漉", "下雨", "雨中", "雨水", "积水", "湿润", "湿滑"),
+)
+
+
+def query_concepts(text: str) -> list[tuple[str, ...]]:
+    return [group for group in _CONCEPTS if any(term in text for term in group)]
+
+
+def supports_concepts(groups: list[tuple[str, ...]], evidence: str) -> bool:
+    return all(any(term in evidence for term in group) for group in groups)
+
+
 _MOTION_ZH = {
     "static": "固定",
     "pan": "平移",
@@ -226,7 +255,7 @@ def _extract_query_terms(query: str) -> List[str]:
 def _expanded_tags_for_query(q_low: str, terms: List[str]) -> Set[str]:
     hints: Set[str] = set()
     for kw, mapped in _QUERY_TAG_HINTS.items():
-        if kw in q_low or any(kw in t for t in terms):
+        if kw == q_low or (len(kw) >= 2 and kw in q_low):
             hints.update(mapped)
     return hints
 
@@ -241,10 +270,11 @@ def _calibrate_visual_similarity(
     Combines corpus-relative z-score calibration with an absolute cosine floor so neither
     random noise nor raw cosine values are presented as probabilities.
     """
-    z = (raw_sim - mean_sim) / max(0.025, std_sim)
-    rel_prob = 1.0 / (1.0 + math.exp(-1.25 * (z - 0.35)))
-    abs_factor = _clamp((raw_sim - 0.16) / 0.16, 0.0, 1.0)
-    calibrated = (0.55 * rel_prob + 0.45 * abs_factor) * (0.35 + 0.65 * abs_factor)
+    z = (raw_sim - mean_sim) / max(0.012, std_sim)
+    rel_prob = 1.0 / (1.0 + math.exp(-1.3 * (z - 1.9)))
+    # Chinese-CLIP has a high common cosine baseline even for unrelated
+    # scenes. Absolute similarity can attenuate, never establish, a match.
+    calibrated = rel_prob * _clamp((raw_sim - 0.16) / 0.11, 0.0, 1.0)
     return round(_clamp(calibrated, 0.05, 0.92), 4)
 
 
@@ -276,6 +306,7 @@ def search_segments_hybrid(
 
     q_low = q.lower()
     terms = _extract_query_terms(q)
+    concepts = query_concepts(q_low)
     expanded_hints = _expanded_tags_for_query(q_low, terms)
     assets_by_id = {a.id: a for a in (project.assets or [])}
 
@@ -346,7 +377,9 @@ def search_segments_hybrid(
             clip_used = True
             matched_ids: List[str] = []
             vecs: List[np.ndarray] = []
-            for seg in candidate_segments:
+            # Estimate a query baseline on the entire project. Filtering down
+            # to one selected clip must not inflate its relevance.
+            for seg in segments:
                 v = emb_map.get(seg.segment_id)
                 if v is not None and v.shape == q_vec.shape:
                     matched_ids.append(seg.segment_id)
@@ -355,11 +388,11 @@ def search_segments_hybrid(
             if vecs:
                 mat = np.stack(vecs, axis=0)
                 sims = (mat @ q_vec).astype(np.float64)
-                if sims.size >= 3:
-                    mean_sim = float(np.mean(sims))
-                    std_sim = max(0.025, float(np.std(sims)))
+                if sims.size >= 5:
+                    mean_sim = float(np.median(sims))
+                    std_sim = max(0.012, 1.4826 * float(np.median(np.abs(sims - mean_sim))))
                 else:
-                    mean_sim = 0.22
+                    mean_sim = 0.35
                     std_sim = 0.04
                 for sid, raw_s in zip(matched_ids, sims.tolist()):
                     visual_raw_map[sid] = round(float(raw_s), 4)
@@ -436,10 +469,23 @@ def search_segments_hybrid(
 
         summary_l = (seg.summary or "").lower()
         asset_name_l = (seg.asset_name or "").lower()
-        if q_low in summary_l or q_low in asset_name_l:
-            tag_score = max(tag_score, 0.78)
+        direct = q_low in summary_l or q_low in asset_name_l or t_score >= 0.92
+        evidence = " ".join([summary_l, *(tok for tok, _ in meta_tokens), *seg_transcripts[seg.segment_id]])
+        if concepts and not direct and not supports_concepts(concepts, evidence):
+            # When shot descriptions exist, don't silently recommend a known
+            # but absent subject by ranking the least unrelated embedding.
+            if seg.caption_key or len(concepts) > 1:
+                continue
+            tag_score = 0.0
+            matched_tags.clear()
+        elif concepts:
+            tag_score = max(tag_score, 0.76)
             if not matched_tags:
-                matched_tags.append(seg.scene_type if seg.scene_type != "unknown" else "摘要匹配")
+                matched_tags.append("描述匹配")
+        if q_low in summary_l or q_low in asset_name_l:
+            tag_score = max(tag_score, 0.88)
+            if not matched_tags:
+                matched_tags.append("镜头描述" if q_low in summary_l else "文件名")
 
         if tag_score > 0.0:
             matched_channels.append("tag")
@@ -450,10 +496,10 @@ def search_segments_hybrid(
         vis_cal = visual_cal_map.get(seg.segment_id, 0.0)
         vis_score = 0.0
         # Keep meaningful visual matches (floor on raw cosine + calibrated threshold)
-        if raw_sim is not None and raw_sim >= 0.19 and (vis_cal >= 0.30 or (matched_channels and vis_cal >= 0.20)):
+        if raw_sim is not None and raw_sim >= 0.19 and (vis_cal >= 0.62 or (matched_channels and vis_cal >= 0.20)):
             vis_score = vis_cal
             matched_channels.append("visual")
-            reasons.append(f"视觉语义匹配（校准可信度 {int(round(vis_cal * 100))}%，原始余弦 {raw_sim:.2f}）")
+            reasons.append(f"视觉语义匹配（相对分 {int(round(vis_cal * 100))}，原始余弦 {raw_sim:.2f}）")
 
         if not matched_channels:
             continue
@@ -462,7 +508,7 @@ def search_segments_hybrid(
         channel_scores = sorted([s for s in (t_score, tag_score, vis_score) if s > 0.0], reverse=True)
         fused = channel_scores[0]
         if len(channel_scores) >= 2:
-            fused = min(0.97, fused + 0.12 * channel_scores[1] + (0.04 * channel_scores[2] if len(channel_scores) >= 3 else 0.0))
+            fused += (1.0 - fused) * (0.6 * channel_scores[1] + (0.25 * channel_scores[2] if len(channel_scores) >= 3 else 0.0))
 
         source_type = "hybrid" if len(matched_channels) >= 2 else matched_channels[0]
         calibrated_confidence = round(_clamp(fused * 0.96, 0.15, 0.96), 4)

@@ -1,3 +1,4 @@
+import { penLayer } from './PenMask'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
@@ -21,17 +22,21 @@ import {
 } from 'lucide-react'
 import { api } from '../api/client'
 import { useEditorStore } from '../store/editorStore'
+import { splitEmphasis } from '../utils/lyrics'
 import type {
   AudioEqPreset,
   BgmClip,
   ColorSettings,
   MediaAsset,
+  ProjectState,
   SubtitleStyle,
   TextFontPreset,
+  TimelineClip,
   VoiceoverClip,
 } from '../types'
 import { resolveApiUrl } from '../utils/nativeBridge'
 import {
+  audioDuration,
   clipDuration,
   evaluateAudioVolume,
   evaluateClipAnimation,
@@ -39,14 +44,21 @@ import {
   findActiveAdjustmentAtTime,
   findActiveV1AtTime,
   findActiveVideoOverlaysAtTime,
-  formatTimecode,
+  formatFrameTime,
   getActiveSpeechWindows,
   getTimelineDuration,
   mapSubtitlesToTimeline,
   videoTrackRank,
   type ActiveClipHit,
 } from '../utils/timeline'
+import {
+  filmstripTime, filmstripTrim, previewSampleTime, sourceMonitorDuration, stepFrame, syncMediaTime,
+  transitionSample,
+} from '../utils/previewTiming'
 import { parseCubeLut, registerPreviewCanvas, WebGLLutRenderer, type ParsedCubeLut } from '../utils/webglLut'
+import { evaluateMaskAtLocalTime } from '../utils/maskKeyframes'
+import { VoiceFxProcessor } from '../utils/voiceFxAudio'
+import { OnCanvasMaskGizmo } from './OnCanvasMaskGizmo'
 
 const lutCache = new Map<string, ParsedCubeLut>()
 
@@ -153,6 +165,9 @@ function mergeAdjustmentColor(base: ColorSettings, adj?: ColorSettings | null): 
     wheel_highs_g: (base.wheel_highs_g || 0) + (adj.wheel_highs_g || 0),
     wheel_highs_b: (base.wheel_highs_b || 0) + (adj.wheel_highs_b || 0),
     wheel_highs_y: (base.wheel_highs_y || 0) + (adj.wheel_highs_y || 0),
+    relight_intensity: Math.min(1, (base.relight_intensity || 0) + (adj.relight_intensity || 0)),
+    relight_warmth: (adj.relight_intensity || 0) > 0.005 ? (adj.relight_warmth ?? 0.15) : (base.relight_warmth ?? 0.15),
+    relight_mode: (adj.relight_intensity || 0) > 0.005 ? (adj.relight_mode ?? 'portrait') : (base.relight_mode ?? 'portrait'),
   }
 }
 
@@ -207,7 +222,7 @@ const OverlayVideoTrackLayer: React.FC<{
   mutedByTrack: boolean
   trackVolume: number
   masterVolume: number
-  onMouseDown: (e: React.MouseEvent) => void
+  onMouseDown?: (e: React.MouseEvent) => void
   onCanvasMount: (track: string, canvas: HTMLCanvasElement | null) => void
   onReadyChange: (track: string, ready: boolean) => void
 }> = ({
@@ -236,6 +251,7 @@ const OverlayVideoTrackLayer: React.FC<{
   const imageRef = useRef<HTMLImageElement>(null)
   const vocalsRef = useRef<HTMLAudioElement>(null)
   const bgRef = useRef<HTMLAudioElement>(null)
+  const previousClipId = useRef<string | undefined>()
 
   const [vidReady, setVidReady] = useState(false)
   const [imgReady, setImgReady] = useState(false)
@@ -298,7 +314,7 @@ const OverlayVideoTrackLayer: React.FC<{
     const mediaEl: HTMLVideoElement | HTMLImageElement | null = cur.isImg ? img : vid
     const ok = cur.isImg
       ? Boolean(img && img.complete && img.naturalWidth > 0)
-      : Boolean(vid && vid.readyState >= 2 && vid.videoWidth > 0)
+      : Boolean(vid && !vid.seeking && vid.readyState >= 2 && vid.videoWidth > 0)
     if (!mediaEl || !ok) return
     ren.renderFrame(
       mediaEl,
@@ -306,7 +322,7 @@ const OverlayVideoTrackLayer: React.FC<{
       cur.globalLutBypass,
       cur.splitCompare,
       cur.splitPos,
-      cur.hit.clip.mask,
+      evaluateMaskAtLocalTime(cur.hit.clip.mask, cur.hit.clipLocalTime),
       cur.hit.clip.chroma_key,
       Boolean(cur.asset.alpha_packed),
       cur.hit.clip.transform.crop,
@@ -459,7 +475,8 @@ const OverlayVideoTrackLayer: React.FC<{
     const muteSpeed = Boolean(hit.clip.audio.mute_on_speedup && (hit.instantSpeed || hit.clip.speed || 1) >= 1.5)
     const allowAudio =
       Boolean(asset.has_audio) &&
-      (hit.clip.overlay_audio_enabled ?? true) &&
+      !hit.clip.sync_master_id &&
+      (hit.clip.track === 'V1' || (hit.clip.overlay_audio_enabled ?? true)) &&
       !mutedByTrack &&
       !muteSpeed &&
       shuttleSpeed > 0
@@ -491,6 +508,8 @@ const OverlayVideoTrackLayer: React.FC<{
     const ba = bgRef.current
     if (!vid) return
 
+    const cut = previousClipId.current !== hit?.clip.id
+    previousClipId.current = hit?.clip.id
     if (!hit || isImg || !vidSrc) {
       vid.pause()
       va?.pause()
@@ -500,29 +519,11 @@ const OverlayVideoTrackLayer: React.FC<{
       return
     }
 
-    const forceSeek = !isPlaying || shuttleSpeed < 0
-    if (vid.readyState >= 1 && (forceSeek || Math.abs(vid.currentTime - hit.sourceTime) > 0.28)) {
-      try {
-        vid.currentTime = hit.sourceTime
-      } catch {
-        // ignore
-      }
-    }
+    const forceSeek = cut || !isPlaying || shuttleSpeed < 0
+    syncMediaTime(vid, hit.sourceTime, forceSeek)
     if (useStems && va && ba && shuttleSpeed > 0) {
-      if (va.readyState >= 1 && (!isPlaying || Math.abs(va.currentTime - hit.sourceTime) > 0.25)) {
-        try {
-          va.currentTime = hit.sourceTime
-        } catch {
-          // ignore
-        }
-      }
-      if (ba.readyState >= 1 && (!isPlaying || Math.abs(ba.currentTime - hit.sourceTime) > 0.25)) {
-        try {
-          ba.currentTime = hit.sourceTime
-        } catch {
-          // ignore
-        }
-      }
+      syncMediaTime(va, hit.sourceTime, forceSeek || va.paused)
+      syncMediaTime(ba, hit.sourceTime, forceSeek || ba.paused)
     }
 
     if (isPlaying && shuttleSpeed > 0) {
@@ -594,17 +595,7 @@ const OverlayVideoTrackLayer: React.FC<{
         playsInline
         preload="auto"
         crossOrigin="anonymous"
-        onLoadedMetadata={() => {
-          const v = videoRef.current
-          const cur = latestRef.current
-          if (v && cur.hit) {
-            try {
-              v.currentTime = cur.hit.sourceTime
-            } catch {
-              // ignore
-            }
-          }
-        }}
+        onLoadedMetadata={(e) => syncMediaTime(e.currentTarget, latestRef.current.hit?.sourceTime ?? 0, true)}
         onLoadedData={() => {
           setVidReady(true)
           drawFrame()
@@ -635,8 +626,10 @@ const OverlayVideoTrackLayer: React.FC<{
         onError={() => setImgReady(false)}
         className="fixed -left-[9999px] top-0 w-px h-px opacity-0 pointer-events-none"
       />
-      <audio ref={vocalsRef} preload="auto" crossOrigin="anonymous" className="hidden" />
-      <audio ref={bgRef} preload="auto" crossOrigin="anonymous" className="hidden" />
+      <audio ref={vocalsRef} preload="auto" crossOrigin="anonymous" className="hidden"
+        onLoadedMetadata={(e) => syncMediaTime(e.currentTarget, latestRef.current.hit?.sourceTime ?? 0, true)} />
+      <audio ref={bgRef} preload="auto" crossOrigin="anonymous" className="hidden"
+        onLoadedMetadata={(e) => syncMediaTime(e.currentTarget, latestRef.current.hit?.sourceTime ?? 0, true)} />
 
       {showBlurBg && asset && (
         <div
@@ -660,7 +653,7 @@ const OverlayVideoTrackLayer: React.FC<{
       <div
         onMouseDown={hit ? onMouseDown : undefined}
         className={`absolute inset-0 flex items-center justify-center ${
-          hit && mediaSrcReady ? 'pointer-events-auto cursor-move' : 'pointer-events-none invisible'
+          hit && frameReady ? (onMouseDown ? 'pointer-events-auto cursor-move' : 'pointer-events-none') : 'pointer-events-none invisible'
         }`}
         style={{
           zIndex,
@@ -675,7 +668,7 @@ const OverlayVideoTrackLayer: React.FC<{
           className={`w-full h-full ${fitMode === 'cover' ? 'object-cover' : 'object-contain'} rounded ${
             selected
               ? 'ring-2 ring-[#00D4DA] shadow-2xl'
-              : scaleTotal < 0.98
+              : scaleTotal < 0.98 && onMouseDown
                 ? 'ring-1 ring-white/20 shadow-2xl'
                 : ''
           }`}
@@ -721,11 +714,15 @@ const MultiAudioTrackItem: React.FC<{
   const src = resolveApiUrl(bgm.audio_url)
   const s0 = bgm.source_start || 0
   const s1 = bgm.source_end > s0 ? bgm.source_end : bgm.duration
-  const spd = Math.max(0.5, Math.min(3.0, bgm.speed || 1.0))
-  const singleDur = Math.max(0.1, (s1 - s0) / spd)
+  const singleDur = audioDuration(bgm)
+  const spd = singleDur > 0 ? (s1 - s0) / singleDur : 1
   const effectiveDur = bgm.loop ? Math.max(singleDur, totalDuration - bgm.timeline_start) : singleDur
   const active =
-    !bgm.disabled && playhead >= bgm.timeline_start && playhead <= bgm.timeline_start + effectiveDur
+    !bgm.disabled && singleDur > 0 && playhead >= bgm.timeline_start && playhead < bgm.timeline_start + effectiveDur
+  const local = Math.max(0, playhead - bgm.timeline_start)
+  const loopIndex = bgm.loop && singleDur > 0 ? Math.floor(local / singleDur) : 0
+  const lastLoop = useRef(0)
+  const targetT = Math.min(s1, s0 + (local - loopIndex * singleDur) * spd)
 
   useEffect(() => {
     const el = aRef.current
@@ -751,12 +748,11 @@ const MultiAudioTrackItem: React.FC<{
   useEffect(() => {
     const el = aRef.current
     if (!el) return
-    if (!active || muted) {
+    if (!active || muted || shuttleSpeed < 0) {
       el.volume = 0
       el.pause()
       return
     }
-    const local = Math.max(0, playhead - bgm.timeline_start)
     let env = 1
     if (bgm.fade_in > 0.01 && local < bgm.fade_in) env = Math.min(env, local / bgm.fade_in)
     if (bgm.fade_out > 0.01 && effectiveDur - local < bgm.fade_out) {
@@ -811,16 +807,8 @@ const MultiAudioTrackItem: React.FC<{
       // ignore
     }
 
-    const spanSrc = Math.max(0.1, s1 - s0)
-    const offsetInSrc = bgm.loop ? (local * spd) % spanSrc : local * spd
-    const targetT = Math.min(bgm.duration, s0 + offsetInSrc)
-    if (el.readyState >= 1 && (!isPlaying || Math.abs(el.currentTime - targetT) > 0.35)) {
-      try {
-        el.currentTime = targetT
-      } catch {
-        // ignore
-      }
-    }
+    syncMediaTime(el, targetT, !isPlaying || el.paused || lastLoop.current !== loopIndex)
+    lastLoop.current = loopIndex
     if (isPlaying && shuttleSpeed > 0) el.play().catch(() => {})
     else el.pause()
   }, [
@@ -831,8 +819,9 @@ const MultiAudioTrackItem: React.FC<{
     shuttleSpeed,
     isSpeaking,
     bgm,
-    s0,
-    s1,
+    local,
+    targetT,
+    loopIndex,
     effectiveDur,
     spd,
     trackVolume,
@@ -840,7 +829,8 @@ const MultiAudioTrackItem: React.FC<{
     masterVolume,
   ])
 
-  return <audio ref={aRef} preload="auto" crossOrigin="anonymous" className="hidden" />
+  return <audio ref={aRef} preload="auto" crossOrigin="anonymous" className="hidden"
+    onLoadedMetadata={(e) => active && syncMediaTime(e.currentTarget, targetT, true)} />
 }
 
 /** Synced independent Voiceover track player supporting simultaneous overlapping voiceovers, fades, keyframes, EQ, pan & >100% gain! */
@@ -866,9 +856,11 @@ const MultiVoiceoverTrackItem: React.FC<{
   const src = resolveApiUrl(vo.audio_url)
   const s0 = vo.source_start ?? 0
   const s1 = vo.source_end && vo.source_end > s0 ? vo.source_end : vo.duration
-  const spd = Math.max(0.5, Math.min(3.0, vo.speed || 1.0))
-  const dur = Math.max(0.1, (s1 - s0) / spd)
-  const active = !vo.disabled && playhead >= vo.timeline_start && playhead <= vo.timeline_start + dur
+  const dur = audioDuration(vo)
+  const spd = dur > 0 ? (s1 - s0) / dur : 1
+  const active = !vo.disabled && playhead >= vo.timeline_start && playhead < vo.timeline_start + dur
+  const local = Math.max(0, playhead - vo.timeline_start)
+  const targetT = Math.min(s1, s0 + local * spd)
 
   useEffect(() => {
     const el = aRef.current
@@ -899,7 +891,6 @@ const MultiVoiceoverTrackItem: React.FC<{
       el.pause()
       return
     }
-    const local = Math.max(0, playhead - vo.timeline_start)
     let env = 1
     const fi = vo.fade_in || 0
     const fo = vo.fade_out || 0
@@ -951,22 +942,16 @@ const MultiVoiceoverTrackItem: React.FC<{
       // ignore
     }
 
-    const targetT = Math.min(vo.duration, s0 + local * spd)
-    if (el.readyState >= 1 && (!isPlaying || Math.abs(el.currentTime - targetT) > 0.3)) {
-      try {
-        el.currentTime = targetT
-      } catch {
-        // ignore
-      }
-    }
+    syncMediaTime(el, targetT, !isPlaying || el.paused)
     if (isPlaying && shuttleSpeed > 0) el.play().catch(() => {})
     else el.pause()
-  }, [active, muted, playhead, isPlaying, shuttleSpeed, vo, s0, dur, spd, trackVolume, trackPan, masterVolume])
+  }, [active, muted, local, targetT, isPlaying, shuttleSpeed, vo, dur, spd, trackVolume, trackPan, masterVolume])
 
-  return <audio ref={aRef} preload="auto" crossOrigin="anonymous" className="hidden" />
+  return <audio ref={aRef} preload="auto" crossOrigin="anonymous" className="hidden"
+    onLoadedMetadata={(e) => active && syncMediaTime(e.currentTarget, targetT, true)} />
 }
 
-export const PreviewPlayer: React.FC = () => {
+export const PreviewPlayer: React.FC<{onImport:()=>void}> = ({onImport}) => {
   const {
     project,
     selectedClipId,
@@ -989,15 +974,16 @@ export const PreviewPlayer: React.FC = () => {
     splitPos,
     previewFullscreen,
     trackMuted,
-    mutedSubTracks,
     trackHidden,
+    trackLocks,
     trackSolo,
     audioMixerOpen,
     trackPointPickMode,
+    removalBoxPickMode,
+    pickedRemovalBox,
+    showMaskGizmo,
     setPreviewMode,
     setSourcePlayhead,
-    setSourceIn,
-    setSourceOut,
     addAssetToTimeline,
     setPlayhead,
     setIsPlaying,
@@ -1009,11 +995,13 @@ export const PreviewPlayer: React.FC = () => {
     setAudioMixerOpen,
     setTrackPointPickMode,
     setPickedTrackPoint,
+    setRemovalBoxPickMode,
+    setPickedRemovalBox,
     openCoverMaker,
     openCropModal,
     pushUndoSnapshot,
-    trimClip,
     updateClipTransform,
+    updateClipMask,
     selectClip,
     selectSticker,
     selectOverlay,
@@ -1027,6 +1015,7 @@ export const PreviewPlayer: React.FC = () => {
   const rendererRef = useRef<WebGLLutRenderer | null>(null)
   const videoRef = useRef<HTMLVideoElement>(null)
   const imageRef = useRef<HTMLImageElement>(null)
+  const previousClipId = useRef<string | undefined>()
 
   // Multi-track V2..V8 overlay canvas registry & ready flags (for cover export, scopes & transform handles!)
   const overlayCanvasMapRef = useRef<Map<string, HTMLCanvasElement>>(new Map())
@@ -1049,6 +1038,7 @@ export const PreviewPlayer: React.FC = () => {
     lowEq: BiquadFilterNode
     highEq: BiquadFilterNode
     comp: DynamicsCompressorNode
+    voiceFx: VoiceFxProcessor
     v1Gain: GainNode
     v1Pan: StereoPannerNode
     bgGain: GainNode
@@ -1065,12 +1055,19 @@ export const PreviewPlayer: React.FC = () => {
   const [draggingSplit, setDraggingSplit] = useState(false)
   const [videoReady, setVideoReady] = useState(false)
   const [imageReady, setImageReady] = useState(false)
-  const [barDrag, setBarDrag] = useState<null | 'in' | 'out' | 'scrub'>(null)
+  const [barDrag, setBarDrag] = useState<{
+    mode: 'in' | 'out' | 'scrub'
+    asset: MediaAsset
+    duration: number
+    clip: TimelineClip | null
+    base: ProjectState
+  } | null>(null)
   const [vuLevel, setVuLevel] = useState<{ l: number; r: number }>({ l: 0, r: 0 })
 
   // Direct on-canvas drag, 4-corner scale & rotation knob interaction state
   const [canvasDrag, setCanvasDrag] = useState<{
     clipId: string
+    track: string
     mode: 'move' | 'scale' | 'rotate'
     startX: number
     startY: number
@@ -1081,6 +1078,7 @@ export const PreviewPlayer: React.FC = () => {
     centerX?: number
     centerY?: number
     startAngle?: number
+    scaleDirection?: number
   } | null>(null)
   const [itemDrag, setItemDrag] = useState<{
     kind: 'overlay' | 'sticker'
@@ -1094,10 +1092,11 @@ export const PreviewPlayer: React.FC = () => {
     origRot: number
   } | null>(null)
   const [editingOverlayId, setEditingOverlayId] = useState<string | null>(null)
+  const overlayTextEdited = useRef(false)
   const [snapGuide, setSnapGuide] = useState<{ x: boolean; y: boolean }>({ x: false, y: false })
 
   // Jianying Skimmer (预览轴): scrub preview live on hover without moving playhead
-  const effectiveTime =
+  const displayTime =
     previewMode === 'timeline' && skimmerEnabled && skimmerTime !== null && !isPlaying
       ? skimmerTime
       : playhead
@@ -1106,6 +1105,7 @@ export const PreviewPlayer: React.FC = () => {
     () => (project ? getTimelineDuration(project.clips, project) : 0),
     [project],
   )
+  const effectiveTime = previewSampleTime(displayTime, totalDuration, project?.fps || 30)
   const mappedSubtitles = useMemo(
     () => (project ? mapSubtitlesToTimeline(project) : []),
     [project],
@@ -1123,10 +1123,10 @@ export const PreviewPlayer: React.FC = () => {
     [project],
   )
 
-  const v1Hidden = Boolean(trackHidden['V1'])
+  const v1Hidden = previewMode === 'timeline' && Boolean(trackHidden['V1'])
   const activeHit = useMemo(
-    () => (project && !v1Hidden ? findActiveV1AtTime(project.clips, effectiveTime) : null),
-    [project, effectiveTime, v1Hidden],
+    () => (project && previewMode === 'timeline' && !v1Hidden ? findActiveV1AtTime(project.clips, effectiveTime) : null),
+    [project, previewMode, effectiveTime, v1Hidden],
   )
   const activeClip = previewMode === 'timeline' ? activeHit?.clip ?? null : null
 
@@ -1164,25 +1164,21 @@ export const PreviewPlayer: React.FC = () => {
   const activeEffects = useMemo(() => {
     if (!project || previewMode !== 'timeline' || trackHidden['FX']) return []
     return (project.effect_clips || []).filter(
-      (ef) => !ef.disabled && effectiveTime >= ef.timeline_start && effectiveTime <= ef.timeline_start + ef.duration,
+      (ef) => !ef.disabled && effectiveTime >= ef.timeline_start && effectiveTime < ef.timeline_start + ef.duration,
     )
   }, [project, previewMode, trackHidden, effectiveTime])
 
   const activeStickers = useMemo(() => {
     if (!project || previewMode !== 'timeline' || trackHidden['STK']) return []
     return (project.sticker_clips || []).filter(
-      (st) => !st.disabled && effectiveTime >= st.timeline_start && effectiveTime <= st.timeline_start + st.duration,
+      (st) => !st.disabled && effectiveTime >= st.timeline_start && effectiveTime < st.timeline_start + st.duration,
     )
   }, [project, previewMode, trackHidden, effectiveTime])
 
   const activeAsset = useMemo(() => {
     if (!project) return null
     if (previewMode === 'source') {
-      return (
-        project.assets.find((a) => a.id === sourcePreviewAssetId) ??
-        project.assets[0] ??
-        null
-      )
+      return project.assets.find((a) => a.id === sourcePreviewAssetId) ?? null
     }
     return activeClip ? project.assets.find((a) => a.id === activeClip.asset_id) ?? null : null
   }, [project, previewMode, sourcePreviewAssetId, activeClip])
@@ -1205,46 +1201,49 @@ export const PreviewPlayer: React.FC = () => {
             (s) =>
               s.text.trim().length > 0 &&
               effectiveTime >= s.start &&
-              effectiveTime <= s.end &&
-              !mutedSubTracks[s.track_index ?? 0],
+              effectiveTime < s.end &&
+              !trackMuted[`T${s.track_index + 1}`] && !trackHidden[`T${s.track_index + 1}`],
           )
         : [],
-    [previewMode, mappedSubtitles, effectiveTime, mutedSubTracks],
+    [previewMode, mappedSubtitles, effectiveTime, trackMuted, trackHidden],
   )
 
   const activeOverlays = useMemo(() => {
-    if (!project || previewMode !== 'timeline' || trackMuted.OV) return []
+    if (!project || previewMode !== 'timeline' || trackMuted.OV || trackHidden.OV) return []
     return (project.text_overlays || []).filter(
-      (o) => effectiveTime >= o.timeline_start && effectiveTime <= o.timeline_start + o.duration,
+      (o) => effectiveTime >= o.timeline_start && effectiveTime < o.timeline_start + o.duration,
     )
-  }, [project, previewMode, effectiveTime, trackMuted.OV])
+  }, [project, previewMode, effectiveTime, trackMuted.OV, trackHidden.OV])
 
   const activeVoiceover = useMemo(() => {
     if (!project || previewMode !== 'timeline') return null
     return (
       (project.voiceover_clips || []).find((v) => {
         if (v.disabled) return false
-        const vs = v.source_start ?? 0
-        const ve = v.source_end && v.source_end > vs ? v.source_end : v.duration
-        const vSpd = Math.max(0.5, Math.min(3.0, v.speed || 1.0))
-        const vDur = Math.max(0.1, (ve - vs) / vSpd)
-        return playhead >= v.timeline_start && playhead <= v.timeline_start + vDur
+        return playhead >= v.timeline_start && playhead < v.timeline_start + audioDuration(v)
       }) ?? null
     )
   }, [project, previewMode, playhead])
 
-  // Compute live visual transition across all 12 Jianying transitions!
+  const transition = useMemo(() => project ? transitionSample(project.clips, activeHit) : null, [project, activeHit])
+  const hasTransition = useMemo(() => project?.clips.some(c => c.track === 'V1' &&
+    !c.disabled && (c.is_compound || (c.transition_in && c.transition_in.type !== 'none'))), [project])
+  const outgoing = transition?.outgoing
+  const outgoingAsset = outgoing ? project?.assets.find((a) => a.id === outgoing.clip.asset_id) : null
+  const mainAudioMuted = Boolean(trackHidden.V1_AUDIO || trackMuted.V1_AUDIO ||
+    (Object.values(trackSolo).some(Boolean) && !trackSolo.V1_AUDIO))
   const transitionVisual = useMemo(() => {
-    if (previewMode !== 'timeline' || !activeHit || !activeClip?.transition_in) {
+    if (!transition || !activeClip?.transition_in) {
       return { opacity: 1, fadeBlack: 0, fadeWhite: 0, scaleMul: 1, txPct: 0, clipPath: undefined as string | undefined }
     }
     const tr = activeClip.transition_in
-    if (tr.type === 'none' || activeHit.clipLocalTime >= tr.duration) {
-      return { opacity: 1, fadeBlack: 0, fadeWhite: 0, scaleMul: 1, txPct: 0, clipPath: undefined as string | undefined }
+    const p = transition.progress
+    if (!transition.outgoing || tr.type === 'fadeblack' || tr.type === 'fadewhite') {
+      const white = tr.type === 'fadewhite'
+      const amount = transition.outgoing ? 1 - Math.abs(2 * p - 1) : 1 - p
+      return { opacity: transition.outgoing && p < 0.5 ? 0 : 1, fadeBlack: white ? 0 : amount,
+        fadeWhite: white ? amount : 0, scaleMul: 1, txPct: 0, clipPath: undefined }
     }
-    const p = Math.max(0, Math.min(1, activeHit.clipLocalTime / Math.max(0.05, tr.duration)))
-    if (tr.type === 'fadeblack') return { opacity: 1, fadeBlack: 1 - p, fadeWhite: 0, scaleMul: 1, txPct: 0, clipPath: undefined }
-    if (tr.type === 'fadewhite') return { opacity: 1, fadeBlack: 0, fadeWhite: 1 - p, scaleMul: 1, txPct: 0, clipPath: undefined }
     if (tr.type === 'wipeleft' || tr.type === 'smoothleft') {
       return { opacity: 1, fadeBlack: 0, fadeWhite: 0, scaleMul: 1, txPct: 0, clipPath: `inset(0 ${(1 - p) * 100}% 0 0)` }
     }
@@ -1255,77 +1254,46 @@ export const PreviewPlayer: React.FC = () => {
       return { opacity: 1, fadeBlack: 0, fadeWhite: 0, scaleMul: 1, txPct: 0, clipPath: `circle(${Math.round(p * 85)}% at 50% 50%)` }
     }
     if (tr.type === 'zoomin') {
-      return { opacity: 0.35 + 0.65 * p, fadeBlack: 0, fadeWhite: 0, scaleMul: 0.78 + 0.22 * p, txPct: 0, clipPath: undefined }
+      return { opacity: p, fadeBlack: 0, fadeWhite: 0, scaleMul: 0.78 + 0.22 * p, txPct: 0, clipPath: undefined }
     }
     if (tr.type === 'slideright') {
-      return { opacity: 1, fadeBlack: 0, fadeWhite: 0, scaleMul: 1, txPct: -(1 - p) * 55, clipPath: undefined }
+      return { opacity: 1, fadeBlack: 0, fadeWhite: 0, scaleMul: 1, txPct: -(1 - p) * 100, clipPath: undefined }
     }
     if (tr.type === 'slideleft') {
-      return { opacity: 1, fadeBlack: 0, fadeWhite: 0, scaleMul: 1, txPct: (1 - p) * 55, clipPath: undefined }
+      return { opacity: 1, fadeBlack: 0, fadeWhite: 0, scaleMul: 1, txPct: (1 - p) * 100, clipPath: undefined }
     }
-    return { opacity: 0.25 + 0.75 * p, fadeBlack: 0, fadeWhite: 0, scaleMul: 1, txPct: 0, clipPath: undefined }
-  }, [previewMode, activeHit, activeClip])
+    return { opacity: p, fadeBlack: 0, fadeWhite: 0, scaleMul: 1, txPct: 0, clipPath: undefined }
+  }, [transition, activeClip])
 
+  // Keep the canvas, clip transforms and decoder on the same render's sample.
+  // Reading the store again inside RAF can combine the next clip with the previous decoder.
+  const currentFrame = useRef({ activeAsset, activeHit, activeColor, globalLutBypass, splitCompare, splitPos })
+  currentFrame.current = { activeAsset, activeHit, activeColor, globalLutBypass, splitCompare, splitPos }
   const drawCurrentFrame = useCallback(() => {
-    const vid = videoRef.current
-    const img = imageRef.current
     const renderer = rendererRef.current
-    const st = useEditorStore.getState()
-    const proj = st.project
-    if (!renderer || !proj) return
-    const curT = st.previewMode === 'timeline' && st.skimmerEnabled && st.skimmerTime !== null && !st.isPlaying
-      ? st.skimmerTime
-      : st.playhead
-
-    if (st.previewMode === 'source') {
-      const asset = proj.assets.find((a) => a.id === st.sourcePreviewAssetId) ?? proj.assets[0]
-      const isImg = asset?.media_type === 'image'
-      const mediaEl: HTMLVideoElement | HTMLImageElement | null = isImg ? img : vid
-      const ready = isImg
-        ? Boolean(img && img.complete && img.naturalWidth > 0)
-        : Boolean(vid && vid.readyState >= 2 && vid.videoWidth > 0)
-      if (asset && mediaEl && ready) {
-        const lutId = asset.default_lut_id ?? proj.device_lut_rules[asset.device_type] ?? null
-        renderer.renderFrame(
-          mediaEl,
-          { ...DEFAULT_COLOR, lut_id: lutId, lut_enabled: Boolean(lutId) },
-          st.globalLutBypass,
-          st.splitCompare,
-          st.splitPos,
-          undefined,
-          undefined,
-          Boolean(asset.alpha_packed),
-          undefined,
-        )
-      }
-    } else {
-      const hit = !st.trackHidden['V1'] ? findActiveV1AtTime(proj.clips, curT) : null
-      if (!hit) {
-        renderer.clear()
-      } else {
-        const v1Asset = proj.assets.find((a) => a.id === hit.clip.asset_id)
-        const isImg = v1Asset?.media_type === 'image'
-        const mediaEl: HTMLVideoElement | HTMLImageElement | null = isImg ? img : vid
-        const ready = isImg
-          ? Boolean(img && img.complete && img.naturalWidth > 0)
-          : Boolean(vid && vid.readyState >= 2 && vid.videoWidth > 0)
-        if (mediaEl && ready) {
-          const adj = !st.trackHidden['ADJ'] ? findActiveAdjustmentAtTime(proj, curT) : null
-          const mergedCol = mergeAdjustmentColor(hit.clip.color, adj?.color)
-          renderer.renderFrame(
-            mediaEl,
-            mergedCol,
-            st.globalLutBypass,
-            st.splitCompare,
-            st.splitPos,
-            hit.clip.mask,
-            hit.clip.chroma_key,
-            Boolean(v1Asset?.alpha_packed),
-            hit.clip.transform.crop,
-          )
-        }
-      }
+    if (!renderer) return
+    const { activeAsset: asset, activeHit: hit, activeColor: color, globalLutBypass: bypass,
+      splitCompare: compare, splitPos: position } = currentFrame.current
+    if (!asset) {
+      renderer.clear()
+      return
     }
+    const media = asset.media_type === 'image' ? imageRef.current : videoRef.current
+    if (!media) return
+    if (media instanceof HTMLVideoElement) {
+      if (media.seeking || media.readyState < 2 || !media.videoWidth) return
+    } else if (!media.complete || !media.naturalWidth) return
+    renderer.renderFrame(
+      media,
+      color,
+      bypass,
+      compare,
+      position,
+      hit ? evaluateMaskAtLocalTime(hit.clip.mask, hit.clipLocalTime) : undefined,
+      hit?.clip.chroma_key,
+      Boolean(asset.alpha_packed),
+      hit?.clip.transform.crop,
+    )
   }, [])
 
   // Permanently mounted WebGL LUT renderer for V1
@@ -1445,6 +1413,7 @@ export const PreviewPlayer: React.FC = () => {
   useEffect(() => {
     return () => {
       try {
+        audioFxRef.current?.voiceFx.dispose()
         audioFxRef.current?.ctx.close()
       } catch {
         // ignore
@@ -1482,10 +1451,18 @@ export const PreviewPlayer: React.FC = () => {
     const denoiseOn = previewMode === 'timeline' && Boolean(activeClip) && !audioAbBypass && Boolean(activeClip?.audio.denoise_enabled)
     const denoiseStr = activeClip?.audio.denoise_strength ?? 0.6
     const enhanceOn = previewMode === 'timeline' && Boolean(activeClip) && !audioAbBypass && Boolean(activeClip?.audio.voice_enhance)
+    const wind = previewMode === 'timeline' && !audioAbBypass ? activeClip?.audio.wind_reduction ?? 0 : 0
+    const strength = enhanceOn ? Math.max(0.1, activeClip?.audio.voice_enhance_strength ?? 0.7) : 0
+    const voiceFxPreset = previewMode === 'timeline' && activeClip ? activeClip.audio.voice_fx || 'none' : 'none'
+    const pitch = previewMode === 'timeline' ? activeClip?.audio.pitch_semitones ?? 0 : 0
+    const deess = previewMode === 'timeline' ? activeClip?.audio.deess_strength ?? 0 : 0
+    const voiceFxOn = !audioAbBypass && (voiceFxPreset !== 'none' || pitch !== 0 || deess > 0)
     const needFx =
       isPlaying ||
       denoiseOn ||
+      wind > 0 ||
       enhanceOn ||
+      voiceFxOn ||
       Math.abs(v1TrackPan) > 0.01 ||
       v1TrackVol > 1.0 ||
       masterVol !== 1.0 ||
@@ -1513,6 +1490,7 @@ export const PreviewPlayer: React.FC = () => {
         const comp = ctx.createDynamicsCompressor()
         comp.threshold.value = -2
         comp.ratio.value = 1
+        const voiceFx = new VoiceFxProcessor(ctx)
         const v1Gain = ctx.createGain()
         const v1Pan = ctx.createStereoPanner()
         const bgGain = ctx.createGain()
@@ -1533,7 +1511,8 @@ export const PreviewPlayer: React.FC = () => {
         lp.connect(lowEq)
         lowEq.connect(highEq)
         highEq.connect(comp)
-        comp.connect(v1Gain)
+        comp.connect(voiceFx.input)
+        voiceFx.output.connect(v1Gain)
         v1Gain.connect(v1Pan)
         v1Pan.connect(masterGain)
 
@@ -1555,6 +1534,7 @@ export const PreviewPlayer: React.FC = () => {
           lowEq,
           highEq,
           comp,
+          voiceFx,
           v1Gain,
           v1Pan,
           bgGain,
@@ -1574,12 +1554,13 @@ export const PreviewPlayer: React.FC = () => {
       if (isPlaying && fx.ctx.state === 'suspended') {
         fx.ctx.resume().catch(() => {})
       }
-      fx.hp.frequency.value = denoiseOn ? 85 + denoiseStr * 45 : 20
+      fx.hp.frequency.value = Math.max(denoiseOn ? 85 + denoiseStr * 45 : 20, wind > 0 ? 65 + wind * 115 : 20)
       fx.lp.frequency.value = denoiseOn ? Math.max(6500, 14000 - denoiseStr * 5500) : 20000
-      fx.lowEq.gain.value = enhanceOn ? 2.5 : 0
-      fx.highEq.gain.value = enhanceOn ? 3.2 : 0
+      fx.lowEq.gain.value = 2.2 * strength - wind * 4
+      fx.highEq.gain.value = 3.2 * strength
       fx.comp.threshold.value = enhanceOn ? -18 : -1
-      fx.comp.ratio.value = enhanceOn ? 3.5 : 1
+      fx.comp.ratio.value = enhanceOn ? 2 + strength * 2 : 1
+      fx.voiceFx.applyPreset(voiceFxPreset, audioAbBypass, pitch, deess)
       fx.masterGain.gain.value = Math.max(0, Math.min(2, masterVol))
     }
 
@@ -1620,13 +1601,8 @@ export const PreviewPlayer: React.FC = () => {
     }
 
     const muteSpeed = activeClip.audio.mute_on_speedup && baseSpd >= 1.5
-    const anySolo = Object.values(trackSolo).some(Boolean)
-    const v1MutedByTrack =
-      Boolean(trackHidden['V1_AUDIO']) ||
-      Boolean(trackMuted['V1_AUDIO']) ||
-      (anySolo && !trackSolo['V1_AUDIO'])
-
-    if (muteSpeed || v1MutedByTrack) {
+    if (transition?.outgoing) env *= transition.progress
+    if (muteSpeed || mainAudioMuted) {
       vid.muted = true
       if (va) va.volume = 0
       if (ba) ba.volume = 0
@@ -1672,6 +1648,8 @@ export const PreviewPlayer: React.FC = () => {
     previewMode,
     activeClip,
     activeHit,
+    mainAudioMuted,
+    transition,
     shuttleSpeed,
     useStems,
     trackMuted,
@@ -1685,52 +1663,23 @@ export const PreviewPlayer: React.FC = () => {
     isPlaying,
   ])
 
-  const targetSourceTime =
-    previewMode === 'source' ? sourcePlayhead : activeHit ? activeHit.sourceTime : 0
+  const previewFps = (previewMode === 'source' && activeAsset?.fps) || project?.fps || 30
+  const targetSourceTime = previewMode === 'source'
+    ? previewSampleTime(sourcePlayhead, sourcePlayhead === sourceOut ? sourceOut : sourceMonitorDuration(activeAsset), previewFps)
+    : activeHit?.sourceTime ?? 0
 
-  // Sync V1 and dual stem audio seeking
+  // Two adjacent clips can share a URL while skipping just a few source frames.
   useEffect(() => {
-    const vid = videoRef.current
-    const va = vocalsAudioRef.current
-    const ba = bgAudioRef.current
-    if (!vid || !activeAsset) {
-      drawCurrentFrame()
-      return
+    const cut = previousClipId.current !== activeClip?.id
+    previousClipId.current = activeClip?.id
+    if (!activeAsset || isActiveImage) return
+    const exact = cut || !isPlaying || shuttleSpeed < 0 || barDrag !== null
+    syncMediaTime(videoRef.current, targetSourceTime, exact)
+    if (useStems && shuttleSpeed > 0) {
+      syncMediaTime(vocalsAudioRef.current, targetSourceTime, exact || !!vocalsAudioRef.current?.paused)
+      syncMediaTime(bgAudioRef.current, targetSourceTime, exact || !!bgAudioRef.current?.paused)
     }
-
-    const forceSeek = !isPlaying || shuttleSpeed < 0 || barDrag !== null
-    if (!isActiveImage && vid.readyState >= 1 && (forceSeek || Math.abs(vid.currentTime - targetSourceTime) > 0.28)) {
-      try {
-        vid.currentTime = targetSourceTime
-      } catch {
-        // ignore
-      }
-    }
-    if (useStems && va && ba && shuttleSpeed > 0) {
-      if (va.readyState >= 1 && (!isPlaying || Math.abs(va.currentTime - targetSourceTime) > 0.25)) {
-        try {
-          va.currentTime = targetSourceTime
-          ba.currentTime = targetSourceTime
-        } catch {
-          // ignore
-        }
-      }
-    }
-    drawCurrentFrame()
-  }, [
-    activeAsset?.id,
-    activeHit?.clip.id,
-    targetSourceTime,
-    isPlaying,
-    shuttleSpeed,
-    barDrag,
-    useStems,
-    playhead,
-    videoReady,
-    imageReady,
-    isActiveImage,
-    drawCurrentFrame,
-  ])
+  }, [activeAsset, activeClip?.id, targetSourceTime, isPlaying, shuttleSpeed, barDrag, useStems, videoReady, isActiveImage])
 
   // Play / Pause V1 HTML media elements (V2..V8 tracks play independently in OverlayVideoTrackLayer!)
   useEffect(() => {
@@ -1764,29 +1713,12 @@ export const PreviewPlayer: React.FC = () => {
     isActiveImage,
   ])
 
-  // On-demand WebGL redraw when PAUSED (0% idle GPU usage!)
   useEffect(() => {
-    if (!isPlaying) {
-      drawCurrentFrame()
-    }
-  }, [
-    isPlaying,
-    project,
-    effectiveTime,
-    previewMode,
-    sourcePreviewAssetId,
-    sourcePlayhead,
-    globalLutBypass,
-    splitCompare,
-    splitPos,
-    trackHidden,
-    trackMuted,
-    videoReady,
-    imageReady,
-    drawCurrentFrame,
-  ])
+    drawCurrentFrame()
+  }, [activeHit, activeAsset, activeColor, targetSourceTime, globalLutBypass, splitCompare, splitPos, videoReady,
+    imageReady, drawCurrentFrame])
 
-  // Playback-only RAF loop (playhead advance + live WebGL draw + real Web Audio Stereo VU Meter!)
+  // Advance the transport. Rendering is tied to the resolved frame above.
   useEffect(() => {
     if (!isPlaying) {
       setVuLevel({ l: 0, r: 0 })
@@ -1807,41 +1739,27 @@ export const PreviewPlayer: React.FC = () => {
     }
 
     const tick = (now: number) => {
-      const dt = Math.min(0.1, (now - lastTs) / 1000)
+      const dt = Math.max(0, Math.min(0.1, (now - lastTs) / 1000))
       lastTs = now
 
       const st = useEditorStore.getState()
       const proj = st.project
 
-      if (st.isPlaying && proj) {
-        const rate = st.shuttleSpeed || 1
-        if (st.previewMode === 'source') {
-          const nextS = st.sourcePlayhead + dt * rate
-          if (rate > 0 && nextS >= st.sourceOut) {
-            st.setSourcePlayhead(st.sourceOut)
-            st.setIsPlaying(false)
-          } else if (rate < 0 && nextS <= st.sourceIn) {
-            st.setSourcePlayhead(st.sourceIn)
-            st.setIsPlaying(false)
-          } else {
-            st.setSourcePlayhead(nextS)
-          }
-        } else {
-          const dur = getTimelineDuration(proj.clips, proj)
-          const nextT = st.playhead + dt * rate
-          if (rate > 0 && nextT >= dur) {
-            st.setPlayhead(dur)
-            st.setIsPlaying(false)
-          } else if (rate < 0 && nextT <= 0) {
-            st.setPlayhead(0)
-            st.setIsPlaying(false)
-          } else {
-            st.setPlayhead(nextT)
-          }
-        }
+      if (!st.isPlaying) return
+      const source = st.previewMode === 'source'
+      const asset = source ? proj?.assets.find((a) => a.id === st.sourcePreviewAssetId) : null
+      const end = source ? Math.min(sourceMonitorDuration(asset), st.sourceOut)
+        : proj ? getTimelineDuration(proj.clips, proj) : 0
+      const start = source ? st.sourceIn : 0
+      const rate = st.shuttleSpeed || 1
+      const next = (source ? st.sourcePlayhead : st.playhead) + dt * rate
+      const seek = source ? st.setSourcePlayhead : st.setPlayhead
+      if (end <= start || (rate > 0 ? next >= end : next <= start)) {
+        seek(rate > 0 ? end : start)
+        st.setIsPlaying(false)
+        return
       }
-
-      drawCurrentFrame()
+      seek(next)
 
       // Sample real Web Audio stereo AnalyserNode ~15fps while playing
       vuTick++
@@ -1861,16 +1779,22 @@ export const PreviewPlayer: React.FC = () => {
 
     rafId = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(rafId)
-  }, [isPlaying, drawCurrentFrame])
+  }, [isPlaying])
 
   // Direct On-Canvas Move, 4-Corner Scale & Rotation Handle
   useEffect(() => {
     if (!canvasDrag) return
+    let moved = false
     const onMove = (e: MouseEvent) => {
       const rect = stageRef.current?.getBoundingClientRect()
-      if (!rect) return
+      if (!rect || useEditorStore.getState().trackLocks[canvasDrag.track]) return
       const dx = e.clientX - canvasDrag.startX
       const dy = e.clientY - canvasDrag.startY
+      if (!moved) {
+        if (Math.hypot(dx, dy) < 2) return
+        pushUndoSnapshot()
+        moved = true
+      }
 
       if (canvasDrag.mode === 'move') {
         let nx = canvasDrag.origPosX + (dx / Math.max(1, rect.width)) * 2
@@ -1904,7 +1828,7 @@ export const PreviewPlayer: React.FC = () => {
         }
         updateClipTransform(canvasDrag.clipId, { rotation: Math.round(nextRot * 10) / 10 }, true)
       } else {
-        const delta = (dx + dy) / Math.max(120, rect.width * 0.7)
+        const delta = (canvasDrag.scaleDirection ?? 1) * (dx + dy) / Math.max(120, rect.width * 0.7)
         const ns = Math.max(0.2, Math.min(3.0, canvasDrag.origScale + delta))
         updateClipTransform(canvasDrag.clipId, { scale: Math.round(ns * 100) / 100 }, true)
       }
@@ -1915,20 +1839,28 @@ export const PreviewPlayer: React.FC = () => {
     }
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', onUp)
+    window.addEventListener('blur', onUp)
     return () => {
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
+      window.removeEventListener('blur', onUp)
     }
-  }, [canvasDrag, updateClipTransform])
+  }, [canvasDrag, pushUndoSnapshot, updateClipTransform])
 
   // Direct On-Canvas Drag / Scale / Rotate for Text Overlays & Stickers
   useEffect(() => {
     if (!itemDrag) return
+    let moved = false
     const onMove = (e: MouseEvent) => {
       const rect = stageRef.current?.getBoundingClientRect()
-      if (!rect) return
+      if (!rect || useEditorStore.getState().trackLocks[itemDrag.kind === 'sticker' ? 'STK' : 'OV']) return
       const dx = e.clientX - itemDrag.startX
       const dy = e.clientY - itemDrag.startY
+      if (!moved) {
+        if (Math.hypot(dx, dy) < 2) return
+        pushUndoSnapshot()
+        moved = true
+      }
       if (itemDrag.mode === 'move') {
         let nx = Math.max(0.02, Math.min(0.98, itemDrag.origX + dx / Math.max(1, rect.width)))
         let ny = Math.max(0.02, Math.min(0.98, itemDrag.origY + dy / Math.max(1, rect.height)))
@@ -1959,11 +1891,13 @@ export const PreviewPlayer: React.FC = () => {
     }
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', onUp)
+    window.addEventListener('blur', onUp)
     return () => {
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
+      window.removeEventListener('blur', onUp)
     }
-  }, [itemDrag, updateStickerClip, updateTextOverlay])
+  }, [itemDrag, pushUndoSnapshot, updateStickerClip, updateTextOverlay])
 
   // Decide which visible clip is interactively controlled on canvas across ALL tracks (V1..V8)!
   const interactiveHit = useMemo(() => {
@@ -1976,8 +1910,12 @@ export const PreviewPlayer: React.FC = () => {
     return activeOverlayHits.length > 0 ? activeOverlayHits[activeOverlayHits.length - 1] : activeHit
   }, [previewMode, selectedClipId, activeOverlayHits, activeHit])
   const interactiveClip = interactiveHit?.clip ?? null
+  const canEditClip = Boolean(interactiveClip && !trackLocks[interactiveClip.track] &&
+    project?.clips.some((c) => c.id === interactiveClip.id))
 
-  const trimTargetClip = previewMode === 'timeline' ? interactiveClip : null
+  const trimTargetClip = previewMode !== 'timeline' ? null : barDrag?.clip
+    ? project?.clips.find((clip) => clip.id === barDrag.clip?.id) ?? null
+    : interactiveClip
   const trimTargetAsset = useMemo(() => {
     if (!project) return null
     if (previewMode === 'source') return activeAsset
@@ -2021,54 +1959,66 @@ export const PreviewPlayer: React.FC = () => {
     if (canvasRef.current) registerPreviewCanvas(canvasRef.current)
   }, [previewMode, interactiveClip?.id, interactiveClip?.track, overlayReadyMap])
 
-  // Preview Filmstrip Range Trimmer Bar drag logic (works across V1 AND V2..V8!)
+  const beginBarDrag = (event: React.MouseEvent, mode: 'scrub' | 'in' | 'out') => {
+    if (event.button !== 0 || !trimTargetAsset || !project) return
+    event.stopPropagation()
+    if (mode !== 'scrub' && trimTargetClip && !canEditClip) return
+    setIsPlaying(false)
+    useEditorStore.getState().setSkimmerTime(null)
+    setBarDrag({ mode, asset: trimTargetAsset, duration: assetDur, clip: trimTargetClip, base: project })
+    if (mode !== 'scrub') return
+    const rect = event.currentTarget.getBoundingClientRect()
+    const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / Math.max(1, rect.width)))
+    const source = ratio * assetDur
+    if (trimTargetClip) setPlayhead(filmstripTime(trimTargetClip, source, previewFps))
+    else setSourcePlayhead(source)
+  }
+
+  // Keep the gesture bound to the original clip even if the cursor crosses an overlay or cut.
   useEffect(() => {
     if (!barDrag) return
+    const { mode, clip, asset, duration } = barDrag
+    let edited = false
     const onMove = (e: MouseEvent) => {
       const el = trimBarRef.current
-      if (!el || !trimTargetAsset || trimTargetAsset.duration <= 0) return
+      const st = useEditorStore.getState()
+      if (!el || !st.project || st.project.id !== barDrag.base.id || duration <= 0) return
       const rect = el.getBoundingClientRect()
       const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)))
-      const srcSec = ratio * trimTargetAsset.duration
-      const st = useEditorStore.getState()
-
-      if (st.previewMode === 'source') {
-        if (barDrag === 'in') {
-          st.setSourceIn(srcSec)
-          st.setSourcePlayhead(srcSec)
-        } else if (barDrag === 'out') {
-          st.setSourceOut(srcSec)
-          st.setSourcePlayhead(srcSec)
-        } else {
-          st.setSourcePlayhead(srcSec)
-        }
-      } else if (trimTargetClip) {
-        const curClip = st.project?.clips.find((c) => c.id === trimTargetClip.id)
-        if (!curClip) return
-        if (barDrag === 'in') {
-          const nextStart = Math.max(0, Math.min(srcSec, curClip.source_end - 0.1))
-          st.trimClip(curClip.id, nextStart, curClip.source_end, true)
-          st.setPlayhead(curClip.timeline_start)
-        } else if (barDrag === 'out') {
-          const nextEnd = Math.min(trimTargetAsset.duration, Math.max(srcSec, curClip.source_start + 0.1))
-          st.trimClip(curClip.id, curClip.source_start, nextEnd, true)
-          const newDur = (nextEnd - curClip.source_start) / Math.max(curClip.speed, 0.05)
-          st.setPlayhead(curClip.timeline_start + Math.max(0, newDur - 0.02))
-        } else {
-          const clampedSrc = Math.max(curClip.source_start, Math.min(curClip.source_end, srcSec))
-          const tlT = curClip.timeline_start + (clampedSrc - curClip.source_start) / Math.max(curClip.speed, 0.05)
-          st.setPlayhead(tlT)
-        }
+      const source = ratio * duration
+      if (!clip) {
+        if (st.previewMode !== 'source' || st.sourcePreviewAssetId !== asset.id) return
+        if (mode === 'in') st.setSourceIn(source)
+        if (mode === 'out') st.setSourceOut(source)
+        const updated = useEditorStore.getState()
+        st.setSourcePlayhead(mode === 'in' ? updated.sourceIn : mode === 'out' ? updated.sourceOut : source)
+        return
       }
+      if (st.previewMode !== 'timeline') return
+      const fps = st.project.fps || 30
+      if (mode === 'scrub') {
+        st.setPlayhead(filmstripTime(clip, source, fps))
+        return
+      }
+      const current = st.project.clips.find((c) => c.id === clip.id)
+      if (!current || st.trackLocks[current.track]) return
+      const { start, end } = filmstripTrim(clip, source, mode, fps, duration)
+      if (start === current.source_start && end === current.source_end) return
+      st.trimClip(clip.id, start, end, edited, clip, barDrag.base)
+      edited ||= useEditorStore.getState().project !== st.project
+      const next = useEditorStore.getState().project?.clips.find((c) => c.id === clip.id)
+      if (next) st.setPlayhead(mode === 'in' ? next.timeline_start : filmstripTime(next, next.source_end, fps))
     }
     const onUp = () => setBarDrag(null)
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', onUp)
+    window.addEventListener('blur', onUp)
     return () => {
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
+      window.removeEventListener('blur', onUp)
     }
-  }, [barDrag, trimTargetAsset, trimTargetClip])
+  }, [barDrag])
 
   const handleStagePointer = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!draggingSplit || !stageRef.current) return
@@ -2077,12 +2027,14 @@ export const PreviewPlayer: React.FC = () => {
   }
 
   const startCanvasMove = (e: React.MouseEvent, clip = interactiveClip) => {
-    if (!clip || draggingSplit || splitCompare) return
+    if (!clip || e.button !== 0 || trackLocks[clip.track] || draggingSplit || splitCompare ||
+      !project?.clips.some((c) => c.id === clip.id)) return
     e.stopPropagation()
+    setIsPlaying(false)
     selectClip(clip.id)
-    pushUndoSnapshot()
     setCanvasDrag({
       clipId: clip.id,
+      track: clip.track,
       mode: 'move',
       startX: e.clientX,
       startY: e.clientY,
@@ -2093,13 +2045,15 @@ export const PreviewPlayer: React.FC = () => {
     })
   }
 
-  const startCanvasScale = (e: React.MouseEvent, clip = interactiveClip) => {
-    if (!clip) return
+  const startCanvasScale = (e: React.MouseEvent, clip = interactiveClip, scaleDirection = 1) => {
+    if (!clip || e.button !== 0 || !canEditClip) return
     e.stopPropagation()
+    setIsPlaying(false)
     selectClip(clip.id)
-    pushUndoSnapshot()
     setCanvasDrag({
       clipId: clip.id,
+      track: clip.track,
+      scaleDirection,
       mode: 'scale',
       startX: e.clientX,
       startY: e.clientY,
@@ -2111,16 +2065,17 @@ export const PreviewPlayer: React.FC = () => {
   }
 
   const startCanvasRotate = (e: React.MouseEvent, clip = interactiveClip) => {
-    if (!clip || !stageRef.current) return
+    if (!clip || !stageRef.current || e.button !== 0 || !canEditClip) return
     e.stopPropagation()
+    setIsPlaying(false)
     selectClip(clip.id)
-    pushUndoSnapshot()
     const rect = stageRef.current.getBoundingClientRect()
     const cx = rect.left + rect.width / 2
     const cy = rect.top + rect.height / 2
     const startAngle = (Math.atan2(e.clientY - cy, e.clientX - cx) * 180) / Math.PI
     setCanvasDrag({
       clipId: clip.id,
+      track: clip.track,
       mode: 'rotate',
       startX: e.clientX,
       startY: e.clientY,
@@ -2154,14 +2109,22 @@ export const PreviewPlayer: React.FC = () => {
             }
           : { text: '原声', cls: 'bg-zinc-800 text-zinc-300 border-zinc-700' }
 
-  const assetDur = Math.max(0.1, trimTargetAsset?.duration || 1)
+  const assetDur = barDrag?.duration ?? Math.max(sourceMonitorDuration(trimTargetAsset),
+    trimTargetAsset?.media_type === 'image' ? trimTargetClip?.source_end ?? 0 : 0)
   const rangeStart = previewMode === 'source' ? sourceIn : trimTargetClip?.source_start ?? 0
   const rangeEnd = previewMode === 'source' ? sourceOut : trimTargetClip?.source_end ?? assetDur
   const trimCurSourceTime =
     previewMode === 'source' ? sourcePlayhead : interactiveHit ? interactiveHit.sourceTime : targetSourceTime
-  const startPct = Math.max(0, Math.min(100, (rangeStart / assetDur) * 100))
-  const endPct = Math.max(startPct, Math.min(100, (rangeEnd / assetDur) * 100))
-  const curPct = Math.max(0, Math.min(100, (trimCurSourceTime / assetDur) * 100))
+  const startPct = Math.max(0, Math.min(100, (rangeStart / (assetDur || 1)) * 100))
+  const endPct = Math.max(startPct, Math.min(100, (rangeEnd / (assetDur || 1)) * 100))
+  const curPct = Math.max(0, Math.min(100, (trimCurSourceTime / (assetDur || 1)) * 100))
+
+  const moveFrame = (direction: -1 | 1) => {
+    setIsPlaying(false)
+    useEditorStore.getState().setSkimmerTime(null)
+    if (previewMode === 'source') setSourcePlayhead(stepFrame(sourcePlayhead, direction, previewFps, assetDur))
+    else setPlayhead(stepFrame(playhead, direction, previewFps, totalDuration))
+  }
 
   // Evaluate live keyframed transforms + In/Out Animations for V1
   const v1Eff = activeClip && activeHit ? evaluateClipTransform(activeClip, activeHit.clipLocalTime) : null
@@ -2188,27 +2151,29 @@ export const PreviewPlayer: React.FC = () => {
 
   return (
     <section
-      className={`${
+      className={`vc-monitor ${
         previewFullscreen
           ? 'fixed inset-0 z-50 bg-[#0A0B0D]'
           : 'flex-1 min-w-0 h-full bg-[#0D0E10]'
       } flex flex-col select-none`}
     >
       {/* Monitor Top Bar */}
-      <div className="h-9 px-3 border-b border-[#1E2026] flex items-center justify-between text-[11px] shrink-0">
+      <div className="vc-monitor-bar">
         <div className="flex items-center gap-2 min-w-0">
-          <div className="flex items-center bg-[#181A20] p-0.5 rounded border border-[#282C35]">
+          <div className="vc-monitor-tabs">
             <button
+              aria-pressed={previewMode==='timeline'}
               onClick={() => setPreviewMode('timeline')}
               className={`px-2 py-0.5 rounded text-[11px] font-medium transition ${
                 previewMode === 'timeline'
-                  ? 'bg-[#282C36] text-[#00D4DA]'
+                  ? 'bg-[#282C36] text-[#5ce5cb]'
                   : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
               时间轴预览
             </button>
             <button
+              aria-pressed={previewMode==='source'}
               onClick={() => setPreviewMode('source')}
               className={`px-2 py-0.5 rounded text-[11px] font-medium transition flex items-center gap-1 ${
                 previewMode === 'source'
@@ -2216,26 +2181,25 @@ export const PreviewPlayer: React.FC = () => {
                   : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
-              <Film className="w-3 h-3" />
               <span>素材预剪</span>
             </button>
           </div>
 
           {previewMode === 'timeline' && focusedClipForBadges && (
-            <span className={`px-1.5 py-0.5 rounded border text-[10px] ${audioModeBadge.cls}`}>
+            <span title={audioModeBadge.text} className={`vc-monitor-badge px-1.5 py-0.5 rounded border text-[10px] ${audioModeBadge.cls}`}>
               {audioModeBadge.text}
             </span>
           )}
 
           {focusedColor.lut_id && focusedColor.lut_enabled && !globalLutBypass && (
-            <span className="hidden md:inline-block px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[10px] truncate max-w-[140px]">
+            <span title={focusedColor.lut_id} className="vc-monitor-badge px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[10px] truncate max-w-[140px]">
               LUT: {focusedColor.lut_id.replace('.cube', '').replace('Builtin_', '')}
             </span>
           )}
         </div>
 
         <div className="flex items-center gap-1.5">
-          {isTransformModified && interactiveClip && (
+          {isTransformModified && interactiveClip && canEditClip && (
             <button
               onClick={() =>
                 updateClipTransform(interactiveClip.id, {
@@ -2253,7 +2217,7 @@ export const PreviewPlayer: React.FC = () => {
             </button>
           )}
 
-          {previewMode === 'timeline' && interactiveClip && (
+          {previewMode === 'timeline' && interactiveClip && canEditClip && (
             <button
               onClick={() => openCropModal(interactiveClip.id)}
               className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] border transition ${
@@ -2263,8 +2227,8 @@ export const PreviewPlayer: React.FC = () => {
                     interactiveClip.transform.crop.bottom > 0.001 ||
                     interactiveClip.transform.crop.left > 0.001 ||
                     interactiveClip.transform.crop.right > 0.001))
-                  ? 'bg-[#00D4DA]/20 border-[#00D4DA]/60 text-[#00D4DA] hover:bg-[#00D4DA]/30 font-medium'
-                  : 'bg-[#1A1C21] border-[#2A2D35] text-zinc-300 hover:text-[#00D4DA] hover:border-[#00D4DA]/50'
+                  ? 'bg-[#5ce5cb]/20 border-[#5ce5cb]/60 text-[#5ce5cb] hover:bg-[#5ce5cb]/30 font-medium'
+                  : 'bg-[#1A1C21] border-[#2A2D35] text-zinc-300 hover:text-[#5ce5cb] hover:border-[#5ce5cb]/50'
               }`}
               title="打开可视化裁剪框（支持 4:3 → 16:9 / 9:16 / 1:1 / 自由框选与水平拉直）"
             >
@@ -2324,19 +2288,9 @@ export const PreviewPlayer: React.FC = () => {
                   ctx.restore()
                 }
 
-                if (c && activeAsset && !v1Hidden && c.width > 0 && c.height > 0) {
-                  if (activeClip?.transform.fit_mode === 'blur_bg') {
-                    ctx.save()
-                    ctx.filter = 'blur(26px) brightness(0.75)'
-                    drawLayer(c, 'cover', 0, 0, 1.08, 1.08, 0, 1)
-                    ctx.restore()
-                  }
-                  drawLayer(c, activeClip?.transform.fit_mode || 'contain', v1Tx, v1Ty, v1FlipX, v1ScaleY, v1Rot, v1Op)
-                }
-
-                for (const ovHit of activeOverlayHits) {
-                  const ovC = overlayCanvasMapRef.current.get(ovHit.clip.track)
-                  if (!ovC || ovC.width <= 0 || ovC.height <= 0) continue
+                const drawOverlay = (ovHit: ActiveClipHit, key = ovHit.clip.track) => {
+                  const ovC = overlayCanvasMapRef.current.get(key)
+                  if (!ovC || ovC.width <= 0 || ovC.height <= 0) return
                   const ovEff = evaluateClipTransform(ovHit.clip, ovHit.clipLocalTime)
                   const ovAn = evaluateClipAnimation(ovHit.clip.animation, ovHit.clipLocalTime, clipDuration(ovHit.clip))
                   const ovSc = (ovEff.scale ?? 1) * ovAn.scale
@@ -2352,6 +2306,24 @@ export const PreviewPlayer: React.FC = () => {
                   )
                 }
 
+                if (outgoing) drawOverlay(outgoing, 'V1-out')
+                if (c && activeAsset && !v1Hidden && c.width > 0 && c.height > 0) {
+                  if (activeClip?.transform.fit_mode === 'blur_bg') {
+                    ctx.save()
+                    ctx.filter = 'blur(26px) brightness(0.75)'
+                    drawLayer(c, 'cover', 0, 0, 1.08, 1.08, 0, transitionVisual.opacity)
+                    ctx.restore()
+                  }
+                  drawLayer(c, activeClip?.transform.fit_mode || 'contain', v1Tx, v1Ty, v1FlipX, v1ScaleY, v1Rot, v1Op)
+                }
+                if (transitionVisual.fadeBlack || transitionVisual.fadeWhite) {
+                  ctx.fillStyle = transitionVisual.fadeBlack ? '#000' : '#fff'
+                  ctx.globalAlpha = transitionVisual.fadeBlack || transitionVisual.fadeWhite
+                  ctx.fillRect(0, 0, outW, outH)
+                  ctx.globalAlpha = 1
+                }
+                for (const ovHit of activeOverlayHits) drawOverlay(ovHit)
+
                 for (const ef of activeEffects) {
                   if (ef.effect_type === 'cinema_bars') {
                     const barH = Math.round((Math.max(4, Math.min(18, ef.intensity * 13)) / 100) * outH)
@@ -2365,7 +2337,7 @@ export const PreviewPlayer: React.FC = () => {
                 showToast(`截取当前帧失败: ${String(e)}`, 'error')
               }
             }}
-            className="flex items-center gap-1 px-2 py-1 rounded text-[11px] border bg-[#1A1C21] border-[#2A2D35] text-zinc-300 hover:text-[#00D4DA] hover:border-[#00D4DA]/50 transition"
+            className="flex items-center gap-1 px-2 py-1 rounded text-[11px] border bg-[#1A1C21] border-[#2A2D35] text-zinc-300 hover:text-[#5ce5cb] hover:border-[#5ce5cb]/50 transition"
             title="截取当前全画面合成帧制作 Vlog 高清封面图"
           >
             <Camera className="w-3 h-3" />
@@ -2373,6 +2345,8 @@ export const PreviewPlayer: React.FC = () => {
           </button>
 
           <button
+            title={globalLutBypass ? '恢复 LUT 调色' : '暂时关闭 LUT 调色' + (focusedColor.lut_id && focusedColor.lut_enabled ? ' · ' + focusedColor.lut_id : '')}
+            aria-pressed={globalLutBypass}
             onClick={() => setGlobalLutBypass(!globalLutBypass)}
             className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] border transition ${
               globalLutBypass
@@ -2380,15 +2354,16 @@ export const PreviewPlayer: React.FC = () => {
                 : 'bg-[#1A1C21] border-[#2A2D35] text-zinc-300 hover:text-white'
             }`}
           >
-            {globalLutBypass ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3 text-[#00D4DA]" />}
+            {globalLutBypass ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3 text-[#5ce5cb]" />}
             <span>{globalLutBypass ? '原灰片' : 'LUT 已开'}</span>
           </button>
 
           <button
+            title="分屏对比原画与调色效果" aria-pressed={splitCompare}
             onClick={() => setSplitCompare(!splitCompare)}
             className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] border transition ${
               splitCompare
-                ? 'bg-[#00D4DA]/20 border-[#00D4DA] text-[#00D4DA]'
+                ? 'bg-[#5ce5cb]/20 border-[#5ce5cb] text-[#5ce5cb]'
                 : 'bg-[#1A1C21] border-[#2A2D35] text-zinc-300 hover:text-white'
             }`}
           >
@@ -2399,7 +2374,7 @@ export const PreviewPlayer: React.FC = () => {
           <button
             onClick={() => setPreviewFullscreen(!previewFullscreen)}
             className="p-1 rounded bg-[#1A1C21] border border-[#2A2D35] text-zinc-300 hover:text-white transition"
-            title="切换预览全屏 (~)"
+            title="切换预览全屏 (Ctrl+Shift+F / ~)"
           >
             {previewFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
           </button>
@@ -2407,14 +2382,14 @@ export const PreviewPlayer: React.FC = () => {
       </div>
 
       {/* Main Stage + Broadcast Stereo VU Meter */}
-      <div className="flex-1 min-h-0 p-2.5 flex items-center justify-center gap-2 overflow-hidden">
+      <div className="vc-stage">
         <div
           ref={stageRef}
           onPointerMove={handleStagePointer}
           onPointerUp={() => setDraggingSplit(false)}
           onPointerLeave={() => setDraggingSplit(false)}
           onDoubleClick={() => {
-            if (interactiveClip) {
+            if (interactiveClip && canEditClip && isTransformModified) {
               updateClipTransform(interactiveClip.id, {
                 pos_x: 0,
                 pos_y: 0,
@@ -2423,7 +2398,8 @@ export const PreviewPlayer: React.FC = () => {
               })
             }
           }}
-          className={`relative bg-black rounded-md overflow-hidden shadow-2xl ring-1 ring-[#262930] flex items-center justify-center ${aspectCls}`}
+          className={`vc-picture relative bg-black overflow-hidden flex items-center justify-center ${aspectCls}`}
+          style={{'--frame-aspect':project?.aspect_ratio === '9:16' ? 9/16 : project?.aspect_ratio === '4:3' ? 4/3 : 16/9} as React.CSSProperties}
         >
           {/* Off-screen V1 Media Elements */}
           <video
@@ -2431,21 +2407,12 @@ export const PreviewPlayer: React.FC = () => {
             playsInline
             preload="auto"
             crossOrigin="anonymous"
-            onLoadedMetadata={() => {
-              const vid = videoRef.current
-              if (vid) {
-                try {
-                  vid.currentTime = targetSourceTime
-                } catch {
-                  // ignore
-                }
-              }
-            }}
+            onLoadedMetadata={(e) => syncMediaTime(e.currentTarget, targetSourceTime, true)}
             onLoadedData={() => {
               setVideoReady(true)
               drawCurrentFrame()
               const st = useEditorStore.getState()
-              if (st.isPlaying && st.shuttleSpeed > 0 && !st.trackHidden['V1']) {
+              if (st.isPlaying && st.shuttleSpeed > 0 && activeAsset && !v1Hidden) {
                 videoRef.current?.play().catch(() => {})
               }
             }}
@@ -2454,7 +2421,7 @@ export const PreviewPlayer: React.FC = () => {
               setVideoReady(true)
               drawCurrentFrame()
               const st = useEditorStore.getState()
-              if (st.isPlaying && st.shuttleSpeed > 0 && !st.trackHidden['V1']) {
+              if (st.isPlaying && st.shuttleSpeed > 0 && activeAsset && !v1Hidden) {
                 videoRef.current?.play().catch(() => {})
               }
             }}
@@ -2471,8 +2438,10 @@ export const PreviewPlayer: React.FC = () => {
             onError={() => setImageReady(false)}
             className="fixed -left-[9999px] top-0 w-px h-px opacity-0 pointer-events-none"
           />
-          <audio ref={vocalsAudioRef} preload="auto" crossOrigin="anonymous" className="hidden" />
-          <audio ref={bgAudioRef} preload="auto" crossOrigin="anonymous" className="hidden" />
+          <audio ref={vocalsAudioRef} preload="auto" crossOrigin="anonymous" className="hidden"
+            onLoadedMetadata={(e) => syncMediaTime(e.currentTarget, targetSourceTime, true)} />
+          <audio ref={bgAudioRef} preload="auto" crossOrigin="anonymous" className="hidden"
+            onLoadedMetadata={(e) => syncMediaTime(e.currentTarget, targetSourceTime, true)} />
           {/* Multi-Track Independent Audio Players (A1..A8 simultaneous BGM / SFX / Extracted Audio + Loop + EQ + Mixer) */}
           {previewMode === 'timeline' &&
             (project?.bgm_clips || []).map((bgm) => {
@@ -2524,6 +2493,32 @@ export const PreviewPlayer: React.FC = () => {
               )
             })}
 
+          {/* Reuse a single decoder for the outgoing side of all V1 overlaps. */}
+          {previewMode === 'timeline' && hasTransition && (
+            <div style={penLayer(outgoing?.clip.mask, outgoing?.clipLocalTime ?? 0, 0, project?.aspect_ratio)}>
+              <OverlayVideoTrackLayer
+                track="V1-out"
+                projectId={project?.id}
+                hit={outgoing ?? null}
+                asset={outgoingAsset ?? null}
+                adjustmentColor={activeAdjustment?.color}
+                isPlaying={isPlaying}
+                shuttleSpeed={shuttleSpeed}
+                globalLutBypass={globalLutBypass}
+                splitCompare={splitCompare}
+                splitPos={splitPos}
+                selected={false}
+                zIndex={0}
+                mutedByTrack={mainAudioMuted}
+                trackVolume={(project?.track_volumes?.V1_AUDIO ?? 1) * (1 - (transition?.progress ?? 0))}
+                masterVolume={project?.master_volume ?? 1}
+                onCanvasMount={handleOverlayCanvasMount}
+                onReadyChange={handleOverlayReadyChange}
+              />
+            </div>
+          )}
+          <div style={penLayer(activeClip?.mask, Math.max(0, effectiveTime - (activeClip?.timeline_start || 0)), 1,
+            project?.aspect_ratio, previewMode === 'timeline' && !v1Hidden)}>
           {/* Blur-BG Backdrop when fit_mode === 'blur_bg' */}
           {previewMode === 'timeline' && !v1Hidden && activeClip?.transform.fit_mode === 'blur_bg' && activeAsset && (
             <div
@@ -2538,6 +2533,7 @@ export const PreviewPlayer: React.FC = () => {
                 backgroundSize: 'cover',
                 backgroundPosition: 'center',
                 filter: 'blur(26px) brightness(0.68)',
+                opacity: transitionVisual.opacity,
                 transform: 'scale(1.12)',
               }}
             />
@@ -2549,7 +2545,7 @@ export const PreviewPlayer: React.FC = () => {
             onMouseDown={(e) => activeClip && !v1Hidden && startCanvasMove(e, activeClip)}
             className={`relative z-[1] w-full h-full ${
               activeClip?.transform.fit_mode === 'cover' ? 'object-cover' : 'object-contain'
-            } ${activeAsset && !v1Hidden && mediaSrcReady ? 'block' : 'invisible'} ${
+            } ${activeAsset && !v1Hidden && mediaSrcReady && frameReady ? 'block' : 'invisible'} ${
               !splitCompare && previewMode === 'timeline' ? 'cursor-move' : ''
             }`}
             style={{
@@ -2559,6 +2555,8 @@ export const PreviewPlayer: React.FC = () => {
               transform: `translate(${v1Tx}%, ${v1Ty}%) scaleX(${v1FlipX}) scaleY(${v1ScaleY}) rotate(${v1Rot}deg)`,
             }}
           />
+
+          </div>
 
           {/* Fade-to-Black / Fade-to-White Transition Veils */}
           {transitionVisual.fadeBlack > 0.01 && (
@@ -2590,8 +2588,8 @@ export const PreviewPlayer: React.FC = () => {
                 Boolean(hit) &&
                 interactiveClip?.id === hit?.clip.id
               return (
+                <div key={tr} style={penLayer(hit?.clip.mask, hit?.clipLocalTime ?? 0, 10 + idx, project?.aspect_ratio)}>
                 <OverlayVideoTrackLayer
-                  key={tr}
                   track={tr}
                   projectId={project?.id}
                   hit={hit}
@@ -2611,6 +2609,7 @@ export const PreviewPlayer: React.FC = () => {
                   onCanvasMount={handleOverlayCanvasMount}
                   onReadyChange={handleOverlayReadyChange}
                 />
+                </div>
               )
             })}
 
@@ -2687,13 +2686,13 @@ export const PreviewPlayer: React.FC = () => {
           })}
 
           {/* Interactive 4-Corner Scale Handles + Top Rotation Knob when selecting a clip on canvas */}
-          {previewMode === 'timeline' && interactiveClip && !splitCompare && interactiveFrameReady && (
+          {previewMode === 'timeline' && interactiveClip && canEditClip && !splitCompare && interactiveFrameReady && (
             <div className="absolute inset-2 pointer-events-none z-20">
               {snapGuide.x && (
-                <div className="absolute top-0 bottom-0 left-1/2 w-px bg-[#00D4DA] shadow-[0_0_6px_#00D4DA]" />
+                <div className="absolute top-0 bottom-0 left-1/2 w-px bg-[#5ce5cb] shadow-[0_0_6px_#00D4DA]" />
               )}
               {snapGuide.y && (
-                <div className="absolute left-0 right-0 top-1/2 h-px bg-[#00D4DA] shadow-[0_0_6px_#00D4DA]" />
+                <div className="absolute left-0 right-0 top-1/2 h-px bg-[#5ce5cb] shadow-[0_0_6px_#00D4DA]" />
               )}
               {/* Top-Center On-Canvas Rotation Handle */}
               <div
@@ -2701,27 +2700,47 @@ export const PreviewPlayer: React.FC = () => {
                 className="pointer-events-auto absolute top-1 left-1/2 -translate-x-1/2 flex flex-col items-center cursor-grab active:cursor-grabbing group"
                 title="左右拖动自由旋转画面（靠近 0°/90°/180° 自动吸附）"
               >
-                <div className="w-6 h-6 rounded-full bg-[#111318]/90 border-2 border-[#00D4DA] text-[#00D4DA] flex items-center justify-center text-[11px] font-bold shadow-lg group-hover:scale-110 transition">
+                <div className="w-6 h-6 rounded-full bg-[#111318]/90 border-2 border-[#5ce5cb] text-[#5ce5cb] flex items-center justify-center text-[11px] font-bold shadow-lg group-hover:scale-110 transition">
                   ↻
                 </div>
                 {canvasDrag?.mode === 'rotate' && (
-                  <span className="mt-1 px-1.5 py-0.5 rounded bg-black/85 border border-[#00D4DA]/60 text-[10px] font-mono text-[#00D4DA]">
+                  <span className="mt-1 px-1.5 py-0.5 rounded bg-black/85 border border-[#5ce5cb]/60 text-[10px] font-mono text-[#5ce5cb]">
                     {(interactiveClip.transform.rotation || 0).toFixed(1)}°
                   </span>
                 )}
               </div>
               <div
                 onMouseDown={(e) => startCanvasScale(e, interactiveClip)}
-                className="pointer-events-auto absolute bottom-0 right-0 w-3.5 h-3.5 rounded-sm bg-[#00D4DA] border-2 border-[#090B0E] cursor-nwse-resize shadow hover:scale-125 transition"
+                className="pointer-events-auto absolute bottom-0 right-0 w-3.5 h-3.5 rounded-sm bg-[#5ce5cb] border-2 border-[#090B0E] cursor-nwse-resize shadow hover:scale-125 transition"
                 title="拖动缩放当前画面（拖动画面移动位置，双击画布复位）"
               />
               <div
-                onMouseDown={(e) => startCanvasScale(e, interactiveClip)}
-                className="pointer-events-auto absolute top-0 left-0 w-3 h-3 rounded-sm bg-[#00D4DA]/80 border-2 border-[#090B0E] cursor-nwse-resize shadow hover:scale-125 transition"
+                onMouseDown={(e) => startCanvasScale(e, interactiveClip, -1)}
+                className="pointer-events-auto absolute top-0 left-0 w-3 h-3 rounded-sm bg-[#5ce5cb]/80 border-2 border-[#090B0E] cursor-nwse-resize shadow hover:scale-125 transition"
                 title="拖动缩放当前画面"
               />
             </div>
           )}
+
+          {/* SVIP Wave-4: Interactive On-Canvas Mask Gizmo (Drag Center / Size / Rotate / Feather directly on canvas!) */}
+          {previewMode === 'timeline' &&
+            interactiveClip &&
+            canEditClip &&
+            showMaskGizmo &&
+            interactiveClip.mask &&
+            interactiveClip.mask.type !== 'none' &&
+            !splitCompare &&
+            !trackPointPickMode &&
+            !removalBoxPickMode &&
+            interactiveFrameReady && (
+              <OnCanvasMaskGizmo
+                stageRef={stageRef}
+                mask={interactiveClip.mask}
+                localTime={Math.max(0, effectiveTime - interactiveClip.timeline_start)}
+                onStartDrag={pushUndoSnapshot}
+                onChangeMask={(patch) => updateClipMask(interactiveClip.id, patch, true)}
+              />
+            )}
 
           {/* Live Stabilize Crop Boundary Guide (Section VI: 显示裁切范围) */}
           {stabilizeCropPreview !== null && stabilizeCropPreview > 0 && (
@@ -2743,10 +2762,12 @@ export const PreviewPlayer: React.FC = () => {
             return (
               <div
                 key={stk.id}
+                onDoubleClick={(e) => e.stopPropagation()}
                 onMouseDown={(e) => {
                   e.stopPropagation()
+                  if (e.button !== 0 || trackLocks.STK) return
+                  setIsPlaying(false)
                   selectSticker(stk.id)
-                  pushUndoSnapshot()
                   setItemDrag({
                     kind: 'sticker',
                     id: stk.id,
@@ -2766,7 +2787,7 @@ export const PreviewPlayer: React.FC = () => {
                   transform: `translate(-50%, -50%) scale(${stk.scale}) rotate(${stk.rotation}deg)`,
                 }}
                 className={`absolute z-20 cursor-move select-none p-1 rounded ${
-                  isSel ? 'ring-2 ring-[#00D4DA] bg-[#00D4DA]/10' : 'hover:ring-1 hover:ring-white/40'
+                  isSel ? 'ring-2 ring-[#5ce5cb] bg-[#5ce5cb]/10' : 'hover:ring-1 hover:ring-white/40'
                 }`}
               >
                 {stk.kind === 'image' ? (
@@ -2779,12 +2800,13 @@ export const PreviewPlayer: React.FC = () => {
                 ) : (
                   <div className="text-5xl leading-none drop-shadow-lg pointer-events-none">{stk.content}</div>
                 )}
-                {isSel && (
+                {isSel && !trackLocks.STK && (
                   <>
                     <div
                       onMouseDown={(e) => {
                         e.stopPropagation()
-                        pushUndoSnapshot()
+                        if (e.button !== 0) return
+                        setIsPlaying(false)
                         setItemDrag({
                           kind: 'sticker',
                           id: stk.id,
@@ -2797,13 +2819,14 @@ export const PreviewPlayer: React.FC = () => {
                           origRot: stk.rotation,
                         })
                       }}
-                      className="absolute -bottom-1.5 -right-1.5 w-3 h-3 rounded-sm bg-[#00D4DA] border border-[#090B0E] cursor-nwse-resize"
+                      className="absolute -bottom-1.5 -right-1.5 w-3 h-3 rounded-sm bg-[#5ce5cb] border border-[#090B0E] cursor-nwse-resize"
                       title="拖动缩放贴纸"
                     />
                     <div
                       onMouseDown={(e) => {
                         e.stopPropagation()
-                        pushUndoSnapshot()
+                        if (e.button !== 0) return
+                        setIsPlaying(false)
                         setItemDrag({
                           kind: 'sticker',
                           id: stk.id,
@@ -2816,7 +2839,7 @@ export const PreviewPlayer: React.FC = () => {
                           origRot: stk.rotation,
                         })
                       }}
-                      className="absolute -top-5 left-1/2 -translate-x-1/2 w-4 h-4 rounded-full bg-[#111318] border border-[#00D4DA] text-[#00D4DA] text-[9px] flex items-center justify-center cursor-ew-resize"
+                      className="absolute -top-5 left-1/2 -translate-x-1/2 w-4 h-4 rounded-full bg-[#111318] border border-[#5ce5cb] text-[#5ce5cb] text-[9px] flex items-center justify-center cursor-ew-resize"
                       title="左右拖动旋转贴纸"
                     >
                       ↻
@@ -2856,7 +2879,7 @@ export const PreviewPlayer: React.FC = () => {
               }
             }
             const isSel = selectedOverlayId === ov.id
-            const isEditing = editingOverlayId === ov.id
+            const isEditing = editingOverlayId === ov.id && !trackLocks.OV
             const ovLocalT = Math.max(0, effectiveTime - ov.timeline_start)
             const ovAnim = evaluateClipAnimation(ov.animation, ovLocalT, ov.duration)
             const ovScale = (ov.scale ?? 1) * ovAnim.scale
@@ -2867,10 +2890,10 @@ export const PreviewPlayer: React.FC = () => {
               <div
                 key={ov.id}
                 onMouseDown={(e) => {
-                  if (isEditing) return
                   e.stopPropagation()
+                  if (isEditing || e.button !== 0 || trackLocks.OV) return
+                  setIsPlaying(false)
                   selectOverlay(ov.id)
-                  pushUndoSnapshot()
                   setItemDrag({
                     kind: 'overlay',
                     id: ov.id,
@@ -2885,7 +2908,9 @@ export const PreviewPlayer: React.FC = () => {
                 }}
                 onDoubleClick={(e) => {
                   e.stopPropagation()
+                  if (trackLocks.OV || isEditing) return
                   selectOverlay(ov.id)
+                  overlayTextEdited.current = false
                   setEditingOverlayId(ov.id)
                 }}
                 style={{
@@ -2897,7 +2922,7 @@ export const PreviewPlayer: React.FC = () => {
                 }}
                 className={`absolute z-20 cursor-move rounded-lg px-2 py-1 shadow-lg transition-shadow ${
                   isCenter || hasTrack ? 'text-center' : 'text-left'
-                } ${isSel ? 'ring-2 ring-[#00D4DA]' : 'hover:ring-1 hover:ring-white/40'}`}
+                } ${isSel ? 'ring-2 ring-[#5ce5cb]' : 'hover:ring-1 hover:ring-white/40'}`}
                 title="拖动调整位置 · 双击直接编辑文字"
               >
                 <div
@@ -2915,12 +2940,15 @@ export const PreviewPlayer: React.FC = () => {
                     <input
                       autoFocus
                       value={ov.text}
-                      onChange={(e) => updateTextOverlay(ov.id, { text: e.target.value }, true)}
+                      onChange={(e) => {
+                        updateTextOverlay(ov.id, { text: e.target.value }, overlayTextEdited.current)
+                        overlayTextEdited.current = true
+                      }}
                       onBlur={() => setEditingOverlayId(null)}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' || e.key === 'Escape') setEditingOverlayId(null)
                       }}
-                      className="bg-black/75 text-white px-1.5 py-0.5 rounded outline-none border border-[#00D4DA] min-w-[120px]"
+                      className="bg-black/75 text-white px-1.5 py-0.5 rounded outline-none border border-[#5ce5cb] min-w-[120px]"
                     />
                   ) : (
                     <div>{ov.text}</div>
@@ -2929,12 +2957,13 @@ export const PreviewPlayer: React.FC = () => {
                     <div className="text-[10px] font-normal opacity-85 mt-0.5">{ov.subtext}</div>
                   )}
                 </div>
-                {isSel && !isEditing && (
+                {isSel && !isEditing && !trackLocks.OV && (
                   <>
                     <div
                       onMouseDown={(e) => {
                         e.stopPropagation()
-                        pushUndoSnapshot()
+                        if (e.button !== 0) return
+                        setIsPlaying(false)
                         setItemDrag({
                           kind: 'overlay',
                           id: ov.id,
@@ -2947,13 +2976,14 @@ export const PreviewPlayer: React.FC = () => {
                           origRot: ovRot,
                         })
                       }}
-                      className="absolute -bottom-1.5 -right-1.5 w-3 h-3 rounded-sm bg-[#00D4DA] border border-[#090B0E] cursor-nwse-resize"
+                      className="absolute -bottom-1.5 -right-1.5 w-3 h-3 rounded-sm bg-[#5ce5cb] border border-[#090B0E] cursor-nwse-resize"
                       title="拖动缩放花字"
                     />
                     <div
                       onMouseDown={(e) => {
                         e.stopPropagation()
-                        pushUndoSnapshot()
+                        if (e.button !== 0) return
+                        setIsPlaying(false)
                         setItemDrag({
                           kind: 'overlay',
                           id: ov.id,
@@ -2966,7 +2996,7 @@ export const PreviewPlayer: React.FC = () => {
                           origRot: ovRot,
                         })
                       }}
-                      className="absolute -top-5 left-1/2 -translate-x-1/2 w-4 h-4 rounded-full bg-[#111318] border border-[#00D4DA] text-[#00D4DA] text-[9px] flex items-center justify-center cursor-ew-resize"
+                      className="absolute -top-5 left-1/2 -translate-x-1/2 w-4 h-4 rounded-full bg-[#111318] border border-[#5ce5cb] text-[#5ce5cb] text-[9px] flex items-center justify-center cursor-ew-resize"
                       title="左右拖动旋转花字"
                     >
                       ↻
@@ -2980,13 +3010,13 @@ export const PreviewPlayer: React.FC = () => {
           {/* Skimmer Live Time Pill */}
           {previewMode === 'timeline' && skimmerEnabled && skimmerTime !== null && !isPlaying && (
             <div className="absolute top-2 right-2 bg-black/80 border border-cyan-400/60 px-2 py-0.5 rounded text-[10px] font-mono text-cyan-300 pointer-events-none z-30">
-              预览轴 {formatTimecode(skimmerTime)}
+              预览轴 {formatFrameTime(skimmerTime, previewFps)}
             </div>
           )}
 
           {/* J/K/L Shuttle Rate Pill */}
           {isPlaying && shuttleSpeed !== 1 && (
-            <div className="absolute bottom-3 right-3 bg-black/80 border border-[#00D4DA]/60 px-2.5 py-1 rounded-full text-xs font-mono font-bold text-[#00D4DA] pointer-events-none z-20">
+            <div className="absolute bottom-3 right-3 bg-black/80 border border-[#5ce5cb]/60 px-2.5 py-1 rounded-full text-xs font-mono font-bold text-[#5ce5cb] pointer-events-none z-20">
               {shuttleSpeed > 0 ? `⏩ ${shuttleSpeed}x` : `⏪ ${shuttleSpeed}x`}
             </div>
           )}
@@ -3004,9 +3034,9 @@ export const PreviewPlayer: React.FC = () => {
                 setTrackPointPickMode(null)
                 showToast(`已拾取目标坐标 (${Math.round(rx * 100)}%, ${Math.round(ry * 100)}%)`, 'success')
               }}
-              className="absolute inset-0 z-40 cursor-crosshair bg-cyan-500/10 border-2 border-dashed border-[#00D4DA] flex items-start justify-center pt-3"
+              className="absolute inset-0 z-40 cursor-crosshair bg-cyan-500/10 border-2 border-dashed border-[#5ce5cb] flex items-start justify-center pt-3"
             >
-              <div className="px-3 py-1 rounded-full bg-black/85 border border-[#00D4DA] text-[#00D4DA] text-xs font-medium flex items-center gap-1.5 shadow-lg">
+              <div className="px-3 py-1 rounded-full bg-black/85 border border-[#5ce5cb] text-[#5ce5cb] text-xs font-medium flex items-center gap-1.5 shadow-lg">
                 <Crosshair className="w-3.5 h-3.5" />
                 <span>
                   {trackPointPickMode.target === 'privacy_blur'
@@ -3026,6 +3056,70 @@ export const PreviewPlayer: React.FC = () => {
             </div>
           )}
 
+          {/* Interactive On-Canvas Box Drawer for Video Object / Watermark Removal (消除笔/去水印) */}
+          {removalBoxPickMode && (
+            <div
+              onMouseDown={(e) => {
+                e.stopPropagation()
+                e.preventDefault()
+                const rect = stageRef.current?.getBoundingClientRect()
+                if (!rect) return
+                const sx = Math.max(0, Math.min(0.98, (e.clientX - rect.left) / Math.max(1, rect.width)))
+                const sy = Math.max(0, Math.min(0.98, (e.clientY - rect.top) / Math.max(1, rect.height)))
+                const onMove = (ev: MouseEvent) => {
+                  const cx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)))
+                  const cy = Math.max(0, Math.min(1, (ev.clientY - rect.top) / Math.max(1, rect.height)))
+                  const bx = Math.min(sx, cx)
+                  const by = Math.min(sy, cy)
+                  const bw = Math.max(0.02, Math.min(0.7, Math.abs(cx - sx)))
+                  const bh = Math.max(0.02, Math.min(0.7, Math.abs(cy - sy)))
+                  setPickedRemovalBox({
+                    x: Math.round(bx * 1000) / 1000,
+                    y: Math.round(by * 1000) / 1000,
+                    w: Math.round(bw * 1000) / 1000,
+                    h: Math.round(bh * 1000) / 1000,
+                  })
+                }
+                const onUp = () => {
+                  window.removeEventListener('mousemove', onMove)
+                  window.removeEventListener('mouseup', onUp)
+                }
+                window.addEventListener('mousemove', onMove)
+                window.addEventListener('mouseup', onUp)
+              }}
+              className="absolute inset-0 z-40 cursor-crosshair bg-fuchsia-500/5 border-2 border-dashed border-fuchsia-400/80 select-none"
+            >
+              {/* Current Selected Removal Box */}
+              <div
+                style={{
+                  left: `${pickedRemovalBox.x * 100}%`,
+                  top: `${pickedRemovalBox.y * 100}%`,
+                  width: `${pickedRemovalBox.w * 100}%`,
+                  height: `${pickedRemovalBox.h * 100}%`,
+                }}
+                className="absolute border-2 border-fuchsia-400 bg-fuchsia-500/25 shadow-[0_0_12px_rgba(232,121,249,0.55)] pointer-events-none"
+              >
+                <div className="absolute -top-5 left-0 px-1.5 py-0.5 rounded bg-fuchsia-600 text-white text-[10px] font-mono whitespace-nowrap">
+                  消除区 {Math.round(pickedRemovalBox.w * 100)}% × {Math.round(pickedRemovalBox.h * 100)}%
+                </div>
+              </div>
+              <div className="absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full bg-black/85 border border-fuchsia-400 text-fuchsia-200 text-xs font-medium flex items-center gap-2 shadow-lg">
+                <span>按住鼠标拖动框选要消除的水印 / 物体区域</span>
+                <button
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    setRemovalBoxPickMode(null)
+                    showToast('已确认消除区域，点击右侧「一键局部消除」即可执行', 'success')
+                  }}
+                  className="px-2 py-0.5 rounded bg-fuchsia-500 hover:bg-fuchsia-400 text-white text-[11px] font-semibold"
+                >
+                  完成框选
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Missing Media Offline Warning Pill */}
           {trimTargetAsset?.source_missing && (
             <div className="absolute top-2 left-2 z-30 px-2.5 py-1 rounded bg-red-950/90 border border-red-500/70 text-red-200 text-[11px] flex items-center gap-1.5 shadow-lg">
@@ -3035,16 +3129,34 @@ export const PreviewPlayer: React.FC = () => {
           )}
 
           {/* Empty / Loading Overlay (V1 + V2..V8 multi-track aware!) */}
-          {!hasAnyVisibleClip && (!project || project.clips.length === 0 || previewMode === 'source') ? (
-            <div className="absolute inset-0 flex flex-col items-center justify-center text-center text-zinc-500 px-6 space-y-1.5">
-              <div className="text-sm text-zinc-300 font-medium">拖入 Vlog 视频或图片即可开始智能粗剪</div>
-              <div className="text-xs text-zinc-500">
-                支持 10-bit Log / HDR 视频与高清照片裁剪 · WebGL 实时 LUT · 双轨人声分离
-              </div>
+          {!hasAnyVisibleClip && (!project || totalDuration === 0 || previewMode === 'source') ? (
+            <div className="vc-preview-empty">
+              {project ? <>
+                <svg className="vc-empty-art" viewBox="0 0 220 112" fill="none" aria-hidden="true">
+                  <path d="M26 32V20Q26 15 31 15H47M173 15H189Q194 15 194 20V32M26 80V92Q26 97 31 97H47M173 97H189Q194 97 194 92V80" stroke="#455863" strokeWidth="2.5" strokeLinecap="round"/>
+                  <path d="M48 76C67 56 72 38 85 51L108 69 139 42C148 34 161 57 172 67V84H48Z" fill="#22363D"/>
+                  <circle cx="77" cy="35" r="9" fill="#64DCC6"/>
+                  <path d="M48 73Q67 63 83 67L108 73Q118 77 138 69Q153 62 172 71V84H48Z" fill="#325653"/>
+                  <path d="M48 81Q73 77 84 79T116 81Q154 74 172 78V86H48Z" fill="#3F776D"/>
+                  <rect x="95" y="39" width="34" height="34" rx="17" fill="#122322" stroke="#70DFC6" strokeWidth="1.6"/>
+                  <path d="M108 48.5L119 56 108 63.5Z" fill="#8BF1D9"/>
+                </svg>
+                <strong>{project.assets.length ? (previewMode==='source' ? '选择素材进行预剪' : '把素材拖到时间线') : '开始剪辑'}</strong>
+                <span>{project.assets.length ? '从左侧素材库选择视频或图片' : '导入视频或照片，创建你的第一段剪辑'}</span>
+                {project.assets.length ? <button className="vc-btn" onClick={() => {
+                  setPreviewFullscreen(false)
+                  useEditorStore.getState().setLeftTab('media')
+                }}>
+                  <Film size={15}/>查看素材库</button> : <button className="vc-primary" onClick={() => {
+                    setPreviewFullscreen(false)
+                    onImport()
+                  }}>
+                  <Plus size={17}/>导入素材</button>}
+              </> : <span>正在连接本地引擎…</span>}
             </div>
           ) : hasAnyVisibleClip && !anyVisibleFrameReady ? (
             <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/75 text-center text-zinc-300 px-4 space-y-1.5 pointer-events-none z-20">
-              <div className="text-xs font-medium text-[#00D4DA]">
+              <div className="text-xs font-medium text-[#5ce5cb]">
                 {trimTargetAsset?.media_type === 'image'
                   ? '正在加载高清图片预览...'
                   : !trimTargetAsset?.proxy_url
@@ -3061,7 +3173,7 @@ export const PreviewPlayer: React.FC = () => {
               <div className="absolute top-2 left-2 bg-black/70 px-2 py-0.5 rounded text-[10px] text-zinc-300 pointer-events-none z-20">
                 Log 原灰片
               </div>
-              <div className="absolute top-2 right-2 bg-[#00D4DA]/90 px-2 py-0.5 rounded text-[10px] text-[#090B0E] font-semibold pointer-events-none z-20">
+              <div className="absolute top-2 right-2 bg-[#5ce5cb]/90 px-2 py-0.5 rounded text-[10px] text-[#090B0E] font-semibold pointer-events-none z-20">
                 LUT 还原后
               </div>
               <div
@@ -3069,7 +3181,7 @@ export const PreviewPlayer: React.FC = () => {
                 style={{ left: `${splitPos * 100}%` }}
                 className="absolute top-0 bottom-0 w-4 -ml-2 cursor-ew-resize flex items-center justify-center z-30"
               >
-                <div className="w-5 h-5 rounded-full bg-[#00D4DA] text-[#090B0E] flex items-center justify-center shadow-lg text-[10px] font-bold">
+                <div className="w-5 h-5 rounded-full bg-[#5ce5cb] text-[#090B0E] flex items-center justify-center shadow-lg text-[10px] font-bold">
                   ⇄
                 </div>
               </div>
@@ -3077,11 +3189,12 @@ export const PreviewPlayer: React.FC = () => {
           )}
 
           {/* Real-time Multi-Track Independent Subtitles Preview (Per-Track/Per-Seg Style + Word-Level Karaoke + Bilingual Style) */}
+          <div className="absolute inset-0 pointer-events-none z-20" style={{ containerType: 'size' }}>
           {project?.subtitle_style.enabled &&
-            !trackMuted.T &&
+            !trackMuted.T && !trackHidden.T &&
             activeSubtitles.map((activeSubtitle) => {
               const trackKey = String(activeSubtitle.track_index ?? 0)
-              const trackOv = project.subtitle_track_styles?.[trackKey] || {}
+              const trackOv = project.subtitle_track_styles?.[trackKey] || project.subtitle_track_styles?.[`T${Number(trackKey) + 1}`] || {}
               const st: SubtitleStyle = {
                 ...project.subtitle_style,
                 ...trackOv,
@@ -3089,67 +3202,60 @@ export const PreviewPlayer: React.FC = () => {
               }
               const anim = st.animation || 'none'
               const hiColor = st.highlight_color || '#FFE047'
-              const progress = Math.max(
-                0,
-                Math.min(
-                  1,
-                  (effectiveTime - activeSubtitle.start) / Math.max(0.08, activeSubtitle.end - activeSubtitle.start),
-                ),
-              )
-              const popScale = anim === 'pop' ? (progress < 0.14 ? 0.84 + (progress / 0.14) * 0.2 : 1.0) : 1.0
+              const elapsed = effectiveTime - activeSubtitle.start
+              const duration = Math.max(0.001, activeSubtitle.end - activeSubtitle.start)
+              const popScale = anim === 'pop' ? 0.86 + 0.14 * Math.min(1, elapsed / Math.min(0.18, duration * 0.35)) : 1
               const chars = Array.from(activeSubtitle.text)
-              const litCount = Math.ceil(chars.length * progress)
+              // Match the export clock. Never replace edited words with stale ASR text.
+              const compact = (text: string) => text.replace(/\s/g, '')
+              const words = activeSubtitle.words || []
+              const visible = compact(activeSubtitle.text)
+              const wordMatch = words.length > 0 && compact(words.map(w => w.word).join('')) === visible
+              const litCount = wordMatch
+                ? words.reduce((n, w) => n + (w.start <= effectiveTime ? Array.from(compact(w.word)).length : 0), 0)
+                : 1 + Math.floor(Array.from(visible).length * elapsed / duration)
+              let letter = 0
+              const scaled = (px: number) => `${px * 100 / 1080}cqh`
               const shadowParts: string[] = []
               if (st.outline_width > 0) {
-                shadowParts.push(`0 0 ${st.outline_width * 1.5}px ${st.outline_color}`)
+                shadowParts.push(`0 0 ${scaled(st.outline_width * 1.5)} ${st.outline_color}`)
               }
               if (st.shadow_enabled !== false) {
                 shadowParts.push(`0 2px 4px rgba(0,0,0,0.92)`)
               }
-              const trackOffsetPx = (activeSubtitle.track_index ?? 0) * Math.max(24, Math.round(st.font_size * 0.68))
               const showSecondary = (st.secondary_enabled ?? true) && Boolean(activeSubtitle.secondary_text)
-              const secPx = Math.max(10, Math.round((st.secondary_font_size || st.font_size * 0.72) * 0.42))
+              const secPx = st.secondary_font_size || st.font_size * 0.72
               return (
                 <div
                   key={`${activeSubtitle.id}_${activeSubtitle.start}`}
-                  className="absolute left-4 right-4 flex justify-center pointer-events-none z-20"
+                  className="absolute inset-x-0 flex justify-center pointer-events-none z-20"
                   style={{
-                    top: `calc(${st.pos_y * 100}% - ${trackOffsetPx}px)`,
-                    transform: `translateY(-50%) scale(${popScale.toFixed(3)})`,
+                    top: `${st.pos_y * 100}%`,
+                    transform: `translateY(-${50 + 115 * activeSubtitle.track_index}%) scale(${popScale.toFixed(3)})`,
                   }}
                 >
                   <span
-                    className="px-2.5 py-0.5 rounded text-center leading-snug max-w-[90%]"
+                    className="rounded text-center leading-snug max-w-[90%] whitespace-pre-wrap break-words"
                     style={{
+                      padding: `${scaled(10)} ${scaled(14)}`,
                       fontFamily: `"${st.font_family || 'Microsoft YaHei'}", sans-serif`,
                       fontWeight: st.bold === false ? 400 : 600,
                       fontStyle: st.italic ? 'italic' : 'normal',
-                      letterSpacing: st.letter_spacing ? `${st.letter_spacing}px` : undefined,
+                      letterSpacing: st.letter_spacing ? scaled(st.letter_spacing) : undefined,
                       color: st.color,
-                      fontSize: `${Math.max(13, Math.round(st.font_size * 0.42))}px`,
+                      fontSize: scaled(st.font_size),
                       backgroundColor: st.bg_enabled ? st.bg_color : 'transparent',
                       textShadow: shadowParts.length ? shadowParts.join(', ') : 'none',
                     }}
                   >
                     <div>
                       {anim === 'karaoke'
-                        ? activeSubtitle.words && activeSubtitle.words.length > 0
-                          ? activeSubtitle.words.map((w, idx) => (
-                              <span
-                                key={idx}
-                                style={{ color: effectiveTime >= w.start ? hiColor : st.color }}
-                              >
-                                {w.word}
-                              </span>
-                            ))
-                          : chars.map((ch, idx) => (
-                              <span key={idx} style={{ color: idx < litCount ? hiColor : st.color }}>
-                                {ch}
-                              </span>
-                            ))
+                        ? chars.map((ch, idx) => {
+                            if (ch.trim()) letter++
+                            return <span key={idx} style={{ color: letter <= litCount ? hiColor : st.color }}>{ch}</span>
+                          })
                         : anim === 'highlight'
-                          ? activeSubtitle.text
-                              .split(/(\d+(?:\.\d+)?%?|[A-Za-z0-9\-]+|非常|最美|必去|推荐|日落|好吃|震撼|重要|第一)/g)
+                          ? splitEmphasis(activeSubtitle.text, st.highlight_terms)
                               .map((part, idx) =>
                                 idx % 2 === 1 ? (
                                   <span
@@ -3168,7 +3274,7 @@ export const PreviewPlayer: React.FC = () => {
                       <div
                         className="font-medium mt-0.5"
                         style={{
-                          fontSize: `${secPx}px`,
+                          fontSize: scaled(secPx),
                           color: st.secondary_color || '#E5E7EB',
                         }}
                       >
@@ -3179,11 +3285,12 @@ export const PreviewPlayer: React.FC = () => {
                 </div>
               )
             })}
+          </div>
         </div>
 
         {/* Pro Broadcast Stereo VU Meter */}
         <div
-          className="h-full max-h-[260px] w-5 bg-[#121318] border border-[#242730] rounded py-1.5 px-1 flex flex-col items-center justify-between shrink-0"
+          className="vc-vu h-full max-h-[260px] w-5 bg-[#121318] border border-[#242730] rounded py-1.5 px-1 flex flex-col items-center justify-between shrink-0"
           title="实时双声道音量电平表 (VU Meter)"
         >
           <span className="text-[8px] font-mono text-zinc-500">dB</span>
@@ -3206,14 +3313,14 @@ export const PreviewPlayer: React.FC = () => {
 
       {/* Preview In/Out Clip Range Trimmer Bar (supports V1 AND V2..V8 clips!) */}
       {trimTargetAsset && (
-        <div className="px-3 py-1.5 bg-[#121317] border-t border-[#1F2229] flex items-center gap-2.5 shrink-0">
+        <div className="vc-trim flex items-center gap-2.5 shrink-0" data-mode={previewMode}>
           <div className="text-[10px] text-zinc-400 shrink-0 w-20 leading-tight">
-            <div className={previewMode === 'source' ? 'text-amber-300 font-semibold' : 'text-[#00D4DA] font-semibold'}>
+            <div className={previewMode === 'source' ? 'text-amber-300 font-semibold' : 'text-[#5ce5cb] font-semibold'}>
               {previewMode === 'source'
                 ? '素材选区裁剪'
                 : trimTargetClip && trimTargetClip.track !== 'V1'
-                  ? `${trimTargetClip.track} 片段前后`
-                  : '当前片段前后'}
+                  ? `${trimTargetClip.track} 选区`
+                  : '片段范围'}
             </div>
             <div className="font-mono text-[9px] text-zinc-500">
               {(rangeEnd - rangeStart).toFixed(1)}s / {assetDur.toFixed(1)}s
@@ -3222,22 +3329,7 @@ export const PreviewPlayer: React.FC = () => {
 
           <div
             ref={trimBarRef}
-            onMouseDown={(e) => {
-              setIsPlaying(false)
-              setBarDrag('scrub')
-              const rect = e.currentTarget.getBoundingClientRect()
-              const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)))
-              const srcSec = ratio * assetDur
-              if (previewMode === 'source') {
-                setSourcePlayhead(srcSec)
-              } else if (trimTargetClip) {
-                const clamped = Math.max(trimTargetClip.source_start, Math.min(trimTargetClip.source_end, srcSec))
-                setPlayhead(
-                  trimTargetClip.timeline_start +
-                    (clamped - trimTargetClip.source_start) / Math.max(trimTargetClip.speed, 0.05),
-                )
-              }
-            }}
+            onMouseDown={(e) => beginBarDrag(e, 'scrub')}
             className="flex-1 h-7 rounded bg-[#1A1C22] relative overflow-hidden cursor-ew-resize border border-[#2A2E38]"
             style={{
               backgroundImage: trimTargetAsset.filmstrip_url
@@ -3251,33 +3343,23 @@ export const PreviewPlayer: React.FC = () => {
             <div
               style={{ left: `${startPct}%`, width: `${Math.max(1, endPct - startPct)}%` }}
               className={`absolute top-0 bottom-0 border-y-2 pointer-events-none ${
-                previewMode === 'source' ? 'border-amber-400' : 'border-[#00D4DA]'
+                previewMode === 'source' ? 'border-amber-400' : 'border-[#5ce5cb]'
               }`}
             />
             <div
-              onMouseDown={(e) => {
-                e.stopPropagation()
-                setIsPlaying(false)
-                if (previewMode === 'timeline') pushUndoSnapshot()
-                setBarDrag('in')
-              }}
+              onMouseDown={(e) => beginBarDrag(e, 'in')}
               style={{ left: `calc(${startPct}% - 5px)` }}
               className={`absolute top-0 bottom-0 w-2.5 rounded-l cursor-ew-resize z-20 flex items-center justify-center shadow ${
-                previewMode === 'source' ? 'bg-amber-400 hover:bg-amber-300' : 'bg-[#00D4DA] hover:bg-white'
+                previewMode === 'source' ? 'bg-amber-400 hover:bg-amber-300' : 'bg-[#5ce5cb] hover:bg-white'
               }`}
             >
               <span className="w-0.5 h-3 bg-black/60 rounded" />
             </div>
             <div
-              onMouseDown={(e) => {
-                e.stopPropagation()
-                setIsPlaying(false)
-                if (previewMode === 'timeline') pushUndoSnapshot()
-                setBarDrag('out')
-              }}
+              onMouseDown={(e) => beginBarDrag(e, 'out')}
               style={{ left: `calc(${endPct}% - 5px)` }}
               className={`absolute top-0 bottom-0 w-2.5 rounded-r cursor-ew-resize z-20 flex items-center justify-center shadow ${
-                previewMode === 'source' ? 'bg-amber-400 hover:bg-amber-300' : 'bg-[#00D4DA] hover:bg-white'
+                previewMode === 'source' ? 'bg-amber-400 hover:bg-amber-300' : 'bg-[#5ce5cb] hover:bg-white'
               }`}
             >
               <span className="w-0.5 h-3 bg-black/60 rounded" />
@@ -3289,7 +3371,7 @@ export const PreviewPlayer: React.FC = () => {
             <div className="flex items-center gap-1 shrink-0">
               <button
                 onClick={() => addAssetToTimeline(trimTargetAsset.id, 'V1', sourceIn, sourceOut)}
-                className="px-2 py-1 rounded bg-[#00D4DA] hover:bg-[#22E5EA] text-[#090B0E] font-semibold text-[11px] flex items-center gap-0.5 transition"
+                className="px-2 py-1 rounded bg-[#5ce5cb] hover:bg-[#22E5EA] text-[#090B0E] font-semibold text-[11px] flex items-center gap-0.5 transition"
               >
                 <Plus className="w-3 h-3" />
                 <span>入主轨</span>
@@ -3306,24 +3388,20 @@ export const PreviewPlayer: React.FC = () => {
       )}
 
       {/* Transport Bar */}
-      <div className="h-10 px-4 border-t border-[#1E2026] bg-[#121316] flex items-center justify-between shrink-0">
+      <div className="vc-transport">
         <div className="flex items-center gap-2 font-mono text-xs tabular-nums">
-          <span className={previewMode === 'source' ? 'text-amber-300 font-semibold' : 'text-[#00D4DA] font-semibold'}>
-            {formatTimecode(previewMode === 'source' ? sourcePlayhead : playhead)}
+          <span className={previewMode === 'source' ? 'text-amber-300 font-semibold' : 'text-[#5ce5cb] font-semibold'}>
+            {formatFrameTime(previewMode === 'source' ? sourcePlayhead : playhead, previewFps)}
           </span>
           <span className="text-zinc-600">/</span>
           <span className="text-zinc-400">
-            {formatTimecode(previewMode === 'source' ? assetDur : totalDuration)}
+            {formatFrameTime(previewMode === 'source' ? assetDur : totalDuration, previewFps)}
           </span>
         </div>
 
         <div className="flex items-center gap-2">
           <button
-            onClick={() => {
-              const step = 1 / Math.max(1, project?.fps || 30)
-              if (previewMode === 'source') setSourcePlayhead(Math.max(0, sourcePlayhead - step))
-              else setPlayhead(Math.max(0, playhead - step))
-            }}
+            onClick={() => moveFrame(-1)}
             className="p-1.5 rounded hover:bg-[#22252C] text-zinc-300 hover:text-white transition"
             title="上一帧 (←)"
           >
@@ -3332,18 +3410,15 @@ export const PreviewPlayer: React.FC = () => {
 
           <button
             onClick={togglePlay}
-            className="w-8 h-8 rounded-full bg-[#00D4DA] hover:bg-[#22E5EA] text-[#090B0E] flex items-center justify-center shadow transition"
+            aria-label={isPlaying ? "暂停" : "播放"}
+            className="vc-play w-8 h-8 rounded-full bg-[#5ce5cb] hover:bg-[#22E5EA] text-[#090B0E] flex items-center justify-center shadow transition"
             title="播放 / 暂停 (Space / K，J倒放 / L倍速)"
           >
             {isPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current ml-0.5" />}
           </button>
 
           <button
-            onClick={() => {
-              const step = 1 / Math.max(1, project?.fps || 30)
-              if (previewMode === 'source') setSourcePlayhead(Math.min(assetDur, sourcePlayhead + step))
-              else setPlayhead(Math.min(totalDuration, playhead + step))
-            }}
+            onClick={() => moveFrame(1)}
             className="p-1.5 rounded hover:bg-[#22252C] text-zinc-300 hover:text-white transition"
             title="下一帧 (→)"
           >
@@ -3356,7 +3431,7 @@ export const PreviewPlayer: React.FC = () => {
             onClick={() => setAudioMixerOpen(!audioMixerOpen)}
             className={`flex items-center gap-1 px-2 py-1 rounded border text-[11px] transition ${
               audioMixerOpen
-                ? 'bg-[#00D4DA]/20 border-[#00D4DA] text-[#00D4DA]'
+                ? 'bg-[#5ce5cb]/20 border-[#5ce5cb] text-[#5ce5cb]'
                 : 'bg-[#1A1C21] border-[#2A2D35] text-zinc-300 hover:text-white'
             }`}
             title="打开多轨调音台（主控/分轨推子与声像）"

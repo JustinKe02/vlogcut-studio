@@ -35,7 +35,7 @@ def _detect_cuda_available() -> bool:
         return False
 
 
-def _get_whisper_model(model_size: str):
+def _get_whisper_model(model_size: str, *, local_only: bool = False):
     key = model_size
     with _whisper_lock:
         if key in _whisper_cache:
@@ -50,7 +50,7 @@ def _get_whisper_model(model_size: str):
         use_cuda = _detect_cuda_available()
         device = "cuda" if use_cuda else "cpu"
         compute_type = "float16" if use_cuda else "int8"
-        strict_offline = os.environ.get("HF_HUB_OFFLINE", "0") == "1"
+        strict_offline = local_only or os.environ.get("HF_HUB_OFFLINE", "0") == "1"
 
         model = None
         # Always try strict local cache first so airplane mode works with ZERO sockets!

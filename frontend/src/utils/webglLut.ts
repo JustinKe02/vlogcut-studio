@@ -149,6 +149,10 @@ uniform float uBeautySmooth;
 uniform float uBeautyWhiten;
 uniform float uBeautyRosy;
 uniform float uAlphaPacked;
+// SVIP Wave-4: Real-time Smart Portrait Relighting (0=portrait, 1=backlight, 2=studio)
+uniform float uRelightIntensity;
+uniform float uRelightWarmth;
+uniform float uRelightMode;
 // 4-point Master & RGB Tone Curves sampled at x = 0.0, 0.333, 0.667, 1.0
 uniform vec4 uToneCurve;
 uniform float uHasToneCurve;
@@ -495,6 +499,30 @@ void main() {
     }
   }
 
+  // SVIP Wave-4: Real-time Smart Portrait Relighting (matches color_lut_baker.py 1:1)
+  if (uRelightIntensity > 0.005) {
+    float rlLum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    float rlSkin = skinMask(col);
+    float rlWeight = 0.0;
+    if (uRelightMode > 0.5 && uRelightMode < 1.5) {
+      // backlight rescue
+      float shW = pow(clamp(1.0 - rlLum, 0.0, 1.0), 1.85);
+      float midW = clamp(1.0 - abs(rlLum - 0.35) * 1.4, 0.0, 1.0);
+      rlWeight = clamp(shW * 0.72 + rlSkin * 0.48 + midW * 0.18, 0.0, 1.0);
+    } else if (uRelightMode >= 1.5) {
+      // studio key light
+      float midW = smoothstep(0.05, 0.35, rlLum) * (1.0 - smoothstep(0.68, 0.96, rlLum));
+      rlWeight = clamp(rlSkin * 0.75 + midW * 0.38, 0.0, 1.0);
+    } else {
+      // portrait skin-adaptive fill
+      float shW = pow(clamp(1.0 - rlLum, 0.0, 1.0), 1.65);
+      rlWeight = clamp(rlSkin * 0.85 + rlSkin * shW * 0.55 + shW * 0.14, 0.0, 1.0);
+    }
+    vec3 rlTint = vec3(1.0 + uRelightWarmth * 0.14, 1.0 + uRelightWarmth * 0.02, 1.0 - uRelightWarmth * 0.14);
+    float rlBoost = uRelightIntensity * rlWeight * 0.34;
+    col = clamp(col + rlBoost * (vec3(1.0) - col * 0.72) * rlTint, 0.0, 1.0);
+  }
+
   // Vignette
   if (uVignette > 0.01) {
     float dist = distance(vUv, vec2(0.5));
@@ -662,6 +690,7 @@ export class WebGLLutRenderer {
       'uMaskType', 'uMaskCenter', 'uMaskSize', 'uMaskAngle', 'uMaskFeather', 'uMaskInvert', 'uMaskAspect',
       'uChromaEnabled', 'uChromaColor', 'uChromaSim', 'uChromaSmooth',
       'uBeautySmooth', 'uBeautyWhiten', 'uBeautyRosy', 'uAlphaPacked',
+      'uRelightIntensity', 'uRelightWarmth', 'uRelightMode',
       'uToneCurve', 'uHasToneCurve', 'uToneCurveR', 'uToneCurveG', 'uToneCurveB', 'uHasRgbCurves',
       'uWheelShadows', 'uWheelMids', 'uWheelHighs', 'uCropRect',
       'uSplitCompare', 'uSplitPos',
@@ -803,6 +832,10 @@ export class WebGLLutRenderer {
     gl.uniform1f(this.uniforms.uBeautyWhiten, color.beauty_whiten ?? 0)
     gl.uniform1f(this.uniforms.uBeautyRosy, color.beauty_rosy ?? 0)
     gl.uniform1f(this.uniforms.uAlphaPacked, alphaPacked ? 1.0 : 0.0)
+    const rlMode = color.relight_mode === 'backlight' ? 1.0 : color.relight_mode === 'studio' ? 2.0 : 0.0
+    gl.uniform1f(this.uniforms.uRelightIntensity, color.relight_intensity ?? 0)
+    gl.uniform1f(this.uniforms.uRelightWarmth, color.relight_warmth ?? 0.15)
+    gl.uniform1f(this.uniforms.uRelightMode, rlMode)
 
     const sampleCurve4 = (pts: Array<{ x: number; y: number }> | undefined): [number, number, number, number] => {
       if (!pts || pts.length < 2) return [0, 0.3333, 0.6667, 1]

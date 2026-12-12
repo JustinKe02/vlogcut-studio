@@ -13,6 +13,18 @@ export interface LutPreset {
   lut_size: number
 }
 
+export type VoiceFxPreset =
+  | 'none'
+  | 'uncle'
+  | 'loli'
+  | 'chipmunk'
+  | 'robot'
+  | 'echo_valley'
+  | 'radio'
+  | 'telephone'
+  | 'megaphone'
+  | 'vinyl'
+
 export interface AudioClipSettings {
   mode: AudioMode
   vocals_volume: number
@@ -24,7 +36,13 @@ export interface AudioClipSettings {
   mute_on_speedup: boolean
   denoise_enabled?: boolean
   denoise_strength?: number
+  denoise_algorithm?: 'auto' | 'rnnoise' | 'afftdn'
   voice_enhance?: boolean
+  voice_enhance_strength?: number
+  wind_reduction?: number
+  deess_strength?: number
+  pitch_semitones?: number
+  voice_fx?: VoiceFxPreset
 }
 
 export interface HslChannel {
@@ -49,6 +67,8 @@ export interface ToneCurvePoint {
 
 export type HdrToneMapMode = 'none' | 'hlg_to_709' | 'pq_to_709'
 export type KeyframeEasing = 'linear' | 'ease_in_out' | 'ease_in' | 'ease_out'
+
+export type RelightMode = 'portrait' | 'backlight' | 'studio'
 
 export interface ColorSettings {
   lut_id: string | null
@@ -87,6 +107,9 @@ export interface ColorSettings {
   beauty_smooth?: number
   beauty_whiten?: number
   beauty_rosy?: number
+  relight_intensity?: number
+  relight_warmth?: number
+  relight_mode?: RelightMode
 }
 
 export type SpeedCurvePreset =
@@ -152,9 +175,23 @@ export interface ChaptersResult {
   tags: string[]
 }
 
-export type MaskType = 'none' | 'linear' | 'circle' | 'rect' | 'mirror'
+export type MaskType = 'none' | 'linear' | 'circle' | 'rect' | 'mirror' | 'pen'
+
+export interface PenPoint { x: number; y: number; dx: number; dy: number }
+
+export interface MaskKeyframe {
+  points?: PenPoint[]
+  id: string
+  time: number
+  center_x: number
+  center_y: number
+  size: number
+  angle: number
+  feather: number
+}
 
 export interface MaskSettings {
+  points?: PenPoint[]
   type: MaskType
   center_x: number
   center_y: number
@@ -162,6 +199,7 @@ export interface MaskSettings {
   angle: number
   feather: number
   invert: boolean
+  keyframes?: MaskKeyframe[]
 }
 
 export interface ChromaKeySettings {
@@ -268,11 +306,21 @@ export interface StickerClip {
 }
 
 export interface SfxItem {
+  file_path: string
   id: string
   name: string
   category: string
   duration: number
   audio_url: string
+}
+
+export interface MusicItem {
+  id: string
+  name: string
+  file_path: string
+  duration: number
+  audio_url: string
+  bpm: number | null
 }
 
 export interface TransformSettings {
@@ -432,6 +480,7 @@ export interface TimelineClip {
   animation?: ClipAnimation
   optical_flow?: boolean
   overlay_audio_enabled?: boolean
+  sync_master_id?: string | null
   is_compound?: boolean
   compound_label?: string
   compound_children?: Array<Record<string, unknown>>
@@ -472,6 +521,7 @@ export interface TranscriptWord {
 export interface SubtitleSegment {
   id: string
   asset_id: string
+  speaker_id?: string
   source_start: number
   source_end: number
   timeline_start?: number | null
@@ -498,6 +548,7 @@ export interface SubtitleStyle {
   bg_enabled: boolean
   pos_y: number
   animation?: 'none' | 'karaoke' | 'pop' | 'highlight'
+  highlight_terms?: string[]
   highlight_color?: string
   secondary_enabled?: boolean
   secondary_font_size?: number
@@ -507,7 +558,10 @@ export interface SubtitleStyle {
   italic?: boolean
 }
 
-export interface TimelineSequence {
+export interface TimelineSequence extends Partial<Pick<ProjectState,
+  'aspect_ratio' | 'fps' | 'normalize_loudness' | 'magnet_enabled' | 'track_locks' | 'track_hidden'
+  | 'track_muted' | 'track_solo' | 'track_volumes' | 'track_pans' | 'master_volume'
+  | 'subtitle_style' | 'subtitle_track_styles'>> {
   id: string
   name: string
   clips: TimelineClip[]
@@ -605,11 +659,28 @@ export interface UserPresets {
   overlay_presets?: Array<{ id: string; name: string; overlay: Partial<TextOverlay> }>
 }
 
-export interface CacheStats {
+export type CacheTarget = 'proxies' | 'thumbs' | 'exports'
+export interface CacheScope {
+  targets: CacheTarget[]
+  project_id: string | null
+}
+export interface CleanupPreview {
+  token: string
+  count: number
+  bytes: number
+  protected_count: number
+  projects: { id: string; name: string; count: number; bytes: number; examples: string[] }[]
+}
+export interface ProjectCache {
+  id: string
+  name: string
   proxies_mb: number
   thumbs_mb: number
   audio_mb: number
   exports_mb: number
+}
+export interface CacheStats extends Omit<ProjectCache, 'id' | 'name'> {
+  projects: ProjectCache[]
   models_mb: number
   total_mb: number
   models_dir: string
@@ -894,6 +965,7 @@ export interface SceneSegment {
   analysis_status: AnalysisStatus
   confidence: number
   model_version: string
+  caption_key?: string
   updated_at: string
 }
 
@@ -1040,6 +1112,7 @@ export interface PlannedClipEntry {
   segment_id: string
   asset_id: string
   asset_name: string
+  thumbnail_url?: string | null
   track: string
   source_start_us: number
   source_end_us: number
@@ -1053,6 +1126,7 @@ export interface PlannedClipEntry {
   transition_in: 'none' | 'fade' | 'dissolve' | 'fadeblack'
   transition_duration: number
   subtitle_ids: string[]
+  generated_subtitles?: SubtitleSegment[]
   reason: string
 }
 
@@ -1063,7 +1137,22 @@ export interface EditPlan {
   target_duration_sec: number
   estimated_duration_sec: number
   sequence_name: string
-  project_settings: Record<string, unknown>
+  project_settings: Record<string, unknown> & {
+    story_mode?: boolean
+    story_brief?: string
+    project_revision?: number
+    avoid_sensitive?: boolean
+    duration_mode?: 'content' | 'target'
+    music_id?: string
+    music?: Omit<MusicItem, 'file_path'> & { target_bpm: number; volume: number }
+    official_lut?: string
+    action_lut?: boolean
+    auto_subtitles?: boolean
+    refine_moments?: boolean
+    target_aspect?: 'auto' | '16:9' | '9:16'
+    analysis_count?: number
+    deep_count?: number
+  }
   selected_segments: string[]
   clips: PlannedClipEntry[]
   audio_policy: Record<string, unknown>
@@ -1229,6 +1318,7 @@ export interface AgentIntentResponse {
 }
 
 export interface RunInspectionRequest {
+  deep_segment_ids?: string[]
   asset_ids?: string[] | null
   vlog_mode?: VlogMode
   weights?: ScoreWeights | null
@@ -1276,6 +1366,15 @@ export interface RescoreRequest {
 }
 
 export interface GenerateEditPlanRequest {
+  duration_mode?: 'content' | 'target'
+  music_id?: string
+  action_lut?: boolean
+  auto_subtitles?: boolean
+  story_mode?: boolean
+  story_brief?: string
+  target_aspect?: 'auto' | '16:9' | '9:16'
+  avoid_sensitive?: boolean
+  refine_moments?: boolean
   vlog_mode?: VlogMode
   target_duration_sec?: number
   include_maybe?: boolean

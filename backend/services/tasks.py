@@ -28,7 +28,7 @@ class TaskInfo:
     updated_at: float = field(default_factory=time.time)
 
 
-GPU_KINDS = {"separate", "transcribe", "matting", "vision", "translate", "ai_model"}
+GPU_KINDS = {"separate", "transcribe", "matting", "vision", "translate", "ai_model", "visual_restore"}
 FFMPEG_KINDS = {"proxy", "export_mp4", "export_jianying", "stabilize", "reverse", "privacy_blur"}
 MAX_RETAINED_TASKS = 120
 
@@ -99,6 +99,15 @@ class TaskManager:
             items = [x for x in items if x.project_id == project_id]
         items.sort(key=lambda x: x.created_at, reverse=True)
         return [asdict(x) for x in items[:50]]
+
+    def list_active(self, project_id: Optional[str] = None) -> List[Dict[str, str]]:
+        """Snapshot all unfinished jobs before shutdown, without history limits or payloads."""
+        with self._lock:
+            return [
+                dict(id=t.id, title=t.title, kind=t.kind, status=t.status, project_id=t.project_id)
+                for t in self._tasks.values()
+                if t.status in ("queued", "running") and (not project_id or t.project_id == project_id)
+            ]
 
     def _prune_old_tasks_locked(self) -> None:
         if len(self._tasks) <= MAX_RETAINED_TASKS:

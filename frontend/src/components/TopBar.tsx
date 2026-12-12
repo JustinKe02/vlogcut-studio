@@ -1,34 +1,19 @@
-import React, { useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
-  Activity,
-  AlertCircle,
-  Check,
-  Clapperboard,
-  Cpu,
-  Download,
-  Film,
-  FolderOpen,
-  HardDrive,
-  Keyboard,
-  Loader2,
-  Monitor,
-  Sliders,
-  Smartphone,
-  Sparkles,
-  Square,
-  XCircle,
+  Activity, AlertCircle, Check, Clapperboard, Download, Film, FolderOpen, HardDrive,
+  Keyboard, Loader2, Monitor, Sliders, Smartphone, ScanLine, Square, XCircle, ChevronDown,
 } from 'lucide-react'
 import { api } from '../api/client'
-import { useEditorStore } from '../store/editorStore'
+import { saveCurrentProject, useEditorStore } from '../store/editorStore'
 import { useInspectionStore } from '../store/inspectionStore'
 import type { AspectRatio } from '../types'
-import { isTauriDesktop } from '../utils/nativeBridge'
 
 export const TopBar: React.FC = () => {
   const project = useEditorStore((s) => s.project)
   const systemInfo = useEditorStore((s) => s.systemInfo)
   const tasks = useEditorStore((s) => s.tasks)
   const saveStatus = useEditorStore((s) => s.saveStatus)
+  const saveError = useEditorStore((s) => s.saveError)
   const audioMixerOpen = useEditorStore((s) => s.audioMixerOpen)
   const setProjectName = useEditorStore((s) => s.setProjectName)
   const setAspectRatio = useEditorStore((s) => s.setAspectRatio)
@@ -47,156 +32,89 @@ export const TopBar: React.FC = () => {
   const runningTasks = tasks.filter((t) => t.status === 'running' || t.status === 'queued')
   const latestTask = runningTasks[0] || tasks[0]
 
-  const ratios: Array<{ id: AspectRatio; label: string; shortLabel: string; icon: React.ReactNode }> = [
-    { id: '16:9', label: '16:9 横屏', shortLabel: '16:9', icon: <Monitor className="w-3.5 h-3.5 shrink-0" /> },
-    { id: '9:16', label: '9:16 竖屏', shortLabel: '9:16', icon: <Smartphone className="w-3.5 h-3.5 shrink-0" /> },
-    { id: '4:3', label: '4:3', shortLabel: '4:3', icon: <Square className="w-3.5 h-3.5 shrink-0" /> },
+  const ratios: Array<{ id: AspectRatio; label: string; icon: React.ReactNode }> = [
+    { id: '16:9', label: '16:9 横屏', icon: <Monitor className="w-3.5 h-3.5 shrink-0" /> },
+    { id: '9:16', label: '9:16 竖屏', icon: <Smartphone className="w-3.5 h-3.5 shrink-0" /> },
+    { id: '4:3', label: '4:3', icon: <Square className="w-3.5 h-3.5 shrink-0" /> },
   ]
 
+  const panelRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!showTasks) return
+    const dismiss = (e: PointerEvent) => {
+      if (!panelRef.current?.contains(e.target as Node)) setShowTasks(false)
+    }
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { e.stopImmediatePropagation(); setShowTasks(false) }
+    }
+    document.addEventListener('pointerdown', dismiss)
+    document.addEventListener('keydown', escape, true)
+    return () => {
+      document.removeEventListener('pointerdown', dismiss)
+      document.removeEventListener('keydown', escape, true)
+    }
+  }, [showTasks])
+  const saveText = {saved:'已保存', dirty:'待保存', saving:'保存中', error:'保存失败，重试'}[saveStatus]
+  const gpuInfo = systemInfo ? [systemInfo.gpu_name, systemInfo.nvenc_h264 ? 'NVENC 可用' : 'CPU 编码'].join(' · ') : ''
+
   return (
-    <header className="h-11 bg-[#121316] border-b border-[#262930] px-2.5 flex items-center justify-between gap-2 select-none shrink-0 z-30 overflow-visible">
-      {/* Left: Brand + Project Switcher + Editable Title */}
-      <div className="flex items-center gap-2 min-w-0 shrink">
-        <div className="flex items-center gap-1.5 pr-2 border-r border-[#2A2D34] shrink-0">
-          <div className="w-6 h-6 rounded-md bg-gradient-to-br from-[#00D4DA] to-[#0284C7] flex items-center justify-center shadow-sm shadow-cyan-500/20 shrink-0">
-            <Clapperboard className="w-3.5 h-3.5 text-[#090B0E] stroke-[2.5]" />
-          </div>
-          <span className="font-semibold text-[13px] tracking-tight text-white whitespace-nowrap">VlogCut</span>
-          <span className="hidden 2xl:inline text-[10px] px-1.5 py-0.5 rounded bg-[#1E2025] text-[#00D4DA] border border-[#00D4DA]/25 font-medium whitespace-nowrap">
-            {isTauriDesktop() ? 'Rust 桌面版' : '初剪工作台'}
-          </span>
+    <header className="vc-header">
+      <div className="vc-project">
+        <div className="vc-brand">
+          <svg width="32" height="30" viewBox="0 0 36 32" fill="none" aria-hidden="true">
+            <path d="M1 4h8.8l8.1 15L26 4h9L21.4 28h-7.1z" fill="#5ce5cb"/>
+            <path d="M17.9 19l4.7 6.9-1.2 2.1h-7.1l-1.1-2z" fill="#2cbca9"/>
+            <path d="M14 3.6l8 4.6-8 4.6z" fill="#ebfffa"/>
+          </svg>
+          <span>VlogCut <b>Studio</b></span>
         </div>
-
-        <button
-          onClick={() => setProjectModalOpen(true)}
-          className="flex items-center gap-1 px-2 py-1 rounded hover:bg-[#22252C] text-zinc-300 hover:text-white transition text-xs whitespace-nowrap shrink-0"
-          title="切换、复制或新建工程草稿"
-        >
-          <FolderOpen className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-          <span>草稿箱</span>
+        <span className="vc-vline"/>
+        <button className="vc-btn draft-button" onClick={()=>setProjectModalOpen(true)} title="草稿箱 · 切换、复制或新建工程" aria-label="草稿箱">
+          <FolderOpen size={16}/><span>草稿箱</span>
         </button>
-
-        {project && (
-          <input
-            value={project.name}
-            onChange={(e) => setProjectName(e.target.value)}
-            className="bg-transparent hover:bg-[#1E2025] focus:bg-[#1E2025] border border-transparent focus:border-[#00D4DA]/50 rounded px-2 py-0.5 text-xs text-zinc-100 font-medium outline-none w-28 xl:w-36 2xl:w-44 truncate transition shrink"
-            placeholder="工程名称"
-          />
-        )}
-
-        {/* Workspace Mode Segmented Switcher */}
-        <div className="flex items-center bg-[#1A1C21] p-0.5 rounded-lg border border-[#2A2D34] shrink-0">
-          <button
-            onClick={() => setWorkspaceMode('inspect')}
-            className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap transition ${
-              workspaceMode === 'inspect'
-                ? 'bg-[#00D4DA]/20 text-[#00D4DA] shadow-sm'
-                : 'text-zinc-400 hover:text-zinc-200'
-            }`}
-            title="AI 素材初检、镜头理解、精彩评分与精选素材包"
-          >
-            <Sparkles className="w-3.5 h-3.5 shrink-0" />
-            <span>素材初检</span>
+        {project && <>
+          <input aria-label="工程名称" className="vc-project-name" value={project.name} title="点击重命名工程"
+            onChange={e=>setProjectName(e.target.value)} placeholder="工程名称"
+            onKeyDown={e=>{ if (e.key==='Enter' && !e.nativeEvent.isComposing) e.currentTarget.blur() }} />
+          <button className="vc-saved" data-state={saveStatus} aria-live="polite"
+            title={saveStatus === 'error' ? saveError || '点击重试' : '保存工程 (Ctrl+S)'}
+            onClick={() => void saveCurrentProject()} disabled={saveStatus === 'saving'}>
+            {saveStatus==='error' ? <AlertCircle size={14}/> : saveStatus==='saving' ? <Loader2 size={14} className="animate-spin"/> :
+              saveStatus==='saved' ? <Check size={14}/> : <i/>}
+            <span>{saveText}</span>
           </button>
-          <button
-            onClick={() => setWorkspaceMode('edit')}
-            className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap transition ${
-              workspaceMode === 'edit'
-                ? 'bg-[#2A2E38] text-white shadow-sm'
-                : 'text-zinc-400 hover:text-zinc-200'
-            }`}
-            title="多轨道时间轴剪辑、调色与成片导出"
-          >
-            <Film className="w-3.5 h-3.5 shrink-0" />
-            <span>时间轴剪辑</span>
-          </button>
-        </div>
-
-        <div className="hidden xl:flex items-center gap-1 text-[11px] text-zinc-500 whitespace-nowrap shrink-0">
-          {saveStatus === 'saving' && (
-            <>
-              <Loader2 className="w-3 h-3 animate-spin text-[#00D4DA] shrink-0" />
-              <span>保存中</span>
-            </>
-          )}
-          {saveStatus === 'saved' && (
-            <>
-              <Check className="w-3 h-3 text-emerald-400 shrink-0" />
-              <span>已保存</span>
-            </>
-          )}
-          {saveStatus === 'error' && (
-            <>
-              <AlertCircle className="w-3 h-3 text-red-400 shrink-0" />
-              <span className="text-red-400">保存异常</span>
-            </>
-          )}
-        </div>
+        </>}
       </div>
-
-      {/* Center: Aspect Ratio Switcher */}
-      {project && (
-        <div className="flex items-center bg-[#1A1C21] p-0.5 rounded-lg border border-[#2A2D34] shrink-0">
-          {ratios.map((r) => {
-            const active = project.aspect_ratio === r.id
-            return (
-              <button
-                key={r.id}
-                onClick={() => setAspectRatio(r.id)}
-                className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap transition ${
-                  active
-                    ? 'bg-[#2A2E38] text-[#00D4DA] shadow-sm'
-                    : 'text-zinc-400 hover:text-zinc-200'
-                }`}
-                title={r.label}
-              >
-                {r.icon}
-                <span className="hidden 2xl:inline">{r.label}</span>
-                <span className="2xl:hidden">{r.shortLabel}</span>
-              </button>
-            )
-          })}
-        </div>
-      )}
-
-      {/* Right: GPU Indicator + Task Progress + Audio Mixer + Model Hub + Primary Export */}
-      <div className="flex items-center gap-1.5 relative shrink-0">
-        {systemInfo && (
-          <div
-            className="hidden 2xl:flex items-center gap-1.5 px-2 py-1 rounded bg-[#1A1C21] border border-[#262930] text-[11px] text-zinc-400 whitespace-nowrap shrink-0"
-            title={`GPU: ${systemInfo.gpu_name} | NVENC: ${systemInfo.nvenc_h264 ? '已启用' : 'CPU模式'}`}
-          >
-            <Cpu className={`w-3.5 h-3.5 shrink-0 ${systemInfo.cuda_available ? 'text-emerald-400' : 'text-amber-400'}`} />
-            <span className="max-w-[130px] truncate">{systemInfo.gpu_name}</span>
-          </div>
-        )}
-
-        <button
-          onClick={() => setShowTasks((v) => !v)}
-          className={`flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] whitespace-nowrap shrink-0 transition ${
-            runningTasks.length > 0
-              ? 'bg-[#00D4DA]/10 border-[#00D4DA]/40 text-[#00D4DA]'
-              : 'bg-[#1A1C21] border-[#2A2D34] text-zinc-300 hover:bg-[#22252C]'
-          }`}
-          title={runningTasks.length > 0 ? `${latestTask.title} ${Math.round(latestTask.progress)}%` : `后台任务 (${tasks.length})`}
-        >
-          {runningTasks.length > 0 ? (
-            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-          ) : (
-            <Activity className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-          )}
-          <span className="max-w-[130px] truncate">
-            {runningTasks.length > 0
-              ? `${latestTask.title} ${Math.round(latestTask.progress)}%`
-              : `任务 (${tasks.length})`}
-          </span>
+      <nav aria-label="工作区" className="vc-mode">
+        <button onClick={()=>setWorkspaceMode('inspect')} aria-pressed={workspaceMode==='inspect'} title="本地分析、挑选与整理素材">
+          <ScanLine size={16}/>素材初检
         </button>
-
+        <button onClick={()=>setWorkspaceMode('edit')} aria-pressed={workspaceMode==='edit'} title="剪辑、调色与混音">
+          <Film size={16}/>时间轴剪辑
+        </button>
+      </nav>
+      <div className="vc-header-actions">
+        {project && <label className="vc-ratio" title="切换当前画幅">
+          {ratios.find(r=>r.id===project.aspect_ratio)?.icon}
+          <span>{project.aspect_ratio}</span><ChevronDown size={13}/>
+          <select aria-label="画幅比例" value={project.aspect_ratio} onChange={e => {
+            setAspectRatio(e.target.value as AspectRatio)
+            e.currentTarget.blur()
+          }}>
+            {ratios.map(r=><option value={r.id} key={r.id}>{r.label}</option>)}
+          </select>
+        </label>}
+        <span className="vc-vline"/>
+        <div className="relative" ref={panelRef}>
+          <button className="vc-btn" onClick={()=>setShowTasks(!showTasks)} aria-expanded={showTasks} aria-label="后台任务"
+            title={runningTasks.length ? latestTask.title+' '+Math.round(latestTask.progress)+'%' : '后台任务 ('+tasks.length+')'}>
+            {runningTasks.length>0 ? <><Loader2 size={16} className="animate-spin"/><span>{Math.round(latestTask.progress)}%</span></> :
+             <Activity size={17}/>}
+          </button>
         {showTasks && (
-          <div className="absolute right-0 top-10 w-80 bg-[#1A1C21] border border-[#2E323C] rounded-lg shadow-2xl p-2.5 z-50">
+          <div className="vc-tasks absolute right-0 top-10 w-80 bg-[#1A1C21] border border-[#2E323C] rounded-lg shadow-2xl p-2.5 z-50">
             <div className="flex items-center justify-between mb-2 pb-1.5 border-b border-[#2A2D34]">
-              <span className="text-xs font-semibold text-zinc-200">后台 AI 与渲染任务</span>
+              <span className="text-xs font-semibold text-zinc-200">后台任务</span>
               <button
                 onClick={() => setShowTasks(false)}
                 className="text-[11px] text-zinc-400 hover:text-white"
@@ -276,51 +194,18 @@ export const TopBar: React.FC = () => {
           </div>
         )}
 
-        <button
-          onClick={() => setAudioMixerOpen(!audioMixerOpen)}
-          className={`px-2 py-1 rounded-md border text-[11px] flex items-center gap-1 whitespace-nowrap shrink-0 transition ${
-            audioMixerOpen
-              ? 'bg-[#00D4DA]/15 border-[#00D4DA] text-[#00D4DA]'
-              : 'bg-[#1A1C21] border-[#2A2D34] text-zinc-300 hover:text-[#00D4DA] hover:bg-[#22252C]'
-          }`}
-          title="打开 / 关闭多轨调音台（各轨独立音量、声像、总输出母线）"
-        >
-          <Sliders className="w-3.5 h-3.5 shrink-0" />
-          <span className="hidden xl:inline">调音台</span>
-        </button>
-
-        <button
-          onClick={() => setCacheModalOpen(true)}
-          className="px-2 py-1 rounded-md bg-[#1A1C21] border border-[#2A2D34] text-zinc-300 hover:text-[#00D4DA] hover:bg-[#22252C] text-[11px] flex items-center gap-1 whitespace-nowrap shrink-0 transition"
-          title="查看离线 AI 模型中心、GPU 显存与缓存管理"
-        >
-          <HardDrive className="w-3.5 h-3.5 shrink-0" />
-          <span className="hidden xl:inline">模型/缓存</span>
-        </button>
-
-        <button
-          onClick={() => setShortcutsModalOpen(true)}
-          className="p-1.5 rounded-md bg-[#1A1C21] border border-[#2A2D34] text-zinc-300 hover:text-[#00D4DA] hover:bg-[#22252C] shrink-0 transition"
-          title="快捷键大全 (?)"
-        >
-          <Keyboard className="w-3.5 h-3.5" />
-        </button>
-
-        <button
-          onClick={() => openExportModal('jianying')}
-          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-gradient-to-r from-violet-500/25 to-cyan-500/25 hover:from-violet-500/35 hover:to-cyan-500/35 border border-cyan-400/50 text-cyan-200 font-semibold text-xs whitespace-nowrap shrink-0 shadow-sm transition"
-          title="将初剪工程（含图片裁剪、多轨视频、人声分离、原生字幕）一键导入剪映专业版精剪"
-        >
-          <Clapperboard className="w-3.5 h-3.5 text-[#00D4DA] shrink-0" />
-          <span>导入剪映</span>
-        </button>
-
-        <button
-          onClick={() => openExportModal('mp4')}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#00D4DA] hover:bg-[#22E5EA] text-[#090B0E] font-semibold text-xs whitespace-nowrap shrink-0 shadow-sm shadow-cyan-500/20 transition"
-        >
-          <Download className="w-3.5 h-3.5 stroke-[2.4] shrink-0" />
-          <span>导出成片</span>
+        </div>
+        <button className="vc-btn" aria-label="调音台" aria-pressed={audioMixerOpen} title="多轨调音台"
+          onClick={() => setAudioMixerOpen(!audioMixerOpen)}><Sliders size={16}/></button>
+        <button className="vc-btn" aria-label="模型与缓存" title={'模型与缓存 · '+gpuInfo}
+          onClick={()=>setCacheModalOpen(true)}><HardDrive size={17}/></button>
+        <button className="vc-btn" aria-label="快捷键" title="键盘快捷键 (?)"
+          onClick={()=>setShortcutsModalOpen(true)}><Keyboard size={18}/></button>
+        <span className="vc-vline"/>
+        <button className="vc-btn vc-send" onClick={()=>openExportModal('jianying')} aria-label="导入剪映"
+          title="导出到剪映草稿"><Clapperboard size={16}/><span>导入剪映</span></button>
+        <button className="vc-primary vc-export" onClick={()=>openExportModal('mp4')} title="导出成片 (Ctrl+E)">
+          <Download size={16}/>导出成片
         </button>
       </div>
     </header>

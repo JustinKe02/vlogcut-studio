@@ -1,4 +1,7 @@
+from copy import deepcopy
 import json
+import os
+import re
 import shutil
 import threading
 import time
@@ -8,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from config import PROJECTS_DIR
-from models import ProjectState, SubtitleSegment, TimelineClip
+from models import BgmClip, MediaAsset, ProjectState, SubtitleSegment, TimelineClip, VoiceoverClip
 
 _project_lock = threading.RLock()
 _last_snapshot_ts: Dict[str, float] = {}
@@ -63,19 +66,25 @@ def clip_has_speed_curve(clip: TimelineClip) -> bool:
     )
 
 
+def speed_curve_segments(clip: TimelineClip) -> List[Tuple[float, float, float]]:
+    """Match the editor's 24 source-time bins for preview, duration and rendering."""
+    if not clip_has_speed_curve(clip):
+        return []
+    start = clip.source_start
+    step = (clip.source_end - start) / 24
+    return [
+        (start + i * step, start + (i + 1) * step, evaluate_speed_curve_at(clip.speed_curve, (i + .5) / 24))
+        for i in range(24)
+    ]
+
+
 def _raw_clip_effective_duration(clip: TimelineClip) -> float:
     src_dur = max(0.0, clip.source_end - clip.source_start)
     if src_dur <= 0.0:
         return 0.0
     if not clip_has_speed_curve(clip):
         return src_dur / max(clip.speed, 0.05)
-    bins = 24
-    du = 1.0 / bins
-    total = 0.0
-    for i in range(bins):
-        u_mid = (i + 0.5) * du
-        spd = evaluate_speed_curve_at(clip.speed_curve, u_mid)
-        total += (src_dur * du) / max(0.1, spd)
+    total = sum((end - start) / speed for start, end, speed in speed_curve_segments(clip))
     return max(0.05, total)
 
 
@@ -85,7 +94,8 @@ def expand_compound_clip(clip: TimelineClip) -> List[TimelineClip]:
         return [clip]
     children: List[TimelineClip] = []
     cursor = float(clip.timeline_start or 0.0)
-    for idx, raw in enumerate(clip.compound_children):
+    prev_dur = 0.0
+    for raw in clip.compound_children:
         if not isinstance(raw, dict):
             continue
         try:
@@ -93,14 +103,18 @@ def expand_compound_clip(clip: TimelineClip) -> List[TimelineClip]:
         except Exception:
             continue
         child.track = clip.track
-        if clip.disabled:
-            child.disabled = True
-        child.timeline_start = round(cursor, 4)
-        # Inherit parent transition on first child only
-        if idx == 0 and clip.transition_in and clip.transition_in.type != "none":
+        if child.disabled:
+            continue
+        child.disabled = clip.disabled
+        duration = clip_effective_duration(child)
+        if not children:
             child.transition_in = clip.transition_in.model_copy()
-        if not child.disabled:
-            cursor += _raw_clip_effective_duration(child)
+        else:
+            cursor -= compute_transition_overlap(child.transition_in.type, child.transition_in.duration,
+                                                 prev_dur, duration, cursor)
+        child.timeline_start = round(cursor, 4)
+        cursor += duration
+        prev_dur = duration
         children.append(child)
     return children if children else [clip]
 
@@ -116,7 +130,8 @@ def clip_effective_duration(clip: TimelineClip) -> float:
     if getattr(clip, "is_compound", False) and getattr(clip, "compound_children", None):
         children = expand_compound_clip(clip)
         if children and not (len(children) == 1 and children[0] is clip):
-            return max(0.05, sum(_raw_clip_effective_duration(ch) for ch in children if not ch.disabled))
+            last = children[-1]
+            return max(0.1, last.timeline_start - clip.timeline_start + clip_effective_duration(last))
     return _raw_clip_effective_duration(clip)
 
 
@@ -127,28 +142,18 @@ def source_offset_to_timeline_offset(clip: TimelineClip, src_offset: float) -> f
     off = max(0.0, min(src_dur, src_offset))
     if not clip_has_speed_curve(clip):
         return off / max(clip.speed, 0.05)
-    target_u = off / src_dur
-    bins = 24
-    du = 1.0 / bins
-    acc = 0.0
-    for i in range(bins):
-        u0 = i * du
-        if target_u <= u0:
-            break
-        frac = min(1.0, (target_u - u0) / du)
-        u_mid = u0 + 0.5 * du * frac
-        spd = evaluate_speed_curve_at(clip.speed_curve, u_mid)
-        acc += (src_dur * du * frac) / max(0.1, spd)
-    return acc
+    stop = clip.source_start + off
+    return sum((min(end, stop) - start) / speed
+               for start, end, speed in speed_curve_segments(clip) if start < stop)
 
 
 def compute_transition_overlap(
     tr_type: str, tr_dur: float, prev_dur: float, cur_dur: float, acc_dur: float
 ) -> float:
     """Single source of truth for V1 xfade overlap across storage, FFmpeg export, and frontend."""
-    if not tr_type or tr_type == "none" or prev_dur <= 0.15 or cur_dur <= 0.15:
+    if not tr_type or tr_type == "none" or prev_dur <= 0 or cur_dur <= 0:
         return 0.0
-    return max(0.0, min(float(tr_dur or 0.0), prev_dur * 0.45, cur_dur * 0.45, acc_dur * 0.45))
+    return round(min(max(0.1, tr_dur or 0.5), min(prev_dur, cur_dur) * 0.45), 4)
 
 
 def recompute_v1_timeline(clips: List[TimelineClip], magnet_enabled: bool = True) -> List[TimelineClip]:
@@ -156,41 +161,45 @@ def recompute_v1_timeline(clips: List[TimelineClip], magnet_enabled: bool = True
     Keep V1 clips tightly packed (accounting for xfade transition overlaps so subtitles/overlays/audio stay 100% synced!)
     when magnet_enabled=True, or preserve intentional gaps when magnet_enabled=False.
     """
-    if magnet_enabled:
-        cursor = 0.0
-        prev_dur = 0.0
-        has_prev = False
-        for c in clips:
-            if c.track != "V1":
-                continue
-            if c.disabled:
-                c.timeline_start = round(cursor, 4)
-                continue
-            cur_dur = clip_effective_duration(c)
-            tr_type = c.transition_in.type if c.transition_in else "none"
-            tr_dur = c.transition_in.duration if c.transition_in else 0.0
-            ov = compute_transition_overlap(tr_type, tr_dur, prev_dur, cur_dur, cursor) if has_prev else 0.0
-            start = max(0.0, cursor - ov)
-            c.timeline_start = round(start, 4)
-            cursor = start + cur_dur
-            prev_dur = cur_dur
-            has_prev = True
-        return clips
-
-    # Non-magnetic V1: preserve user-placed gaps, prevent overlaps among active V1 clips
     v1_clips = [c for c in clips if c.track == "V1"]
-    v1_clips.sort(key=lambda c: c.timeline_start)
-    cursor = 0.0
+    if not magnet_enabled:
+        v1_clips.sort(key=lambda c: c.timeline_start)
+    cursor = prev_dur = 0.0
     for c in v1_clips:
-        start = max(0.0, float(c.timeline_start or 0.0))
-        if not c.disabled:
-            if start < cursor:
-                start = cursor
+        start = cursor if magnet_enabled else max(0.0, c.timeline_start)
+        if c.disabled:
             c.timeline_start = round(start, 4)
-            cursor = start + clip_effective_duration(c)
-        else:
-            c.timeline_start = round(start, 4)
+            continue
+        duration = clip_effective_duration(c)
+        # Mirror recomputeV1: close collisions, allow transitions only at a seam,
+        # and leave intentional non-magnetic gaps in place across save/reload.
+        if start <= cursor + 0.002:
+            tr = c.transition_in
+            overlap = compute_transition_overlap(tr.type, tr.duration, prev_dur, duration, cursor)
+            start = max(0.0, cursor - overlap) if overlap else max(start, cursor)
+        c.timeline_start = round(start, 4)
+        cursor = start + duration
+        prev_dur = duration
     return clips
+
+
+def audio_source_end(item: BgmClip | VoiceoverClip) -> float:
+    """Older audio clips store a zero out point to mean the end of the file."""
+    return item.source_end if item.source_end > item.source_start else item.duration
+
+
+def non_video_duration(p: ProjectState, *, audio_only: bool = False, subtitles: bool = True) -> float:
+    ends = [0.0]
+    for item in (*p.bgm_clips, *p.voiceover_clips):
+        if not item.disabled:
+            ends.append(item.timeline_start + max(0, audio_source_end(item) - item.source_start) / item.speed)
+    if not audio_only:
+        for item in (*p.text_overlays, *p.sticker_clips, *p.effect_clips):
+            if not getattr(item, "disabled", False):
+                ends.append(item.timeline_start + item.duration)
+        if subtitles:
+            ends.extend(s.timeline_end or 0 for s in p.subtitles if not s.deleted and not s.is_silence and s.text.strip())
+    return max(ends)
 
 
 def map_subtitles_to_timeline(project: ProjectState) -> List[Dict]:
@@ -215,7 +224,7 @@ def map_subtitles_to_timeline(project: ProjectState) -> List[Dict]:
         if (sub.timeline_start is not None and sub.timeline_end is not None) or not (sub.asset_id or "").strip():
             tl_s = max(0.0, float(sub.timeline_start if sub.timeline_start is not None else sub.source_start))
             tl_e = float(sub.timeline_end if sub.timeline_end is not None else sub.source_end)
-            if tl_e - tl_s < 0.08:
+            if tl_e - tl_s < 0.06:
                 continue
             mapped.append(
                 {
@@ -239,7 +248,7 @@ def map_subtitles_to_timeline(project: ProjectState) -> List[Dict]:
                 continue
             ov_start = max(sub.source_start, clip.source_start)
             ov_end = min(sub.source_end, clip.source_end)
-            if ov_end - ov_start < 0.08:
+            if ov_end - ov_start < 0.06:
                 continue
             tl_start = clip.timeline_start + source_offset_to_timeline_offset(clip, ov_start - clip.source_start)
             tl_end = clip.timeline_start + source_offset_to_timeline_offset(clip, ov_end - clip.source_start)
@@ -277,18 +286,46 @@ def map_subtitles_to_timeline(project: ProjectState) -> List[Dict]:
     return mapped
 
 
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with tmp.open("xb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        for attempt in range(5):
+            try:
+                tmp.replace(path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.04 * (attempt + 1))
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
-    tmp = path.with_suffix(".tmp")
-    text = json.dumps(payload, ensure_ascii=False, indent=2)
-    tmp.write_text(text, encoding="utf-8")
-    for attempt in range(5):
-        try:
-            tmp.replace(path)
-            return
-        except PermissionError:
-            if attempt == 4:
-                raise
-            time.sleep(0.04 * (attempt + 1))
+    _atomic_write_bytes(path, json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+def _parse_project(data: bytes, project_id: str) -> ProjectState:
+    project = ProjectState.model_validate_json(data)
+    if project.id != project_id:
+        raise ValueError("工程文件与当前工程不匹配")
+    return project
+
+
+def _read_project(project_id: str) -> ProjectState:
+    try:
+        return _parse_project(project_json_path(project_id).read_bytes(), project_id)
+    except (FileNotFoundError, ValueError):
+        # A valid JSON object with missing fields can also be a damaged draft.
+        backup = project_backup_path(project_id)
+        if not backup.is_file():
+            raise
+        return _parse_project(backup.read_bytes(), project_id)
 
 
 def create_project(name: str = "未命名 Vlog 草稿", aspect_ratio: str = "16:9") -> ProjectState:
@@ -311,18 +348,12 @@ def create_project(name: str = "未命名 Vlog 草稿", aspect_ratio: str = "16:
 
 def load_project(project_id: str) -> ProjectState:
     with _project_lock:
-        path = project_json_path(project_id)
-        bpath = project_backup_path(project_id)
-        if not path.exists() and not bpath.exists():
-            raise FileNotFoundError(f"工程不存在: {project_id}")
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            if bpath.exists():
-                data = json.loads(bpath.read_text(encoding="utf-8"))
-            else:
-                raise
-        proj = ProjectState.model_validate(data)
+        proj = _read_project(project_id)
+        # Migrate old drafts in memory before the user changes the active layout.
+        for seq in proj.sequences:
+            for key, value in seq:
+                if value is None:
+                    setattr(seq, key, deepcopy(getattr(proj, key)))
         for asset in proj.assets:
             asset.source_missing = not Path(asset.source_path).exists()
             if (
@@ -374,11 +405,22 @@ def restore_project_backup(project_id: str, filename: Optional[str] = None) -> P
             target = project_backup_path(project_id)
         if not target.exists():
             raise FileNotFoundError("当前工程尚无可用的自动备份快照")
-        data = json.loads(target.read_text(encoding="utf-8"))
-        proj = ProjectState.model_validate(data)
-        shutil.copy2(target, project_json_path(project_id))
-        recompute_v1_timeline(proj.clips, getattr(proj, "magnet_enabled", True))
-        return proj
+        snapshot = target.read_bytes()
+        proj = _parse_project(snapshot, project_id)
+        # Restoring an old snapshot is a new edit. Never reuse its revision number.
+        try:
+            proj.revision = max(proj.revision, _read_project(project_id).revision)
+        except (FileNotFoundError, ValueError):
+            # Explicit recovery from an archive also works if both live copies are damaged.
+            pass
+        try:
+            return save_project(proj)
+        except OSError:
+            # A locked main file can fail after save_project rotated the rolling backup.
+            # Keep the requested snapshot available for retry.
+            if target == project_backup_path(project_id) and target.read_bytes() != snapshot:
+                _atomic_write_bytes(target, snapshot)
+            raise
 
 
 def save_project(project: ProjectState) -> ProjectState:
@@ -386,23 +428,31 @@ def save_project(project: ProjectState) -> ProjectState:
         pdir = project_dir(project.id)
         pdir.mkdir(parents=True, exist_ok=True)
         recompute_v1_timeline(project.clips, getattr(project, "magnet_enabled", True))
-        project.updated_at = now_iso()
-        project.revision = int(getattr(project, "revision", 0) or 0) + 1
+        if project.sequences:
+            active_index = next((i for i, s in enumerate(project.sequences) if s.id == project.active_sequence_id), 0)
+            snapshot = project.snapshot_sequence()
+            project.sequences = [s for s in project.sequences if s.id != snapshot.id]
+            # Preserve the visible tab order, including when the active tab is first.
+            project.sequences.insert(active_index, snapshot)
+        updated_at = now_iso()
+        next_revision = project.revision + 1
         main_path = project_json_path(project.id)
-        # Preserve previous valid draft as immediate rolling backup + multi-generation archive
-        if main_path.exists() and main_path.stat().st_size > 20:
-            try:
-                shutil.copy2(main_path, project_backup_path(project.id))
-            except Exception:
-                pass
+        # Never replace a working fallback with a corrupt or foreign main file.
+        try:
+            previous = main_path.read_bytes()
+            _parse_project(previous, project.id)
+        except (FileNotFoundError, ValueError):
+            previous = None
+        if previous is not None:
+            _atomic_write_bytes(project_backup_path(project.id), previous)
             now_t = time.time()
             last_t = _last_snapshot_ts.get(project.id, 0.0)
             if now_t - last_t >= SNAPSHOT_MIN_INTERVAL_SEC:
                 try:
                     bdir = project_backups_dir(project.id)
                     bdir.mkdir(parents=True, exist_ok=True)
-                    snap_name = f"snap_{datetime.now().strftime('%Y%m%d_%H%M%S')}_r{project.revision}.json"
-                    shutil.copy2(main_path, bdir / snap_name)
+                    snap_name = f"snap_{datetime.now().strftime('%Y%m%d_%H%M%S')}_r{next_revision}.json"
+                    _atomic_write_bytes(bdir / snap_name, previous)
                     _last_snapshot_ts[project.id] = now_t
                     snaps = sorted(bdir.glob("snap_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
                     for old in snaps[MAX_BACKUP_SNAPSHOTS:]:
@@ -412,7 +462,12 @@ def save_project(project: ProjectState) -> ProjectState:
                             pass
                 except Exception:
                     pass
-        _atomic_write_json(main_path, project.model_dump())
+        payload = project.model_dump()
+        payload.update(revision=next_revision, updated_at=updated_at)
+        _atomic_write_json(main_path, payload)
+        # Only acknowledge the new revision after the filesystem accepted the replace.
+        project.revision = next_revision
+        project.updated_at = updated_at
         return project
 
 
@@ -425,11 +480,80 @@ def mutate_project(project_id: str, mutator: Callable[[ProjectState], Any]) -> T
         return saved, result
 
 
-def duplicate_project(project_id: str, new_name: Optional[str] = None) -> ProjectState:
+def mutate_sequence(project_id: str, sequence_id: str, mutator: Callable[[ProjectState], Any]) -> Tuple[ProjectState, Any]:
+    """Apply a delayed job to the submitted timeline without activating it."""
+    def edit(current: ProjectState):
+        target = current.for_sequence(sequence_id)
+        result = mutator(target)
+        if target is not current:
+            # Project assets are shared. Only replace the matching sequence.
+            current.assets = target.assets
+            snapshot = target.snapshot_sequence()
+            current.sequences = [snapshot if s.id == sequence_id else s for s in current.sequences]
+        return result
+
+    return mutate_project(project_id, edit)
+
+
+def _audio_target(project: ProjectState, original: MediaAsset) -> MediaAsset:
+    target = next((a for a in project.assets if a.id == original.id), None)
+    if target is None or target.source_path != original.source_path:
+        raise ValueError("处理期间原素材已移除或重新链接，请重新选择素材")
+    return target
+
+
+def commit_transcription(original: ProjectState, asset: MediaAsset, subtitles: List[SubtitleSegment]) -> ProjectState:
+    """Commit only this take's subtitles on the timeline that submitted the job."""
+    def apply(current: ProjectState):
+        target = _audio_target(current, asset)
+        if ([s for s in current.subtitles if s.asset_id == asset.id] !=
+                [s for s in original.subtitles if s.asset_id == asset.id]):
+            raise ValueError("识别期间该素材的字幕已更改，已保留手动编辑，请重新识别")
+        current.subtitles = [s for s in current.subtitles if s.asset_id != asset.id] + subtitles
+        target.transcription_status = "done"
+
+    saved, _ = mutate_sequence(original.id, original.active_sequence_id, apply)
+    return saved
+
+
+def commit_separation(project_id: str, asset: MediaAsset, vocals: Path, background: Path, model: str) -> None:
+    def apply(current: ProjectState):
+        target = _audio_target(current, asset)
+        target.vocals_wav_path = str(vocals)
+        target.background_wav_path = str(background)
+        target.vocals_url = f"/api/projects/{project_id}/files/audio/{vocals.name}"
+        target.background_url = f"/api/projects/{project_id}/files/audio/{background.name}"
+        target.separation_status = "done"
+        target.separation_model = model
+
+    mutate_project(project_id, apply)
+
+
+def save_editor_project(project: ProjectState, expected_revision: Optional[int] = None):
+    """An autosave must never silently discard work committed by a background job."""
+    with _project_lock:
+        # Legacy unload clients omit the query parameter but serialize their base revision.
+        if expected_revision is None and "revision" in project.model_fields_set:
+            expected_revision = project.revision
+        current = load_project(project.id)
+        if current.revision != expected_revision:
+            return {"conflict": current}
+        project.revision = current.revision
+        return save_project(project)
+
+
+def duplicate_project(project_id: str, new_name: Optional[str] = None, *,
+                      recovery: Optional[ProjectState] = None) -> ProjectState:
     """Clone an existing project (JSON + project-local files) into a fresh project ID."""
     with _project_lock:
-        src = load_project(project_id)
+        if recovery is not None and (
+            recovery.id != project_id or not re.fullmatch(r"proj_[A-Za-z0-9_-]+", project_id)
+        ):
+            raise ValueError("恢复草稿的工程编号不匹配")
+        src = recovery if recovery is not None else load_project(project_id)
         src_dir = project_dir(project_id)
+        if recovery is not None and src_dir.resolve() != PROJECTS_DIR.resolve() / project_id:
+            raise ValueError("工程目录指向其他位置，无法安全复制")
         # Checkpoint SQLite WAL if an inspection database exists before copying
         src_db = src_dir / "inspection.db"
         if src_db.exists():
@@ -445,11 +569,22 @@ def duplicate_project(project_id: str, new_name: Optional[str] = None) -> Projec
                 pass
         new_pid = f"proj_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         dst_dir = project_dir(new_pid)
-        shutil.copytree(
-            src_dir,
-            dst_dir,
-            ignore=shutil.ignore_patterns("exports", "backups", "*.tmp", "*-wal", "*-shm"),
-        )
+        skip_generated = shutil.ignore_patterns("exports", "backups", "*.tmp", "*-wal", "*-shm")
+
+        def ignore_source_state(directory, names):
+            ignored = skip_generated(directory, names)
+            if Path(directory) == src_dir:
+                # The copy gets a new ID and a fresh revision history.
+                ignored.update({"project.json", "project.backup.json"})
+            return ignored
+
+        source_missing = recovery is not None and not src_dir.exists()
+        if source_missing:
+            # Only an explicit recovery may create a new folder for an orphaned
+            # snapshot. The missing original ID must never be recreated.
+            dst_dir.mkdir(parents=True, exist_ok=False)
+        else:
+            shutil.copytree(src_dir, dst_dir, ignore=ignore_source_state)
         dst_db = dst_dir / "inspection.db"
         if dst_db.exists():
             try:
@@ -511,8 +646,8 @@ def duplicate_project(project_id: str, new_name: Optional[str] = None) -> Projec
                     _conn.close()
             except Exception:
                 pass
-        (dst_dir / "exports").mkdir(parents=True, exist_ok=True)
-        (dst_dir / "backups").mkdir(parents=True, exist_ok=True)
+        for sub in ("media", "proxies", "audio", "exports", "thumbs", "backups"):
+            (dst_dir / sub).mkdir(parents=True, exist_ok=True)
 
         raw = json.dumps(src.model_dump(), ensure_ascii=False)
         # Rebind project-scoped URLs and internal paths
@@ -525,6 +660,20 @@ def duplicate_project(project_id: str, new_name: Optional[str] = None) -> Projec
         cloned.created_at = now_iso()
         cloned.updated_at = now_iso()
         cloned.revision = 0
+        if recovery is not None:
+            for asset in cloned.assets:
+                asset.source_missing = not Path(asset.source_path).is_file()
+                if source_missing:
+                    asset.proxy_url = asset.thumbnail_url = asset.filmstrip_url = asset.waveform_url = None
+                    asset.vocals_url = asset.background_url = asset.audio_url = None
+                    asset.vocals_wav_path = asset.background_wav_path = asset.audio_wav_path = None
+                    asset.separation_model = None
+                if source_missing or asset.proxy_status == "running":
+                    asset.proxy_status = "pending"
+                if source_missing or asset.separation_status == "running":
+                    asset.separation_status = "idle"
+                if asset.transcription_status == "running":
+                    asset.transcription_status = "idle"
         return save_project(cloned)
 
 
@@ -535,16 +684,12 @@ def list_projects() -> List[Dict]:
         for pdir in PROJECTS_DIR.iterdir():
             if not pdir.is_dir() or pdir.name.startswith("_"):
                 continue
-            jpath = pdir / "project.json"
-            if not jpath.exists():
-                continue
             try:
-                data = json.loads(jpath.read_text(encoding="utf-8"))
-                proj = ProjectState.model_validate(data)
+                proj = _read_project(pdir.name)
                 recompute_v1_timeline(proj.clips, getattr(proj, "magnet_enabled", True))
-                total_dur = 0.0
+                total_dur = non_video_duration(proj)
                 for c in proj.clips:
-                    if c.track == "V1" and not c.disabled:
+                    if not c.disabled:
                         end = c.timeline_start + clip_effective_duration(c)
                         if end > total_dur:
                             total_dur = end

@@ -45,6 +45,7 @@ from media.probe import probe_asset_extended
 from media.scene_detect import (
     detect_scenes_for_asset,
     merge_two_segments,
+    preserve_reviewed_boundaries,
     split_segment_at,
 )
 from media.segment_store import SegmentStore
@@ -58,6 +59,9 @@ from vision.embedding_index import (
     search_segments_hybrid,
 )
 from vision.scene_tagger import analyze_and_tag_segments
+from vision.deep_caption import caption_key, describe_segments, selected_paths
+
+TAGGING_REVISION = 2
 
 router = APIRouter(prefix="/api/projects/{project_id}/inspection", tags=["inspection"])
 
@@ -220,8 +224,17 @@ def run_project_inspection_pipeline(
     if cancel_check and cancel_check():
         raise TaskCancelledError("任务已取消")
 
+    from media.inspection_identity import changed_source, refresh_source, stale_assets
+    from services.storage import mutate_project
+
     project = load_project(project_id)
     store = SegmentStore(project_id)
+    if req.deep_segment_ids is not None:
+        requested = set(req.deep_segment_ids)
+        stale = stale_assets(project) if requested else set()
+        if stale and any(s.segment_id in requested for s in store.list_segments(asset_id=list(stale))):
+            raise ValueError("源素材已更换或不可读，请先重新初检后再深度看片。")
+        return describe_segments(store, req.deep_segment_ids, progress_cb, cancel_check)
 
     id_filter = set(req.asset_ids) if req.asset_ids else None
     target_assets: List[MediaAsset] = [
@@ -246,6 +259,9 @@ def run_project_inspection_pipeline(
         m.asset_id: m for m in store.list_asset_metas()
     }
     target_segment_ids: set[str] = set()
+    saved_captions: Dict[str, tuple[str, str]] = {}
+    changed_metas: Dict[str, MediaAssetInspectionMeta] = {}
+    obsolete_ids: set[str] = set()
 
     # ---------------- Stage 1-3: Probe, Scene Detect, Adaptive Keyframes (0..40%) ---------------- #
     for idx, asset in enumerate(target_assets):
@@ -260,56 +276,62 @@ def run_project_inspection_pipeline(
             )
 
         meta = metas_by_asset.get(asset.id)
-        if meta is None or req.force_reanalyze or meta.source_path != asset.source_path:
+        changed = meta is not None and changed_source(asset, meta.source_path, meta.file_hash)
+        if changed:
+            # In-place replacement can bypass the relink endpoint. Do not
+            # feed the old project's proxy or cached WAV into the new scan.
+            if not Path(asset.source_path).is_file():
+                raise ValueError(f"素材丢失，请先重连：{asset.name}")
+            if (Path(meta.source_path) == Path(asset.source_path)
+                    or asset.proxy_url or asset.audio_wav_path or asset.thumbnail_url):
+                def _refresh(current: ProjectState) -> MediaAsset:
+                    live = next((a for a in current.assets if a.id == asset.id), None)
+                    if not live or live.source_path != asset.source_path:
+                        raise ValueError("素材已再次更换，请重新初检。")
+                    refresh_source(project_id, live)
+                    return live
+
+                _, asset = mutate_project(project_id, _refresh)
+                assets_by_id[asset.id] = asset
+            meta = probe_asset_extended(project_id, asset)
+            if not meta.file_hash or meta.metadata_json.get("probe_error"):
+                raise ValueError(f"无法分析替换素材：{asset.name}")
+            # Publish the replacement fingerprint only after all stages succeed.
+            changed_metas[asset.id] = meta
+        elif meta is None or req.force_reanalyze or meta.source_path != asset.source_path:
             meta = probe_asset_extended(project_id, asset)
             store.upsert_asset_meta(meta)
-            metas_by_asset[asset.id] = meta
 
         existing_segs = store.list_segments(asset_id=asset.id, sort_by="source_start_us")
-        need_scene_detect = (not existing_segs) or (req.run_scene_detect and req.force_reanalyze)
+        if changed:
+            obsolete_ids.update(s.segment_id for s in existing_segs)
+        else:
+            saved_captions.update({s.segment_id: (s.caption_key, s.summary) for s in existing_segs if s.caption_key})
+        need_scene_detect = changed or (not existing_segs) or (req.run_scene_detect and req.force_reanalyze)
 
         if need_scene_detect:
-            if req.run_scene_detect or not existing_segs:
-                asset_segs = detect_scenes_for_asset(
-                    project_id=project_id,
-                    asset=asset,
-                    meta=meta,
-                    cancel_check=cancel_check,
-                )
-                # Preserve human review decisions, trims, selection order, and stable IDs across re-analysis
-                if existing_segs and asset_segs:
-                    used_old: set[str] = set()
-                    for nseg in asset_segs:
-                        best_old: Optional[SceneSegment] = None
-                        best_iou = 0.0
-                        ns, ne = int(nseg.source_start_us), int(nseg.source_end_us)
-                        for oseg in existing_segs:
-                            if oseg.segment_id in used_old:
-                                continue
-                            os_, oe = int(oseg.source_start_us), int(oseg.source_end_us)
-                            inter = max(0, min(ne, oe) - max(ns, os_))
-                            union = max(1, max(ne, oe) - min(ns, os_))
-                            iou = inter / float(union)
-                            if iou > best_iou:
-                                best_iou = iou
-                                best_old = oseg
-                        if best_old is not None and best_iou >= 0.65:
-                            used_old.add(best_old.segment_id)
-                            nseg.segment_id = best_old.segment_id
-                            nseg.review_status = best_old.review_status
-                            nseg.is_favorite = best_old.is_favorite
-                            nseg.selection_order = best_old.selection_order
-                            if best_old.trim_start_us is not None and best_old.trim_end_us is not None:
-                                ts_us = max(ns, min(ne, int(best_old.trim_start_us)))
-                                te_us = max(ts_us, min(ne, int(best_old.trim_end_us)))
-                                if te_us > ts_us:
-                                    nseg.trim_start_us = ts_us
-                                    nseg.trim_end_us = te_us
-                                    nseg.trim_start = round(ts_us / 1_000_000.0, 4)
-                                    nseg.trim_end = round(te_us / 1_000_000.0, 4)
+            asset_segs = detect_scenes_for_asset(
+                project_id=project_id,
+                asset=asset,
+                meta=meta,
+                cancel_check=cancel_check,
+            )
+            asset_segs = preserve_reviewed_boundaries(asset_segs, existing_segs)
+            if changed:
+                retained = {s.segment_id: s for s in asset_segs}
+                if not retained or any(
+                    s.segment_id not in retained or (
+                        s.trim_start_us is not None and retained[s.segment_id].trim_start_us != s.trim_start_us
+                    ) or (
+                        s.trim_end_us is not None and retained[s.segment_id].trim_end_us != s.trim_end_us
+                    )
+                    for s in existing_segs
+                    if s.review_status != "UNREVIEWED" or s.is_favorite or s.selection_order is not None
+                    or s.trim_start_us is not None or s.trim_end_us is not None
+                ):
+                    raise ValueError(f"替换素材无法保留原审核范围，请单独导入：{asset.name}")
             else:
-                asset_segs = existing_segs
-            store.replace_segments_for_asset(asset.id, asset_segs)
+                store.replace_segments_for_asset(asset.id, asset_segs)
         else:
             asset_segs = existing_segs
 
@@ -317,18 +339,26 @@ def run_project_inspection_pipeline(
         segs_needing_kf = [
             s
             for s in asset_segs
-            if req.force_reanalyze
+            if changed or req.force_reanalyze
             or not s.keyframe_paths
             or not any(Path(p).exists() for p in s.keyframe_paths)
             or not store.list_frames(s.segment_id)
         ]
         if segs_needing_kf:
+            if changed:
+                # Reused segment IDs also reuse JPEG paths. After the first
+                # write, a cancellation must invalidate *both* source versions.
+                store.upsert_asset_meta(meta.model_copy(update={"file_hash": ""}))
             kf_map = extract_adaptive_keyframes(
                 project_id=project_id,
                 asset=asset,
                 segments=segs_needing_kf,
                 cancel_check=cancel_check,
             )
+            if changed:
+                if not all(kf_map.get(s.segment_id) for s in asset_segs):
+                    raise ValueError(f"替换素材无法读取关键帧：{asset.name}")
+                store.replace_segments_for_asset(asset.id, asset_segs)
             for seg in segs_needing_kf:
                 store.replace_frames_for_segment(seg.segment_id, kf_map.get(seg.segment_id, []))
             store.upsert_segments(segs_needing_kf)
@@ -383,6 +413,7 @@ def run_project_inspection_pipeline(
             for s in target_segments
             if req.force_reanalyze
             or s.analysis_status != "done"
+            or s.tagging_revision != TAGGING_REVISION
             or s.segment_id not in existing_embeddings
         ]
         if v_targets:
@@ -398,19 +429,30 @@ def run_project_inspection_pipeline(
                 cancel_check=cancel_check,
             )
             for seg in v_targets:
+                seg.tagging_revision = TAGGING_REVISION
+                seg.caption_key = ""
+                if seg.segment_id in saved_captions and seg.analysis_status == "done":
+                    key, previous_summary = saved_captions[seg.segment_id]
+                    if key == caption_key(seg, selected_paths(seg.keyframe_paths)):
+                        seg.caption_key, seg.summary = key, previous_summary
                 seg_frames = all_frames_by_seg.get(seg.segment_id, [])
                 if seg_frames:
                     store.replace_frames_for_segment(seg.segment_id, seg_frames)
             store.upsert_segments(v_targets)
 
             valid_ids = {s.segment_id for s in all_segments}
+            # A failed re-analysis must not return a previous shot's embedding.
+            untouched = valid_ids.difference(s.segment_id for s in v_targets)
             merged_embeddings: Dict[str, np.ndarray] = {
-                sid: vec for sid, vec in existing_embeddings.items() if sid in valid_ids
+                sid: vec for sid, vec in existing_embeddings.items() if sid in untouched
             }
             merged_embeddings.update(new_embeddings)
             save_segment_embeddings(project_id, merged_embeddings, all_segments)
             existing_embeddings = merged_embeddings
     else:
+        if obsolete_ids.intersection(existing_embeddings):
+            existing_embeddings = {sid: vec for sid, vec in existing_embeddings.items() if sid not in obsolete_ids}
+            save_segment_embeddings(project_id, existing_embeddings, all_segments)
         # Mark unanalyzed target segments as done if quality ran and vision was intentionally skipped
         marked: List[SceneSegment] = []
         for seg in target_segments:
@@ -426,6 +468,16 @@ def run_project_inspection_pipeline(
         raise TaskCancelledError("任务已取消")
 
     dup_groups: List[DuplicateGroup] = store.list_duplicate_groups()
+    if obsolete_ids and not req.run_duplicate_detect:
+        removed = {g.duplicate_group_id for g in dup_groups if obsolete_ids.intersection(g.segment_ids)}
+        if removed:
+            dup_groups = [g for g in dup_groups if g.duplicate_group_id not in removed]
+            store.replace_duplicate_groups(dup_groups)
+            affected = [s for s in all_segments if s.duplicate_group_id in removed]
+            for seg in affected:
+                seg.duplicate_group_id = None
+                seg.is_duplicate_recommended = False
+            store.upsert_segments(affected)
     if req.run_duplicate_detect:
         if progress_cb:
             progress_cb(86.0, "正在检测跨素材重复/连拍相似镜头...")
@@ -457,6 +509,8 @@ def run_project_inspection_pipeline(
         )
         store.upsert_segments(all_segments)
 
+    for meta in changed_metas.values():
+        store.upsert_asset_meta(meta)
     store.set_meta("vlog_mode", req.vlog_mode)
     store.set_meta("weights", resolved_weights.model_dump())
     store.set_meta("last_run_at", now_iso())
@@ -511,7 +565,7 @@ def api_run_inspection(
     return task_manager.submit(
         kind="inspection",
         project_id=project_id,
-        title=f"AI 素材初检: {project.name}",
+        title=f"{'深度看片' if effective_req.deep_segment_ids is not None else 'AI 素材初检'} · {project.name}",
         fn=_job,
     )
 

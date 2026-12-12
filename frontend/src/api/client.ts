@@ -6,7 +6,9 @@ import type {
   AgentNaturalIntentRequest,
   AspectRatio,
   BatchReviewRequest,
+  CacheScope,
   CacheStats,
+  CleanupPreview,
   ChaptersResult,
   ColorSettings,
   DeviceType,
@@ -68,6 +70,18 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  suggestSpeakerGroups: (id: string, ids: string[], count: number) =>
+    req<{ groups: string[][]; skipped: number }>(`/api/projects/${id}/subtitles/speaker-groups?count=${count}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ids),
+    }),
+  compareVoice: (id: string, body: { asset_id: string; start: number; duration: number; audio: import('../types').AudioClipSettings }) =>
+    req<{ before: string; after: string; target: number }>(`/api/projects/${id}/sound/compare`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    }),
+  syncCameras: (id: string, master_id: string, secondary_id: string) =>
+    req<import('../utils/cameraCuts').CameraAlignment>(`/api/projects/${id}/sound/sync`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ master_id, secondary_id }),
+    }),
   getSystemInfo: () => req<SystemInfo>('/api/system/info'),
   listFonts: () => req<{ fonts: LocalFontInfo[] }>('/api/system/fonts'),
   getVramStatus: () => req<VramStatus>('/api/system/vram'),
@@ -99,11 +113,15 @@ export const api = {
       body: JSON.stringify({ filename: filename || null }),
     }),
   getProject: (id: string) => req<ProjectState>(`/api/projects/${id}`),
-  saveProject: (project: ProjectState) =>
-    req<ProjectState>(`/api/projects/${project.id}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(project),
+  recoverCopy: (project: ProjectState) =>
+    req<ProjectState>(`/api/projects/${project.id}/recover-copy`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(project),
+      signal: AbortSignal.timeout(180000),
+    }),
+  saveEdits: (project: ProjectState, revision: number) =>
+    req<ProjectState | { conflict: ProjectState }>(`/api/projects/${project.id}?expected_revision=${revision}`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(project),
+      signal: AbortSignal.timeout(30000),
     }),
   deleteProject: (id: string) =>
     req<{ ok: boolean }>(`/api/projects/${id}`, { method: 'DELETE' }),
@@ -382,6 +400,22 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(opts),
     }),
+  objectRemovalClip: (
+    projectId: string,
+    opts: {
+      clip_id: string
+      x: number
+      y: number
+      w: number
+      h: number
+      mode?: 'delogo' | 'tracked_patch'
+    },
+  ) =>
+    req<TaskInfo>(`/api/projects/${projectId}/media/object-removal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(opts),
+    }),
   getPresets: () => req<UserPresets>('/api/presets'),
   updateGlossary: (terms: string[], replacements: Array<{ wrong: string; right: string }>) =>
     req<UserPresets>('/api/presets/glossary', {
@@ -411,8 +445,8 @@ export const api = {
     req<UserPresets>(`/api/presets/${kind}/${presetId}`, { method: 'DELETE' }),
   restoreProjectBackup: (projectId: string) =>
     req<{ project: ProjectState }>(`/api/projects/${projectId}/restore-backup`, { method: 'POST' }),
-  exportSrtOnly: (projectId: string) =>
-    req<{ srt_path: string; srt_url: string; count: number }>(`/api/projects/${projectId}/export/srt`, {
+  exportSrtOnly: (projectId: string, language: 'display' | 'primary' | 'secondary' | 'both' = 'display', includeHidden = false) =>
+    req<{ srt_path: string; srt_url: string; count: number; missing_translations: number }>(`/api/projects/${projectId}/export/srt?language=${language}&include_hidden=${includeHidden}`, {
       method: 'POST',
     }),
   autoReframeClip: (projectId: string, clipId: string, smoothness = 0.72) =>
@@ -452,17 +486,27 @@ export const api = {
       body: JSON.stringify({ max_shots: maxShots, clip_len_sec: clipLenSec }),
     }),
   getCacheStats: () => req<CacheStats>('/api/system/cache'),
-  cleanCache: (targets: Array<'proxies' | 'thumbs' | 'exports'>) =>
-    req<{ freed_mb: number; cache: CacheStats }>('/api/system/cache/clean', {
+  previewCleanup: (scope: CacheScope) =>
+    req<CleanupPreview>('/api/system/cache/preview', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(scope),
+    }),
+  cleanCache: (scope: CacheScope, token: string) =>
+    req<{ freed_mb: number; removed_count: number; failed_count: number; affected_projects: number; cache: CacheStats }>('/api/system/cache/clean', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ targets }),
+      body: JSON.stringify({ ...scope, token }),
     }),
   cancelTask: (taskId: string) =>
     req<TaskInfo>(`/api/tasks/${taskId}/cancel`, { method: 'POST' }),
 
   // Built-in Offline SFX, Beat Detection & Sticker Upload
   listSfx: () => req<{ items: SfxItem[] }>('/api/sfx'),
+  listMusic: () => req<import('../types').MusicItem[]>('/api/music'),
+  importMusic: (file: File) => {
+    const body = new FormData()
+    body.append('file', file)
+    return req<import('../types').MusicItem>('/api/music', { method: 'POST', body })
+  },
   addSfx: (projectId: string, sfxId: string, timelineStart = 0, trackIndex = 1) =>
     req<{ project: ProjectState }>(`/api/projects/${projectId}/sfx/add`, {
       method: 'POST',
@@ -489,6 +533,11 @@ export const api = {
     )
   },
 
+  preflight: (project: ProjectState, options: Record<string, unknown>) =>
+    req<{ duration: number; aspect: string; tracks: string[]; free_gb: number | null; estimated_bytes: number; temp_bytes: number; warnings: string[]; errors: string[] }>(
+      `/api/projects/${project.id}/export/preflight`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ project, options }),
+      }),
   // Export
   exportMp4: (
     projectId: string,
@@ -541,6 +590,12 @@ export const api = {
       body: JSON.stringify({ sequence_ids: sequenceIds, export_opts: exportOpts }),
     }),
 
+  checkJianying: (project: ProjectState, log_mode: 'raw_log' | 'lut_baked', include_subtitles: boolean) =>
+    req<{ clip_count: number; audio_count: number; subtitle_count: number; warnings: string[]; errors: string[] }>(
+      `/api/projects/${project.id}/export/jianying/preflight`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project, options: { log_mode, include_subtitles } }),
+      }),
   exportJianying: (
     projectId: string,
     opts: {
@@ -551,8 +606,9 @@ export const api = {
       export_srt_copy: boolean
       register_in_jianying?: boolean
     },
+    revision?: number,
   ) =>
-    req<TaskInfo>(`/api/projects/${projectId}/export/jianying`, {
+    req<TaskInfo>(`/api/projects/${projectId}/export/jianying${revision == null ? '' : '?expected_revision=' + revision}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(opts),
@@ -610,6 +666,10 @@ export const api = {
 
   listTasks: (projectId?: string) =>
     req<TaskInfo[]>(projectId ? `/api/tasks?project_id=${projectId}` : '/api/tasks'),
+  activeTasks: () =>
+    req<Pick<TaskInfo, 'id' | 'title' | 'kind' | 'status' | 'project_id'>[]>('/api/tasks?active_only=true', {
+      signal: AbortSignal.timeout(5000),
+    }),
 
   // =========================================================================
   // AI Media Inspection, Highlight Scoring, Duplicate Detection, Selection

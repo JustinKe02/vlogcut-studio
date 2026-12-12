@@ -8,6 +8,7 @@ import type {
   GenerateEditPlanRequest,
   InspectionSummary,
   ProjectCommandLogEntry,
+  ProjectCommandRequest,
   ReviewStatus,
   SceneSegment,
   ScoreWeights,
@@ -17,7 +18,8 @@ import type {
   TalkCutCandidate,
   VlogMode,
 } from '../types'
-import { useEditorStore } from './editorStore'
+import { confirmedRevision, ensureTimelineSaved, useEditorStore } from './editorStore'
+import { arrangePlan, inspectionActive, planningBasis, requestMatchesPlan } from '../utils/roughCutPlan'
 
 export type WorkspaceMode = 'inspect' | 'edit'
 export type InspectTab = 'browser' | 'highlights' | 'selection'
@@ -147,9 +149,7 @@ function syncProjectRevision(projectId: string, newRevision?: number | null) {
 function getExpectedRevision(projectId: string, override?: number | null): number | undefined {
   if (typeof override === 'number') return override
   const cur = useEditorStore.getState().project
-  if (cur && cur.id === projectId && typeof cur.revision === 'number') {
-    return cur.revision
-  }
+  if (cur && cur.id === projectId) return confirmedRevision(cur)
   return undefined
 }
 
@@ -177,6 +177,10 @@ interface InspectionStore {
   weights: ScoreWeights
 
   editPlan: EditPlan | null
+  planRequest: GenerateEditPlanRequest | null
+  planBasis: string | null
+  planOrder: number[]
+  applyingPlan: boolean
   commandLogs: ProjectCommandLogEntry[]
   agentIntentResult: AgentIntentResponse | null
 
@@ -205,7 +209,7 @@ interface InspectionStore {
 
   // Data & API actions
   loadInspectionData: (projectId: string, opts?: { silent?: boolean }) => Promise<void>
-  startInspection: (projectId: string, force?: boolean) => Promise<void>
+  startInspection: (projectId: string, force?: boolean, deepSegmentIds?: string[]) => Promise<void>
   applyFilter: (patch: Partial<InspectionFilters>) => void
   selectSegment: (projectId: string, segmentId: string | null) => Promise<void>
   runSearch: (projectId: string, query: string) => Promise<void>
@@ -260,6 +264,65 @@ interface InspectionStore {
 
 let _lastInspectionLoadAt = 0
 let _lastInspectionLoadPid: string | null = null
+let planningRun = 0
+let agentRun = 0
+function planWriteBlocked(state: InspectionStore) {
+  if (!state.applyingPlan && !state.planningLoading) return false
+  useEditorStore.getState().showToast('粗剪处理中，请稍后再调整镜头', 'info')
+  return true
+}
+const emptyPlan = {
+  editPlan: null, planRequest: null, planBasis: null, planOrder: [] as number[],
+  planningLoading: false, applyingPlan: false,
+}
+
+// Both entry points write the precise reviewed snapshot. Generating a fresh plan
+// here can change source ranges even when the instruction is identical.
+async function commitPlan(
+  projectId: string,
+  plan: EditPlan,
+  revision: number,
+  switchToEdit: boolean,
+  proposal?: { intent: AgentIntentResponse; command: ProjectCommandRequest },
+) {
+  const { setState, getState } = useInspectionStore
+  const { showToast, reloadCurrentProject } = useEditorStore.getState()
+  const run = ++planningRun
+  const active = () => run === planningRun && useEditorStore.getState().project?.id === projectId
+  setState({ applyingPlan: true })
+  try {
+    const res = await api.executeProjectCommand(projectId, {
+      ...proposal?.command,
+      projectId,
+      expectedRevision: revision,
+      type: 'APPLY_EDIT_PLAN',
+      dry_run: false,
+      payload: { plan_id: plan.plan_id, edit_plan: plan, create_new_sequence: true },
+      source: proposal ? 'agent_drawer' : 'ui',
+    })
+    if (!active()) return false
+    if (!res.ok || res.dry_run || res.projectId !== projectId) throw new Error('本地引擎未确认写入新序列')
+    setState({ ...emptyPlan, applyingPlan: true })
+    if (proposal && getState().agentIntentResult === proposal.intent) {
+      setState({ agentIntentResult: {
+        ...proposal.intent, executed: true, requires_confirmation: false, project_revision: res.newRevision,
+        command_results: [res], execution_results: [res], summary: res.impactSummary,
+      } })
+    }
+    await reloadCurrentProject(true)
+    if (!active()) return false
+    await getState().loadInspectionData(projectId, { silent: true })
+    if (!active()) return false
+    showToast(res.impactSummary || '已应用粗剪方案到新时间轴，可撤销', 'success')
+    if (switchToEdit) setState({ workspaceMode: 'edit' })
+    return true
+  } catch (e) {
+    if (active()) showToast('应用粗剪方案失败，' + String(e), 'error')
+    return false
+  } finally {
+    if (run === planningRun) setState({ applyingPlan: false })
+  }
+}
 
 export const useInspectionStore = create<InspectionStore>((set, get) => ({
   workspaceMode: 'edit',
@@ -288,14 +351,13 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
   vlogMode: 'mixed',
   weights: { ...DEFAULT_SCORE_WEIGHTS },
 
-  editPlan: null,
+  ...emptyPlan,
   commandLogs: [],
   agentIntentResult: null,
 
   isRunning: false,
   loading: false,
   detailLoading: false,
-  planningLoading: false,
   agentLoading: false,
   error: null,
   showAgentDrawer: false,
@@ -338,10 +400,19 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
 
   setSelectedBatchIds: (ids) => set({ selectedBatchIds: ids }),
   clearBatchSelect: () => set({ selectedBatchIds: [] }),
-  clearEditPlan: () => set({ editPlan: null }),
-  clearAgentIntent: () => set({ agentIntentResult: null }),
+  clearEditPlan: () => {
+    if (get().applyingPlan) return
+    planningRun++
+    set(emptyPlan)
+  },
+  clearAgentIntent: () => {
+    agentRun++
+    set({ agentIntentResult: null, agentLoading: false })
+  },
 
-  resetForProject: (projectId) =>
+  resetForProject: (projectId) => {
+    planningRun++
+    agentRun++
     set({
       loadedProjectId: projectId,
       summary: null,
@@ -356,14 +427,19 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
       searchQuery: '',
       searchHits: [],
       searchActive: false,
-      editPlan: null,
+      ...emptyPlan,
+      isRunning: false,
+      loading: false,
       commandLogs: [],
+      agentLoading: false,
       agentIntentResult: null,
       error: null,
-    }),
+    })
+  },
 
   loadInspectionData: async (projectId, opts) => {
     if (!projectId) return
+    if (useEditorStore.getState().project?.id !== projectId) return
     const nowMs = Date.now()
     if (opts?.silent && _lastInspectionLoadPid === projectId && nowMs - _lastInspectionLoadAt < 350) {
       return
@@ -382,6 +458,7 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
         api.getSelectionSummary(projectId, true, 'custom'),
         api.listCommandLogs(projectId, 30),
       ])
+      if (useEditorStore.getState().project?.id !== projectId) return
 
       const summary = sumRes.status === 'fulfilled' ? sumRes.value : get().summary
       const allSegments = segRes.status === 'fulfilled' ? segRes.value.segments : get().allSegments
@@ -430,18 +507,21 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
         }
       }
     } catch (e) {
+      if (useEditorStore.getState().project?.id !== projectId) return
       set({ loading: false, error: String(e) })
     }
   },
 
-  startInspection: async (projectId, force = false) => {
-    if (!projectId) return
+  startInspection: async (projectId, force = false, deepSegmentIds) => {
+    if (planWriteBlocked(get())) return
+    if (!projectId || (deepSegmentIds && !deepSegmentIds.length)) return
     const { showToast, pushTaskUpdate } = useEditorStore.getState()
     set({ isRunning: true, error: null })
     try {
       const res = await api.runInspection(
         projectId,
         {
+          deep_segment_ids: deepSegmentIds,
           vlog_mode: get().vlogMode,
           weights: get().weights,
           run_scene_detect: true,
@@ -459,7 +539,9 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
           await get().loadInspectionData(projectId)
           set({ isRunning: false })
         } else {
-          showToast(force ? '已启动重新 AI 素材初检（后台执行中）' : '已启动 AI 素材初检（后台执行中）', 'info')
+          showToast(deepSegmentIds
+            ? `正在本机分析 ${deepSegmentIds.length} 个镜头的连续画面`
+            : force ? '已启动重新 AI 素材初检（后台执行中）' : '已启动 AI 素材初检（后台执行中）', 'info')
         }
       } else {
         await get().loadInspectionData(projectId)
@@ -543,7 +625,9 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
   },
 
   setSegmentStatus: async (projectId, segmentId, status, expectedRevision) => {
+    if (planWriteBlocked(get())) return
     const { showToast } = useEditorStore.getState()
+    if (useEditorStore.getState().project?.id !== projectId) return
     // Optimistic update for snappy keyboard review
     const prevAll = get().allSegments
     const optimisticAll = prevAll.map((seg) =>
@@ -568,18 +652,22 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
         },
         source: 'ui',
       })
+      if (useEditorStore.getState().project?.id !== projectId) return
       syncProjectRevision(projectId, res.newRevision)
       await get().loadInspectionData(projectId, { silent: true })
       const label =
         status === 'KEEP' ? '保留' : status === 'MAYBE' ? '待定' : status === 'REJECT' ? '排除' : '未审核'
       showToast(`已标记为「${label}」`, 'success')
     } catch (err) {
+      if (useEditorStore.getState().project?.id !== projectId) return
       // Fallback to direct review endpoint if command failed due to endpoint or revision
       try {
         const direct = await api.reviewSegment(projectId, segmentId, { review_status: status })
+        if (useEditorStore.getState().project?.id !== projectId) return
         syncProjectRevision(projectId, direct.revision)
         await get().loadInspectionData(projectId, { silent: true })
       } catch {
+        if (useEditorStore.getState().project?.id !== projectId) return
         set({
           allSegments: prevAll,
           segments: filterAndSortSegments(prevAll, get().filters),
@@ -590,6 +678,7 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
   },
 
   toggleFavorite: async (projectId, segmentId) => {
+    if (planWriteBlocked(get())) return
     const { showToast } = useEditorStore.getState()
     const target = get().allSegments.find((s) => s.segment_id === segmentId)
     if (!target) return
@@ -619,6 +708,7 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
   },
 
   trimSegment: async (projectId, segmentId, trimStart, trimEnd, expectedRevision) => {
+    if (planWriteBlocked(get())) return
     const { showToast } = useEditorStore.getState()
     try {
       const rev = getExpectedRevision(projectId, expectedRevision)
@@ -655,6 +745,7 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
   },
 
   batchSetStatus: async (projectId, segmentIds, status, note = '') => {
+    if (planWriteBlocked(get())) return
     if (!segmentIds.length) return
     const { showToast } = useEditorStore.getState()
     try {
@@ -677,6 +768,7 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
   },
 
   adjustBoundary: async (projectId, segmentId, req) => {
+    if (planWriteBlocked(get())) return
     const { showToast } = useEditorStore.getState()
     try {
       await api.adjustSegmentBoundary(projectId, segmentId, req)
@@ -694,6 +786,7 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
   },
 
   rescore: async (projectId, vlogMode, weights) => {
+    if (planWriteBlocked(get())) return
     const { showToast } = useEditorStore.getState()
     const targetMode = vlogMode ?? get().vlogMode
     const targetWeights = weights ?? get().weights
@@ -716,13 +809,14 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
   refreshSelection: async (projectId, includeMaybe = true, orderMode = 'custom') => {
     try {
       const sel = await api.getSelectionSummary(projectId, includeMaybe, orderMode)
-      set({ selection: sel })
+      if (useEditorStore.getState().project?.id === projectId) set({ selection: sel })
     } catch {
       // ignore
     }
   },
 
   reorderSelection: async (projectId, segmentIds) => {
+    if (planWriteBlocked(get())) return
     const { showToast } = useEditorStore.getState()
     try {
       const res = await api.reorderSelection(projectId, segmentIds)
@@ -742,55 +836,60 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
   },
 
   generateRoughCutPlan: async (projectId, req) => {
-    const { showToast } = useEditorStore.getState()
-    set({ planningLoading: true })
+    const { project, showToast } = useEditorStore.getState()
+    if (!project || project.id !== projectId || get().loadedProjectId !== projectId ||
+        get().planningLoading || get().applyingPlan || get().agentLoading || get().isRunning ||
+        inspectionActive(useEditorStore.getState().tasks, projectId)) return null
+    const run = ++planningRun
+    const active = () => run === planningRun && useEditorStore.getState().project?.id === projectId
+    set({ ...emptyPlan, planningLoading: true, planRequest: { ...req } })
     try {
+      await ensureTimelineSaved(project)
+      if (!active()) return null
+      const saved = useEditorStore.getState().project!
+      const basis = planningBasis(saved, confirmedRevision(saved), get().allSegments)
       const plan = await api.generateEditPlan(projectId, req)
-      set({ editPlan: plan, planningLoading: false })
-      showToast(`已生成粗剪方案：${plan.clips.length} 个镜头，约 ${plan.estimated_duration_sec.toFixed(1)}s`, 'success')
+      if (!active()) return null
+      const current = useEditorStore.getState()
+      if (!current.project || current.saveStatus !== 'saved' || get().isRunning || inspectionActive(current.tasks, projectId) ||
+          planningBasis(current.project, confirmedRevision(current.project), get().allSegments) !== basis) {
+        throw new Error('素材、初检结果或工程已变化，请重新生成')
+      }
+      if (plan.project_id !== projectId || !requestMatchesPlan(req, plan, confirmedRevision(current.project)))
+        throw new Error('返回的方案与当前工程或粗剪设置不符，请刷新工程后重试')
+      set({ editPlan: plan, planBasis: basis, planOrder: plan.clips.map((_, i) => i) })
+      if (plan.clips.length) {
+        showToast('已生成 ' + plan.clips.length + ' 个镜头，约 ' + plan.estimated_duration_sec.toFixed(1) + ' 秒', 'success')
+      }
       return plan
     } catch (e) {
-      set({ planningLoading: false })
-      showToast(`生成粗剪方案失败: ${String(e)}`, 'error')
+      if (active()) showToast('生成粗剪方案失败，' + String(e), 'error')
       return null
+    } finally {
+      if (run === planningRun) set({ planningLoading: false })
     }
   },
 
   applyEditPlan: async (projectId, plan, switchToEdit = true) => {
-    const { showToast, reloadCurrentProject } = useEditorStore.getState()
-    const targetPlan = plan ?? get().editPlan
-    if (!targetPlan) {
-      showToast('请先生成粗剪方案 (EditPlan)', 'error')
+    const { project, saveStatus, showToast } = useEditorStore.getState()
+    const state = get()
+    if (state.applyingPlan || state.planningLoading || state.agentLoading || state.isRunning ||
+        inspectionActive(useEditorStore.getState().tasks, projectId)) return false
+    const draft = state.editPlan && arrangePlan(state.editPlan, state.planOrder)
+    const revision = getExpectedRevision(projectId)
+    if (!project || project.id !== projectId || revision === undefined || state.loadedProjectId !== projectId ||
+        !draft?.clips.length || draft.project_id !== projectId || !state.planRequest ||
+        (plan && JSON.stringify(draft) !== JSON.stringify(plan)) ||
+        !requestMatchesPlan(state.planRequest, draft, revision) || saveStatus !== 'saved' ||
+        state.planBasis !== planningBasis(project, revision, state.allSegments)) {
+      showToast('方案已过期或为空，请重新生成', 'error')
       return false
     }
-    try {
-      const rev = getExpectedRevision(projectId)
-      const res = await api.executeProjectCommand(projectId, {
-        projectId,
-        expectedRevision: rev,
-        type: 'APPLY_EDIT_PLAN',
-        payload: {
-          plan_id: targetPlan.plan_id,
-          edit_plan: targetPlan,
-          plan: targetPlan,
-        },
-        source: 'ui',
-      })
-      syncProjectRevision(projectId, res.newRevision)
-      await reloadCurrentProject()
-      await get().loadInspectionData(projectId, { silent: true })
-      showToast(res.impactSummary || '已应用粗剪方案到新时间轴序列（支持一键撤销）', 'success')
-      if (switchToEdit) {
-        set({ workspaceMode: 'edit' })
-      }
-      return true
-    } catch (e) {
-      showToast(`应用粗剪方案失败: ${String(e)}`, 'error')
-      return false
-    }
+    return commitPlan(projectId, draft, revision, switchToEdit)
   },
 
   undoLastCommand: async (projectId) => {
+    if (planWriteBlocked(get())) return
     const { showToast, reloadCurrentProject } = useEditorStore.getState()
     try {
       const rev = getExpectedRevision(projectId)
@@ -812,9 +911,11 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
 
   submitAgentIntent: async (projectId, instruction) => {
     const trimmed = instruction.trim()
-    if (!trimmed) return
+    if (!trimmed || get().agentLoading || planWriteBlocked(get()) || useEditorStore.getState().project?.id !== projectId) return
     const { showToast } = useEditorStore.getState()
-    set({ agentLoading: true })
+    const run = ++agentRun
+    const active = () => run === agentRun && useEditorStore.getState().project?.id === projectId
+    set({ agentLoading: true, agentIntentResult: null })
     try {
       const rev = getExpectedRevision(projectId)
       const res = await api.parseAgentIntent(projectId, {
@@ -823,20 +924,44 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
         auto_confirm: false,
         expected_revision: rev ?? null,
       })
-      set({ agentIntentResult: res, agentLoading: false })
+      if (active()) set({ agentIntentResult: res })
     } catch (e) {
-      set({ agentLoading: false })
-      showToast(`解析 AI 指令失败: ${String(e)}`, 'error')
+      if (active()) showToast('解析 AI 指令失败，' + String(e), 'error')
+    } finally {
+      if (run === agentRun) set({ agentLoading: false })
     }
   },
 
   confirmAgentIntent: async (projectId) => {
+    if (planWriteBlocked(get())) return
     const intent = get().agentIntentResult
-    if (!intent) return
+    if (!intent || intent.executed || get().agentLoading || useEditorStore.getState().project?.id !== projectId) return
     const { showToast, reloadCurrentProject } = useEditorStore.getState()
+    const run = ++agentRun
+    const active = () => run === agentRun && useEditorStore.getState().project?.id === projectId
     set({ agentLoading: true })
     try {
       const rev = getExpectedRevision(projectId)
+      const cmds = intent.proposed_commands?.length ? intent.proposed_commands
+        : intent.proposed_command ? [intent.proposed_command] : []
+      const command = cmds.find(c => c.type === 'APPLY_EDIT_PLAN')
+      if (command || intent.edit_plan || intent.intent === 'plan_rough_cut') {
+        const plan = (command?.payload?.edit_plan ?? intent.edit_plan) as EditPlan | undefined
+        const expected = command?.expectedRevision ?? intent.project_revision
+        if (!command || cmds.length !== 1 || !plan?.clips?.length || !plan.plan_id ||
+            intent.project_id !== projectId || plan.project_id !== projectId ||
+            (command.projectId && command.projectId !== projectId) ||
+            (intent.edit_plan && JSON.stringify(plan) !== JSON.stringify(intent.edit_plan)) ||
+            expected === undefined || expected !== rev ||
+            (intent.project_revision !== undefined && expected !== intent.project_revision) ||
+            (plan.project_settings?.project_revision !== undefined && plan.project_settings.project_revision !== expected) ||
+            useEditorStore.getState().saveStatus !== 'saved' || get().isRunning ||
+            inspectionActive(useEditorStore.getState().tasks, projectId)) {
+          throw new Error('工程尚未保存或方案已过期，请重新预览')
+        }
+        await commitPlan(projectId, plan, expected, false, { intent, command })
+        return
+      }
       const res = await api.parseAgentIntent(projectId, {
         instruction: intent.instruction,
         vlog_mode: get().vlogMode,
@@ -844,6 +969,7 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
         expected_revision: rev ?? null,
       })
 
+      if (!active()) return
       const cmdResults = res.command_results ?? (res.command_result ? [res.command_result] : [])
       const lastCmd = cmdResults[cmdResults.length - 1]
       if (lastCmd) {
@@ -851,12 +977,7 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
       }
 
       // If backend returned proposed commands without executing on auto_confirm, execute explicitly
-      if (!res.executed && (intent.proposed_commands?.length || intent.proposed_command)) {
-        const cmds = intent.proposed_commands?.length
-          ? intent.proposed_commands
-          : intent.proposed_command
-            ? [intent.proposed_command]
-            : []
+      if (!res.executed && cmds.length) {
         const executedResults = []
         let curRev = getExpectedRevision(projectId)
         for (const cmd of cmds) {
@@ -866,6 +987,7 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
             expectedRevision: curRev,
             source: 'agent_drawer',
           })
+          if (!active()) return
           curRev = r.newRevision
           syncProjectRevision(projectId, r.newRevision)
           executedResults.push(r)
@@ -877,10 +999,9 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
             requires_confirmation: false,
             command_results: executedResults,
           },
-          agentLoading: false,
         })
       } else {
-        set({ agentIntentResult: res, agentLoading: false })
+        set({ agentIntentResult: res })
       }
 
       const touchedTimeline = cmdResults.some(
@@ -889,15 +1010,18 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
       if (touchedTimeline) {
         await reloadCurrentProject()
       }
+      if (!active()) return
       await get().loadInspectionData(projectId, { silent: true })
-      showToast(res.summary || 'AI 指令已确认执行（支持一键撤销）', 'success')
+      if (active()) showToast(res.summary || 'AI 指令已确认执行（支持一键撤销）', 'success')
     } catch (e) {
-      set({ agentLoading: false })
-      showToast(`执行 AI 指令失败: ${String(e)}`, 'error')
+      if (active()) showToast('执行 AI 指令失败，' + String(e), 'error')
+    } finally {
+      if (run === agentRun) set({ agentLoading: false })
     }
   },
 
   adoptDuplicateRecommendation: async (projectId, group, nonRecommendedStatus = 'MAYBE') => {
+    if (planWriteBlocked(get())) return
     const { showToast } = useEditorStore.getState()
     if (!group.segment_ids.length) return
     const keepId = group.recommended_keep_segment || group.segment_ids[0]
@@ -928,10 +1052,13 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
   },
 
   removeAssetsFromProject: async (projectId, assetIds) => {
+    if (planWriteBlocked(get())) return
     const uniqueIds = Array.from(new Set(assetIds.filter(Boolean)))
     if (!projectId || uniqueIds.length === 0) return
     const ed = useEditorStore.getState()
-    await ed.flushPendingSave()
+    if (!await ed.flushPendingSave() || useEditorStore.getState().project?.id !== projectId ||
+        useEditorStore.getState().saveStatus !== 'saved')
+      return ed.showToast('工程未保存或已切换，未移除素材', 'error')
     let removed = 0
     let latestProject = ed.project
     try {
@@ -940,10 +1067,8 @@ export const useInspectionStore = create<InspectionStore>((set, get) => ({
         latestProject = res.project
         removed += 1
       }
-      if (latestProject) {
+      if (latestProject && ed.setProjectFromServer(latestProject)) {
         useEditorStore.setState((s) => ({
-          project: latestProject,
-          saveStatus: 'saved',
           selectedClipId:
             s.selectedClipId && latestProject!.clips.some((c) => c.id === s.selectedClipId)
               ? s.selectedClipId

@@ -3,9 +3,10 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::{Manager, RunEvent};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::io::AsRawHandle;
@@ -170,10 +171,44 @@ mod win32 {
 
 struct BackendState {
     child: Mutex<Option<Child>>,
+    close_pending: AtomicBool,
     #[cfg(target_os = "windows")]
     _job: Mutex<Option<win32::OwnedHandle>>,
     #[cfg(target_os = "windows")]
     _instance_mutex: Mutex<Option<win32::OwnedHandle>>,
+}
+
+// CloseRequested has to be cancelled synchronously. Keep the backend and the
+// webview alive until the editor has dealt with any outstanding writes.
+#[tauri::command]
+fn request_desktop_close(app: tauri::AppHandle) -> Result<(), String> {
+    app.state::<BackendState>()
+        .close_pending
+        .store(true, Ordering::Release);
+    app.emit_to("main", "vlogcut:close-requested", ())
+        .map_err(|e| e.to_string())
+}
+
+// A click on the X can arrive before the webview registers its listener.
+#[tauri::command]
+fn pending_desktop_close(state: tauri::State<'_, BackendState>) -> bool {
+    state.close_pending.load(Ordering::Acquire)
+}
+
+#[tauri::command]
+fn resolve_desktop_close(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, BackendState>,
+    approved: bool,
+) -> Result<(), String> {
+    if window.label() != "main" || !state.close_pending.swap(false, Ordering::AcqRel) {
+        return Err("没有待确认的关窗请求".into());
+    }
+    if approved {
+        // close() would generate another CloseRequested and start the save again.
+        window.destroy().map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn resolve_studio_root() -> PathBuf {
@@ -500,6 +535,7 @@ pub fn run() {
 
     let backend_state = BackendState {
         child: Mutex::new(child),
+        close_pending: AtomicBool::new(false),
         #[cfg(target_os = "windows")]
         _job: Mutex::new(job_handle),
         #[cfg(target_os = "windows")]
@@ -511,16 +547,34 @@ pub fn run() {
         .manage(backend_state)
         .invoke_handler(tauri::generate_handler![
             reveal_in_explorer,
-            launch_jianying
+            launch_jianying,
+            request_desktop_close,
+            pending_desktop_close,
+            resolve_desktop_close
         ])
         .build(tauri::generate_context!())
         .expect("Failed to build VlogCut Studio Tauri application");
 
-    app.run(|app_handle, event| {
-        if let RunEvent::Exit = event {
+    app.run(|app_handle, event| match event {
+        RunEvent::WindowEvent {
+            label,
+            event: WindowEvent::CloseRequested { api, .. },
+            ..
+        } if label == "main" => {
+            api.prevent_close();
+            let _ = request_desktop_close(app_handle.clone());
+        }
+        // Destroying the last window also sends ExitRequested. At that point
+        // Tauri has removed "main" and the approved exit must proceed.
+        RunEvent::ExitRequested { api, .. } if app_handle.get_webview_window("main").is_some() => {
+            api.prevent_exit();
+            let _ = request_desktop_close(app_handle.clone());
+        }
+        RunEvent::Exit => {
             if let Some(state) = app_handle.try_state::<BackendState>() {
                 kill_backend_child(&state);
             }
         }
+        _ => {}
     });
 }

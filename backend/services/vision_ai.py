@@ -6,17 +6,28 @@
   4. Auto Highlight Shot Picker (sharpness + vibrancy + pleasant motion + speech/highlight score -> candidate reel)
 All models cached strictly in F:\\vlogcut-studio\\models\\ (zero cloud uploads).
 """
+import hashlib
 import json
+import math
 import os
 import subprocess
 import uuid
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from functools import lru_cache
+from itertools import islice
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
+from zipfile import BadZipFile
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from config import FFMPEG_BIN, MODELS_DIR
+from inspection_schemas import SceneSegment
+from media.analysis_source import resolve_analysis_source
+from media.segment_store import SegmentStore
 from models import (
     ClipKeyframe,
     MediaAsset,
@@ -24,6 +35,7 @@ from models import (
     ProjectState,
     TimelineClip,
 )
+from providers.local_provider import ACTION_PROMPTS, SCENE_TYPE_PROMPTS, LocalChineseClipVisionProvider
 from services.matting import _get_matting_engine
 from services.media import check_nvenc_support
 from services.storage import clip_effective_duration, project_dir, source_offset_to_timeline_offset
@@ -271,6 +283,61 @@ def _track_patch_ncc(
     return list(zip(xs, ys))
 
 
+def _track_point_stream(asset, clip, init_x, init_y, progress_cb):
+    """Track original-frame coordinates with bounded memory and retain direction changes."""
+    from services.visual_restore import BoxTracker
+
+    ratio = min(1.0, 640 / max(asset.width, asset.height))
+    w, h = max(40, round(asset.width * ratio)), max(40, round(asset.height * ratio))
+    duration = clip.source_end - clip.source_start
+    fps = max(1.0, min(15.0, asset.fps or 30))
+    x = int(np.clip(round(init_x*w)-18, 0, w-36))
+    y = int(np.clip(round(init_y*h)-18, 0, h-36))
+    tracker = BoxTracker((x, y, 36, 36))
+    points = []
+    cmd = [FFMPEG_BIN, "-nostdin", "-loglevel", "error", "-ss", str(clip.source_start),
+           "-t", str(duration), "-i", asset.source_path, "-an",
+           "-vf", f"fps={fps},scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+    try:
+        while True:
+            raw = proc.stdout.read(w*h*3)
+            if not raw:
+                break
+            xx, yy, _, _ = tracker.step(np.frombuffer(raw, np.uint8).reshape(h, w, 3))
+            elapsed = source_offset_to_timeline_offset(clip, len(points)/fps)
+            points.append((elapsed, init_x+(xx-x)/w, init_y+(yy-y)/h))
+            if progress_cb and len(points) % 10 == 0:
+                progress_cb(20 + min(70, 70*len(points)/max(1, duration*fps)), "正在跟踪指定点与复核光流…")
+        if proc.wait() or not points:
+            raise RuntimeError("未能解码目标片段，请重新选择跟踪区间")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        proc.stdout.close()
+
+    # Split at the largest position error until subpixel precision or the
+    # FFmpeg expression budget is reached, keeping fast turns over static spans.
+    data = np.asarray(points, dtype=np.float64)
+    keep = [0, len(points)-1] if len(points) > 1 else [0]
+    while len(keep) < min(48, len(points)):
+        axis = data[:, 0]
+        residual = [(np.interp(axis, axis[keep], data[keep, i])-data[:, i])*dim
+                    for i, dim in ((1, w), (2, h))]
+        errors = np.hypot(*residual)
+        worst = int(np.argmax(errors))
+        if errors[worst] < 1.25 or worst in keep:
+            break
+        keep.append(worst)
+        keep.sort()
+    if progress_cb:
+        progress_cb(100, f"已绑定 {len(keep)} 个跟踪点，{tracker.uncertain} 帧跟踪不确定，请复核")
+    return [OverlayTrackKeyframe(time=round(t, 4), pos_x=float(np.clip(px, 0, 1)),
+                                 pos_y=float(np.clip(py, 0, 1))) for t, px, py in data[keep]]
+
+
 def track_subject_in_clip(
     asset: MediaAsset,
     clip: TimelineClip,
@@ -279,7 +346,14 @@ def track_subject_in_clip(
     init_y: float = 0.35,
     progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> List[OverlayTrackKeyframe]:
-    """Track moving person (RVM GPU) or object point (NCC) across clip for TextOverlay following."""
+    """Track a person with RVM or a point with forward/backward flow and NCC."""
+    if target_mode == "point" and asset.media_type == "video":
+        try:
+            import cv2  # noqa: F401
+        except ImportError:
+            pass  # Legacy installations retain the previous NumPy NCC path.
+        else:
+            return _track_point_stream(asset, clip, init_x, init_y, progress_cb)
     s = max(0.0, clip.source_start)
     src_dur = max(0.3, clip.source_end - clip.source_start)
     sample_fps = 3.0 if src_dur <= 30.0 else 1.5
@@ -351,265 +425,575 @@ def _load_cn_clip(progress_cb: Optional[Callable[[float, str], None]] = None):
     return _cn_clip_cache
 
 
+# Sample real video presentation timestamps. The FFmpeg fps filter can drop an
+# entire short clip or return a frame from later in the interval than i / fps.
+_MAX_SCAN_FRAMES = 180
+_MAX_INDEX_FRAMES = 256
+_INDEX_VERSION = "pts-v2"
+
+
+def _source_key(asset: MediaAsset) -> Tuple[str, str, str]:
+    """Invalidate cached measurements if either the original or its preview changes."""
+    path = resolve_analysis_source(asset)
+    if not Path(path).is_file():
+        path = asset.source_path
+    key = hashlib.sha256(f"{_INDEX_VERSION}|{asset.duration}|{asset.media_type}".encode())
+    for filename in dict.fromkeys((asset.source_path, path)):
+        stat = Path(filename).stat()
+        key.update(f"|{filename}|{stat.st_size}|{stat.st_mtime_ns}".encode())
+    return path, asset.source_path, key.hexdigest()
+
+
+def _sample_frames(
+    source: Tuple[str, str, str], start: float, end: float, count: int,
+    size: Tuple[int, int], *, photo: bool = False, sparse: bool = False,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> Iterator[Tuple[float, Image.Image]]:
+    """Seek across long recordings, decode consecutively inside short windows."""
+    import av
+
+    path, original, _ = source
+    if photo:
+        try:
+            with Image.open(original) as im:
+                yield 0.0, ImageOps.exif_transpose(im).convert("RGB").resize(size)
+            return
+        except (OSError, ValueError):
+            pass  # Try the preview for formats unsupported by Pillow.
+
+    # Aim just inside EOF. A low-fps stream can have a much earlier last PTS.
+    targets = np.linspace(start, max(start, end - 0.05), count)
+    step = (end - start) / max(1, count - 1)
+    last_time = -1.0
+    for filename in dict.fromkeys((path, original)):
+        try:
+            with av.open(filename) as container:
+                stream = next((s for s in container.streams.video
+                               if not (s.disposition & s.disposition.attached_pic)), None)
+                if stream is None:
+                    continue
+                # Frame threading speeds up continuous decoding but delays the
+                # first frame after every seek. Keep sparse reads low-latency.
+                stream.thread_count = 2 if sparse else 4
+                if not sparse:
+                    stream.thread_type = "AUTO"
+                base = float(stream.time_base)
+                origin = (container.start_time / av.time_base if container.start_time is not None
+                          else (stream.start_time or 0) * base)
+                frames = None
+                for target in targets:
+                    if cancel_check and cancel_check():
+                        raise RuntimeError("任务已取消")
+                    if target <= last_time:
+                        continue
+                    if frames is None or sparse:
+                        if target > 0:
+                            container.seek(int((origin + target) / base), stream=stream, backward=True)
+                        frames = container.decode(stream)
+                    picked = None
+                    # Reuse nearby keyframes for the coarse scan only. In a local
+                    # window every sample is taken at/after its target, up to EOF.
+                    lead = min(1.0, step / 3) if sparse and target < targets[-1] else 0.0
+                    for frame in frames:
+                        if frame.pts is None:
+                            continue
+                        t = max(0.0, float(frame.pts * frame.time_base) - origin)
+                        if t >= end:
+                            break
+                        if t < start - 1e-6 or t <= last_time:
+                            continue
+                        picked = (t, frame)
+                        if t >= target - lead - 1e-6:
+                            break
+                    if picked is None:
+                        continue
+                    last_time, frame = picked
+                    turns = round(getattr(frame, "rotation", 0) / 90) % 4
+                    w, h = size[::-1] if turns % 2 else size
+                    image = frame.reformat(width=w, height=h, format="rgb24").to_image()
+                    if turns:
+                        image = image.rotate(90 * turns, expand=True)
+                    yield last_time, image
+                    if photo:
+                        return
+        except (av.error.FFmpegError, OSError, ValueError):
+            pass  # Missing or unreadable preview: try the source from the last known position.
+        if last_time >= targets[-1] - 0.25:
+            return
+
+
+def _read_visual_index(project: ProjectState) -> Dict[str, Tuple[List[Dict], np.ndarray]]:
+    """Reuse only current assets with matching source fingerprints and row order."""
+    pdir = project_dir(project.id)
+    try:
+        meta = (pdir / "visual_index_meta.json").read_bytes()
+        with np.load(pdir / "visual_index.npz", allow_pickle=False) as data:
+            if str(data["metadata_hash"]) != hashlib.sha256(meta).hexdigest():
+                return {}
+            rows = json.loads(meta)
+            mat = data["embeddings"]
+        if mat.ndim != 2 or len(rows) != len(mat):
+            return {}
+        grouped: Dict[str, List[int]] = {}
+        for i, row in enumerate(rows):
+            grouped.setdefault(row["asset_id"], []).append(i)
+        cached = {}
+        for asset in project.assets:
+            indices = grouped.get(asset.id)
+            if not indices or not Path(asset.source_path).is_file():
+                continue
+            signature = _source_key(asset)[2]
+            if all(rows[i]["signature"] == signature for i in indices):
+                cached[asset.id] = ([rows[i] for i in indices], mat[indices])
+        return cached
+    except (OSError, KeyError, TypeError, IndexError, ValueError, EOFError, BadZipFile):
+        return {}  # Legacy/incomplete index: retain transcript search until rebuilt.
+
+
 def index_project_visuals(
     project: ProjectState,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> Dict:
-    """Build compact local Chinese-CLIP frame embedding index on F: drive for semantic shot search."""
-    import torch
-
-    proc, mdl, device = _load_cn_clip(progress_cb=progress_cb)
+    """Build or incrementally update the project's on-disk Chinese-CLIP index."""
     pdir = project_dir(project.id)
-    idx_npz = pdir / "visual_index.npz"
-    idx_meta = pdir / "visual_index_meta.json"
-
-    valid_assets = [a for a in project.assets if Path(a.source_path).exists() and a.duration > 0.1]
+    valid_assets = [a for a in project.assets if Path(a.source_path).is_file()
+                    and (a.media_type == "image" or a.duration > 0)]
     if not valid_assets:
         raise ValueError("当前工程没有可用的本地视频素材")
 
-    all_embs: List[np.ndarray] = []
+    cached = _read_visual_index(project)
+    provider = None
+    chunks: List[np.ndarray] = []
     meta_rows: List[Dict] = []
-
     for ai, asset in enumerate(valid_assets):
         if cancel_check and cancel_check():
             raise RuntimeError("任务已取消")
         if progress_cb:
-            pct = 25.0 + (ai / max(1, len(valid_assets))) * 68.0
+            pct = 25.0 + ai / len(valid_assets) * 68.0
             progress_cb(pct, f"建立本地视觉索引 [{ai + 1}/{len(valid_assets)}]: {asset.name}")
-        sample_fps = 0.5 if asset.duration <= 60.0 else 0.25
-        frames = _extract_sampled_frames(asset.source_path, 0.0, asset.duration, sample_fps, 224, 224)
-        if not frames:
+        if asset.id in cached:
+            rows, mat = cached[asset.id]
+            meta_rows.extend(rows)
+            chunks.append(mat)
             continue
-        pil_imgs = [Image.fromarray(f) for f in frames]
-        # Encode in mini-batches of 16 on RTX 4060
-        for bs in range(0, len(pil_imgs), 16):
-            batch = pil_imgs[bs : bs + 16]
-            inputs = proc(images=batch, return_tensors="pt").to(device)
-            with torch.no_grad():
-                feats = mdl.get_image_features(**inputs)
-                feats = feats / feats.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-                embs = feats.float().cpu().numpy()
-            for bi in range(embs.shape[0]):
-                f_idx = bs + bi
-                t_sec = round(min(asset.duration, f_idx / sample_fps), 2)
-                all_embs.append(embs[bi])
-                meta_rows.append(
-                    {
-                        "asset_id": asset.id,
-                        "asset_name": asset.name,
-                        "source_time": t_sec,
-                        "thumbnail_url": asset.thumbnail_url,
-                    }
-                )
 
-    if not all_embs:
+        if provider is None:
+            _load_cn_clip()
+            provider = LocalChineseClipVisionProvider(use_matting=False)
+        source = _source_key(asset)
+        photo = asset.media_type == "image"
+        stride = 2.0 if asset.duration <= 60.0 else 4.0
+        count = 1 if photo else min(_MAX_INDEX_FRAMES, math.ceil(asset.duration / stride) + 1)
+        frames = _sample_frames(source, 0, asset.duration, count, (224, 224),
+                                photo=photo, sparse=asset.duration > 60, cancel_check=cancel_check)
+        while True:
+            batch = list(islice(frames, 16))
+            if not batch:
+                break
+            embs = provider.encode_images([im for _, im in batch])
+            if embs is None or len(embs) != len(batch):
+                raise RuntimeError("本地视觉模型未能编码画面")
+            chunks.append(embs)
+            for t, _ in batch:
+                meta_rows.append({
+                    "asset_id": asset.id, "asset_name": asset.name, "source_time": round(t, 6),
+                    "thumbnail_url": asset.thumbnail_url, "signature": source[2],
+                })
+
+    if not chunks:
         raise RuntimeError("未能为任何视频素材提取画面帧")
+    if cancel_check and cancel_check():
+        raise RuntimeError("任务已取消")
 
-    mat = np.stack(all_embs, axis=0).astype(np.float32)
-    np.savez_compressed(str(idx_npz), embeddings=mat)
-    idx_meta.write_text(json.dumps(meta_rows, ensure_ascii=False, indent=2), encoding="utf-8")
+    # Readers reject mismatched pairs, including a concurrent interrupted rebuild.
+    meta = json.dumps(meta_rows, ensure_ascii=False).encode()
+    temp = pdir / f"visual_index_{uuid.uuid4().hex}.npz"
+    try:
+        np.savez_compressed(temp, embeddings=np.concatenate(chunks), metadata_hash=hashlib.sha256(meta).hexdigest())
+        temp.with_suffix(".json").write_bytes(meta)
+        temp.replace(pdir / "visual_index.npz")
+        temp.with_suffix(".json").replace(pdir / "visual_index_meta.json")
+    finally:
+        temp.unlink(missing_ok=True)
+        temp.with_suffix(".json").unlink(missing_ok=True)
 
     if progress_cb:
         progress_cb(100, f"本地视觉语义索引构建完成（共索引 {len(meta_rows)} 个关键画面帧）")
-    return {"indexed_frames": len(meta_rows), "asset_count": len(valid_assets)}
+    return {"indexed_frames": len(meta_rows), "asset_count": len({r["asset_id"] for r in meta_rows})}
 
 
 def search_project_visuals(project: ProjectState, query: str, top_k: int = 8) -> Dict:
-    """Search local Vlog shots by Chinese/English semantic query (CLIP visual + transcript hybrid)."""
+    """Search current assets by transcript and visual similarity."""
     q = (query or "").strip()
     if not q:
         return {"hits": [], "indexed": False}
 
-    pdir = project_dir(project.id)
-    idx_npz = pdir / "visual_index.npz"
-    idx_meta = pdir / "visual_index_meta.json"
+    assets = {a.id: a for a in project.assets}
     hits: List[Dict] = []
+    clips = sorted((c for c in project.clips if not c.disabled and c.track.startswith("V")),
+                   key=lambda c: (c.track != "V1", c.timeline_start))
 
-    def map_src_to_tl(aid: str, src_t: float) -> Optional[float]:
-        for c in project.clips:
-            if c.track == "V1" and not c.disabled and c.asset_id == aid:
-                if c.source_start - 0.1 <= src_t <= c.source_end + 0.1:
-                    return round(c.timeline_start + source_offset_to_timeline_offset(c, src_t - c.source_start), 2)
-        return None
-
-    # 1. Transcript lexical hits (instant even without visual index!)
-    q_low = q.lower()
-    for sub in project.subtitles:
-        if sub.is_silence or sub.deleted:
-            continue
-        if q_low in sub.text.lower() or q_low in (sub.secondary_text or "").lower():
-            asset = next((a for a in project.assets if a.id == sub.asset_id), None)
-            if asset:
-                hits.append(
-                    {
-                        "asset_id": asset.id,
-                        "asset_name": asset.name,
-                        "source_time": round(sub.source_start, 2),
-                        "timeline_time": map_src_to_tl(asset.id, sub.source_start),
-                        "score": 0.95,
-                        "reason": f"台词命中：「{sub.text.strip()[:22]}」",
-                        "thumbnail_url": asset.thumbnail_url,
-                    }
-                )
-
-    # 2. Local Chinese-CLIP visual embedding similarity
-    has_index = idx_npz.exists() and idx_meta.exists()
-    if has_index:
-        import torch
-
-        proc, mdl, device = _load_cn_clip()
-        embs = np.load(str(idx_npz))["embeddings"]
-        meta_rows = json.loads(idx_meta.read_text(encoding="utf-8"))
-        inputs = proc(text=[q], return_tensors="pt", padding=True).to(device)
-        with torch.no_grad():
-            text_out = mdl.text_model(
-                input_ids=inputs["input_ids"],
-                attention_mask=inputs.get("attention_mask"),
-                token_type_ids=inputs.get("token_type_ids"),
-                return_dict=True,
-            )
-            cls_hidden = (
-                text_out.pooler_output
-                if text_out.pooler_output is not None
-                else text_out.last_hidden_state[:, 0, :]
-            )
-            t_feat = mdl.text_projection(cls_hidden)
-            t_feat = t_feat / t_feat.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-            q_vec = t_feat[0].float().cpu().numpy()
-
-        sims = embs @ q_vec
-        order = np.argsort(-sims)
-        picked_per_asset: Dict[str, List[float]] = {}
-        for idx in order:
-            row = meta_rows[int(idx)]
-            aid = row["asset_id"]
-            st = float(row["source_time"])
-            # Avoid duplicate hits within 4s of same asset
-            if any(abs(st - prev_t) < 4.0 for prev_t in picked_per_asset.get(aid, [])):
-                continue
-            picked_per_asset.setdefault(aid, []).append(st)
-            sc = float(sims[int(idx)])
-            hits.append(
-                {
-                    "asset_id": aid,
-                    "asset_name": row["asset_name"],
-                    "source_time": st,
-                    "timeline_time": map_src_to_tl(aid, st),
-                    "score": round(sc, 3),
-                    "reason": f"本地视觉语义匹配 ({int(max(0.0, min(1.0, (sc - 0.12) / 0.25)) * 100)}%)",
-                    "thumbnail_url": row.get("thumbnail_url"),
-                }
-            )
-            if len(hits) >= top_k + 4:
+    def add_hit(aid: str, t: float, score: float, reason: str) -> None:
+        asset = assets[aid]
+        timeline_time = None
+        for clip in clips:
+            if clip.asset_id == aid and clip.source_start <= t < clip.source_end:
+                offset = source_offset_to_timeline_offset(clip, t - clip.source_start)
+                timeline_time = round(clip.timeline_start + offset, 6)
                 break
+        hits.append({
+            "asset_id": aid, "asset_name": asset.name, "source_time": t, "timeline_time": timeline_time,
+            "score": round(score, 3), "reason": reason, "thumbnail_url": asset.thumbnail_url,
+        })
+
+    for sub in project.subtitles:
+        if sub.asset_id not in assets or sub.is_silence or sub.deleted:
+            continue
+        if q.lower() in sub.text.lower() or q.lower() in (sub.secondary_text or "").lower():
+            add_hit(sub.asset_id, sub.source_start, 0.95, f"台词命中：「{sub.text.strip()[:22]}」")
+
+    cached = _read_visual_index(project)
+    if cached:
+        _load_cn_clip()
+        vector = LocalChineseClipVisionProvider(use_matting=False).encode_text(q)
+        if vector is None:
+            raise RuntimeError("本地视觉模型未能编码查询")
+        for aid, (rows, mat) in cached.items():
+            sims = mat @ vector
+            picked: List[float] = []
+            for i in np.argsort(-sims):
+                t = float(rows[i]["source_time"])
+                if any(abs(t - prev) < 4.0 for prev in picked):
+                    continue
+                sc = float(sims[i])
+                pct = int(max(0.0, min(1.0, (sc - 0.12) / 0.25)) * 100)
+                add_hit(aid, t, sc, f"本地视觉语义匹配 ({pct}%)")
+                picked.append(t)
+                if len(picked) >= top_k:
+                    break
 
     hits.sort(key=lambda x: -x["score"])
-    return {"hits": hits[:top_k], "indexed": has_index}
+    return {"hits": hits[:top_k], "indexed": bool(cached)}
 
 
 # ---------------- Local Auto Highlight Shot Picker (Stage 4) ---------------- #
+@dataclass
+class _FrameQuality:
+    time: float
+    score: float
+    reason: str
+    appearance: np.ndarray
+    screen_like: bool
+
+
+def _bright_portrait_panel(gray: np.ndarray) -> bool:
+    """A soft cue for a lit portrait display missed by a shot's majority labels."""
+    import cv2
+
+    height, width = gray.shape
+    _, _, components, _ = cv2.connectedComponentsWithStats((gray > 0.78).astype(np.uint8))
+    for x, y, w, h, area in components[1:].tolist():
+        if not (0.003 * gray.size <= area <= 0.40 * gray.size and 0.32 <= w / h <= 0.85):
+            continue
+        # A bright skyline/silhouette is usually irregular or lacks a dark surround.
+        if area < 0.58 * w * h:
+            continue
+        border = max(2, w // 4)
+        around = gray[max(0, y - border):min(height, y + h + border),
+                      max(0, x - border):min(width, x + w + border)]
+        panel = gray[y:y+h, x:x+w]
+        outside = (around.sum() - panel.sum()) / max(1, around.size - panel.size)
+        if outside < 0.42 and panel.mean() - outside > 0.35:
+            return True
+    return False
+
+
+@lru_cache(maxsize=192)
+def _measure_window(source: Tuple[str, str, str], start: float, end: float,
+                    sparse: bool, photo: bool = False) -> List[_FrameQuality]:
+    """Cache only compact visual features. Speech and manual tags can change between runs."""
+    duration = end - start
+    count = min(_MAX_SCAN_FRAMES, math.ceil(duration / 2) + 1) if sparse else math.ceil(duration * 2) + 1
+    frames = _sample_frames(source, start, end, 1 if photo else count, (240, 135), photo=photo, sparse=sparse)
+    results = []
+    prev_gray = None
+    for t, im in frames:
+        rgb = np.asarray(im, dtype=np.float32) / 255.0
+        gray = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
+        lap = (-4.0 * gray[1:-1, 1:-1] + gray[:-2, 1:-1] + gray[2:, 1:-1]
+               + gray[1:-1, :-2] + gray[1:-1, 2:])
+        sharp = float(np.var(lap)) * 450.0
+        maximum = rgb.max(axis=2)
+        sat = float(np.mean((maximum - rgb.min(axis=2)) / (maximum + 1e-4)))
+        contrast = float(np.std(gray))
+        # Sparse samples may be minutes apart. Never interpret their difference as shake.
+        motion = 0.05 if sparse or prev_gray is None else float(np.mean(np.abs(gray - prev_gray)))
+        prev_gray = gray
+        score = (min(1.0, sharp) * 0.36 + min(1.0, sat * 1.8) * 0.22
+                 + min(1.0, contrast * 3.5) * 0.18 + max(0.0, 1.0 - abs(motion - 0.07) * 5.0) * 0.14)
+        reasons = [label for label, ok in (("画面清晰锐利", sharp > 0.35), ("色彩饱满", sat > 0.28)) if ok]
+        reason = " · ".join(reasons) or "平稳构图镜头"
+        appearance = np.asarray(im.resize((4, 3)), dtype=np.float32).ravel() / 255.0
+        results.append(_FrameQuality(t, score, reason, appearance, _bright_portrait_panel(gray)))
+    return results
+
+
+@dataclass
+class _Highlight:
+    asset: MediaAsset
+    start: float
+    length: float
+    score: float
+    reason: str
+    appearance: np.ndarray
+    preferred: bool = False
+    scene: str = ""
+    action: str = ""
+    duplicate: str = ""
+
+
+_SCREEN_OR_DATA = (
+    "手机", "屏幕", "视频通话", "视频电话", "通话界面", "聊天记录", "个人信息", "电话号码", "身份证",
+    "银行卡", "二维码", "条形码", "面单", "快递单", "取件码", "收件人", "收货地址", "运单", "证件",
+    "phone screen", "video call", "personal information", "shipping label",
+)
+
+
+@dataclass
+class _ShotHint:
+    segment: SceneSegment
+    scene: str
+    action: str
+    change: bool
+    risk: float
+    adjustment: float
+
+    def kept_window(self, length: float) -> Tuple[float, float]:
+        """Center the requested duration within the user's reviewed trim."""
+        s = self.segment
+        lo = s.trim_start_us / 1e6 if s.trim_start_us is not None else s.trim_start
+        hi = s.trim_end_us / 1e6 if s.trim_end_us is not None else s.trim_end
+        lo = max(s.source_start, lo if lo is not None else s.source_start)
+        hi = min(s.source_end, hi if hi is not None else s.source_end)
+        length = min(length, max(0.0, hi - lo))
+        return (lo + hi - length) / 2, length
+
+
+def _inspection_hints(project: ProjectState) -> Tuple[Dict[str, List[_ShotHint]], Dict[str, List[float]]]:
+    """Read current reviews and captions every time, independently of the pixel cache."""
+    hints: Dict[str, List[_ShotHint]] = {}
+    sensitive_frames: Dict[str, List[float]] = {}
+    if not (project_dir(project.id) / "inspection.db").is_file():
+        return hints, sensitive_frames
+
+    store = SegmentStore(project.id)
+    segments = store.list_segments(sort_by="source_start")
+    if not segments:
+        return hints, sensitive_frames
+
+    for s in segments:
+        text = " ".join([s.summary, s.scene_type, *s.tags, *s.subjects, *s.actions]).lower()
+        # Prefer specific settings in a multi-frame caption over generic indoor/outdoor tags.
+        scene = next((k for k in SCENE_TYPE_PROMPTS if k not in ("室内", "室外", "街道", "道路") and k in text), "")
+        if not scene and s.scene_type != "unknown":
+            scene = s.scene_type
+        action = next((k for k in ACTION_PROMPTS if k in text and k not in ("移动", "静止观赏")), "")
+        change = any(k in text for k in ("进入", "离开", "穿过", "驶入", "驶出", "走出", "转向", "转弯",
+                                          "入口", "出口", "切换", "打开", "展开", "跳起", "落下", "升起", "亮起"))
+        change |= "穿行" in text and sum(k in s.summary for k in SCENE_TYPE_PROMPTS) >= 2
+        # Subtitles mentioning a phone do not imply that its screen is visible.
+        risk = 0.65 if any(k in text for k in _SCREEN_OR_DATA) else 0.0
+        if any(k in text for k in ("包裹", "快递站", "电子设备", "显示器")):
+            risk = max(risk, 0.25)
+        adjustment = 0.13 * change + 0.07 * bool(action) + 0.08 * s.is_favorite
+        if any(k in text for k in ("反复", "翻找", "机械重复", "杂物", "长时间静止", "近纯色", "暗场")):
+            adjustment -= 0.20
+        if s.duplicate_group_id and not s.is_duplicate_recommended:
+            adjustment -= 0.12
+        hints.setdefault(s.asset_id, []).append(_ShotHint(s, scene, action, change, risk, adjustment))
+
+    counts = Counter(h.scene for group in hints.values() for h in group)
+    for group in hints.values():
+        for hint in group:
+            if hint.scene and hint.scene not in ("室内", "室外", "夜景"):
+                hint.adjustment += 0.10 / math.sqrt(counts[hint.scene])
+    # Majority voting can hide a brief close-up of a screen in a longer shot.
+    for frame in store.list_frames():
+        text = " ".join([frame.caption, *frame.objects, *frame.actions]).lower()
+        if any(k in text for k in _SCREEN_OR_DATA):
+            sensitive_frames.setdefault(frame.asset_id, []).append(frame.timestamp)
+    return hints, sensitive_frames
+
+
+def _choose_diverse(candidates: List[_Highlight], limit: int) -> List[_Highlight]:
+    """Greedy selection with hard overlap suppression, soft time, source and visual diversity."""
+    if not candidates:
+        return []
+    scores = np.array([c.score for c in candidates])
+    preferred = np.array([c.preferred for c in candidates])
+    starts = np.array([c.start for c in candidates])
+    lengths = np.array([c.length for c in candidates])
+    looks = np.stack([c.appearance for c in candidates])
+    source_ids = np.array([c.asset.id for c in candidates])
+    scenes = np.array([c.scene for c in candidates])
+    actions = np.array([c.action for c in candidates])
+    duplicates = np.array([c.duplicate for c in candidates])
+    penalty = np.zeros(len(scores))
+    chosen = []
+    for _ in range(limit):
+        ranked = scores - penalty
+        if np.any(preferred & np.isfinite(scores)):
+            ranked[~preferred] = -np.inf
+        i = int(np.argmax(ranked))
+        if not np.isfinite(scores[i]):
+            break
+        pick = candidates[i]
+        chosen.append(pick)
+        same = source_ids == source_ids[i]
+        distances = np.abs(starts - pick.start)
+        scores[same & (starts < pick.start + pick.length - 1e-6) &
+               (starts + lengths > pick.start + 1e-6)] = -np.inf
+        near = np.maximum(0, 1 - distances / max(pick.length * 2, pick.asset.duration - pick.length))
+        similar = np.maximum(0, 1 - np.mean(np.abs(looks - looks[i]), axis=1) / 0.18)
+        repeat = same * (0.10 + 0.16 * near) + similar * 0.12
+        if pick.scene:
+            repeat += 0.16 * (scenes == pick.scene)
+        if pick.action:
+            repeat += 0.07 * (actions == pick.action)
+        if pick.duplicate:
+            repeat += 0.25 * (duplicates == pick.duplicate)
+        penalty = np.maximum(penalty, repeat)
+    return chosen
+
+
 def analyze_highlight_shots(
     project: ProjectState,
     max_shots: int = 6,
     clip_len_sec: float = 4.0,
 ) -> Dict:
-    """Score non-rejected local assets by sharpness, vibrancy, smooth motion & speech to propose highlight reel."""
-    candidates: List[Dict] = []
-    valid_assets = [a for a in project.assets if a.tag != "reject" and Path(a.source_path).exists() and a.duration >= 1.0]
+    """Scan the entire recording, then refine only a bounded number of promising windows."""
+    speech: Dict[str, List[Tuple[float, float]]] = {}
+    for sub in project.subtitles:
+        if not sub.is_silence and not sub.deleted:
+            speech.setdefault(sub.asset_id, []).append((sub.source_start, sub.source_end))
 
-    speech_by_asset: Dict[str, List[Tuple[float, float]]] = {}
-    for s in project.subtitles:
-        if not s.is_silence and not s.deleted:
-            speech_by_asset.setdefault(s.asset_id, []).append((s.source_start, s.source_end))
+    hints, sensitive_frames = _inspection_hints(project)
 
-    for asset in valid_assets:
-        frames = _extract_sampled_frames(asset.source_path, 0.0, min(asset.duration, 120.0), 1.0, 240, 135)
+    def candidate(asset: MediaAsset, start: float, length: float, frames: List[_FrameQuality],
+                  preferred: bool = False) -> Optional[_Highlight]:
+        if length <= 0 or start + length > asset.duration + 1e-6:
+            return None
+        middle = frames[len(frames) // 2]
+        score = sum(f.score for f in frames) / len(frames)
+        reason = middle.reason
+        if any(s < start + length and e > start for s, e in speech.get(asset.id, ())):
+            score += 0.14
+            reason += " · 含口播内容"
+        if asset.tag == "highlight":
+            score += 0.22
+            reason += " · 已标高光"
+        shot = _Highlight(asset, start, length, score, reason, middle.appearance, preferred)
+        end = start + length
+        overlaps = [h for h in hints.get(asset.id, ())
+                    if h.segment.source_start < end - 1e-6 and h.segment.source_end > start + 1e-6]
+        if any(h.segment.review_status == "REJECT" for h in overlaps):
+            return None
+        if not preferred and any(h.segment.review_status == "KEEP" for h in overlaps):
+            return None  # Explicit KEEP candidates below honor trims and short segments.
+        if overlaps:
+            hint = max(overlaps, key=lambda h: min(end, h.segment.source_end) - max(start, h.segment.source_start))
+            s = hint.segment
+            shot.scene, shot.action, shot.duplicate = hint.scene, hint.action, s.duplicate_group_id or ""
+            if s.score.overall > 0:
+                shot.score = 0.60 * shot.score + 0.40 * s.score.overall / 100
+            shot.score += hint.adjustment
+            labels = [x for x in (hint.scene, hint.action, "场景变化" if hint.change else "") if x]
+            if labels:
+                shot.reason = " · ".join(labels + [reason])
+        risk = max((h.risk for h in overlaps), default=0.0)
+        if any(start - 3 <= t < end + 3 for t in sensitive_frames.get(asset.id, ())):
+            risk = max(risk, 0.65)
+        panels = sum(f.screen_like for f in frames)
+        if panels:
+            # A single bright sign occasionally resembles a display. Repeated
+            # detections, or the sole sample in a coarse seed, matter more.
+            risk = max(risk, 0.55 if panels >= 2 or len(frames) == 1 else 0.15)
+        if risk:
+            shot.score -= risk
+            shot.reason = "疑似屏幕或个人信息，请复核" if panels or risk > 0.5 else "含设备或包裹，请复核"
+        if preferred:
+            shot.reason = "已标保留 · " + shot.reason
+        return shot
+
+    def kept_candidates(asset: MediaAsset, lo: float, hi: float, frames: List[_FrameQuality]) -> Iterator[_Highlight]:
+        # Explicit anchors prevent missing a short KEEP between two coarse samples.
+        for hint in hints.get(asset.id, ()):
+            if hint.segment.review_status != "KEEP":
+                continue
+            start, length = hint.kept_window(clip_len_sec)
+            if start < lo - 1e-6 or start + length > hi + 1e-6 or not frames:
+                continue
+            span = [f for f in frames if start <= f.time < start + length]
+            if not span:
+                span = [min(frames, key=lambda f: abs(f.time - start - length / 2))]
+            item = candidate(asset, start, length, span, preferred=True)
+            if item:
+                yield item
+
+    def local_windows(asset: MediaAsset, lo: float, hi: float) -> List[_Highlight]:
+        frames = _measure_window(sources[asset.id], lo, hi, False, asset.media_type == "image")
         if not frames:
-            continue
-        frame_scores: List[Tuple[float, str]] = []
-        prev_gray: Optional[np.ndarray] = None
-        for fi, f in enumerate(frames):
-            rgb = f.astype(np.float32) / 255.0
-            gray = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
-            # 1. Laplacian sharpness (in-focus check)
-            lap = (
-                -4.0 * gray[1:-1, 1:-1]
-                + gray[:-2, 1:-1]
-                + gray[2:, 1:-1]
-                + gray[1:-1, :-2]
-                + gray[1:-1, 2:]
-            )
-            sharp = float(np.var(lap)) * 450.0
-            # 2. Color vibrancy + contrast
-            maxc = np.max(rgb, axis=2)
-            minc = np.min(rgb, axis=2)
-            sat = float(np.mean(np.where(maxc > 1e-4, (maxc - minc) / (maxc + 1e-4), 0.0)))
-            contrast = float(np.std(gray))
-            # 3. Motion sweet-spot (pleasant camera movement without violent drop/shake)
-            motion = float(np.mean(np.abs(gray - prev_gray))) if prev_gray is not None else 0.05
-            prev_gray = gray
-            motion_score = 1.0 - abs(motion - 0.07) * 5.0
-            motion_score = max(0.0, min(1.0, motion_score))
+            return []
+        windows = list(kept_candidates(asset, lo, hi, frames))
+        if asset.media_type == "image" or asset.duration <= clip_len_sec:
+            item = candidate(asset, 0.0, min(asset.duration, clip_len_sec), frames)
+            return windows + ([item] if item else [])
+        last = max(lo, hi - clip_len_sec)
+        for start in [*np.arange(lo, last, 0.5), last]:
+            span = [f for f in frames if start <= f.time < start + clip_len_sec]
+            if span:
+                item = candidate(asset, float(start), clip_len_sec, span)
+                if item:
+                    windows.append(item)
+        return windows
 
-            # 4. Speech & manual highlight tag bonus
-            t_sec = float(fi)
-            has_speech = any(ss <= t_sec <= se for ss, se in speech_by_asset.get(asset.id, []))
-            tag_bonus = 0.22 if asset.tag == "highlight" else 0.0
+    assets = [a for a in project.assets if a.tag != "reject" and a.duration > 0 and Path(a.source_path).is_file()]
+    sources = {a.id: _source_key(a) for a in assets}
+    long_takes = [a for a in assets if a.duration > 60 and a.media_type == "video"]
+    candidates = [c for a in assets if a.duration <= 60 or a.media_type == "image"
+                  for c in local_windows(a, 0.0, a.duration)]
+    seeds = []
+    if long_takes:
+        # Two independent readers keep CPU and memory use bounded on 4K originals.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            scans = pool.map(lambda a: _measure_window(sources[a.id], 0.0, a.duration, True), long_takes)
+            for asset, frames in zip(long_takes, scans):
+                seeds.extend(kept_candidates(asset, 0.0, asset.duration, frames))
+                for f in frames:
+                    start = max(0.0, min(f.time - clip_len_sec / 2, asset.duration - clip_len_sec))
+                    item = candidate(asset, start, clip_len_sec, [f])
+                    if item:
+                        seeds.append(item)
 
-            score = (
-                min(1.0, sharp) * 0.36
-                + min(1.0, sat * 1.8) * 0.22
-                + min(1.0, contrast * 3.5) * 0.18
-                + motion_score * 0.14
-                + (0.14 if has_speech else 0.0)
-                + tag_bonus
-            )
-            reasons = []
-            if sharp > 0.35:
-                reasons.append("画面清晰锐利")
-            if sat > 0.28:
-                reasons.append("色彩饱满")
-            if has_speech:
-                reasons.append("含口播内容")
-            if asset.tag == "highlight":
-                reasons.append("已标高光")
-            if not reasons:
-                reasons.append("平稳构图镜头")
-            frame_scores.append((score, " · ".join(reasons[:2])))
+    # Budget applies across the whole project, so requesting six clips costs at
+    # most twelve fine scans, regardless of total material duration.
+    for seed in _choose_diverse(seeds, max_shots * 2):
+        margin = min(4.0, seed.length)
+        lo = max(0.0, seed.start - margin)
+        hi = min(seed.asset.duration, seed.start + seed.length + margin)
+        candidates.extend(local_windows(seed.asset, lo, hi))
 
-        # Pick best window(s) per asset
-        win_len = max(1, int(round(clip_len_sec)))
-        best_start = 0
-        best_avg = -1.0
-        best_reason = "平稳构图镜头"
-        for start_i in range(0, max(1, len(frame_scores) - win_len + 1)):
-            seg = frame_scores[start_i : start_i + win_len]
-            avg = sum(x[0] for x in seg) / len(seg)
-            if avg > best_avg:
-                best_avg = avg
-                best_start = start_i
-                best_reason = seg[len(seg) // 2][1]
-
-        s_sec = float(best_start)
-        e_sec = min(asset.duration, s_sec + clip_len_sec)
-        if e_sec - s_sec < 1.0:
-            s_sec = 0.0
-            e_sec = asset.duration
-        candidates.append(
-            {
-                "asset_id": asset.id,
-                "asset_name": asset.name,
-                "source_start": round(s_sec, 2),
-                "source_end": round(e_sec, 2),
-                "score": round(min(0.99, best_avg), 3),
-                "reason": best_reason,
-                "thumbnail_url": asset.thumbnail_url,
-            }
-        )
-
-    candidates.sort(key=lambda x: -x["score"])
-    return {"highlights": candidates[:max_shots]}
+    picks = _choose_diverse(candidates, max_shots)
+    return {"highlights": [
+        {
+            "asset_id": c.asset.id, "asset_name": c.asset.name,
+            "source_start": round(c.start, 6), "source_end": min(c.asset.duration, round(c.start + c.length, 6)),
+            "score": round(max(0.0, min(0.99, c.score)), 3), "reason": c.reason,
+            "thumbnail_url": c.asset.thumbnail_url,
+        }
+        for c in sorted(picks, key=lambda p: (not p.preferred, -p.score))
+    ]}
 
 
 def render_privacy_blur_video(
@@ -709,4 +1093,247 @@ def render_privacy_blur_video(
         raise RuntimeError(f"隐私打码渲染失败: {err.decode('utf-8', errors='replace')[-400:]}")
     if progress_cb:
         progress_cb(90, "局部跟踪打码完成，正在生成代理与波形...")
+    return out_mp4
+
+
+def _inpaint_coons_patch(frame: np.ndarray, x0: int, y0: int, bw: int, bh: int) -> None:
+    """
+    Fast vectorized 4-edge Coons bilinear boundary interpolation with smooth outer feathering.
+    In-place inpaints frame[y0:y0+bh, x0:x0+bw] using the 1-2px ring surrounding the box.
+    """
+    H, W = frame.shape[:2]
+    x0 = max(2, min(W - 6, int(x0)))
+    y0 = max(2, min(H - 6, int(y0)))
+    x1 = min(W - 2, x0 + max(4, int(bw)))
+    y1 = min(H - 2, y0 + max(4, int(bh)))
+    pw = x1 - x0
+    ph = y1 - y0
+    if pw < 2 or ph < 2:
+        return
+
+    # Sample slightly averaged 2-pixel border strips to suppress sensor noise
+    top = 0.5 * (frame[y0 - 1, x0:x1].astype(np.float32) + frame[y0 - 2, x0:x1].astype(np.float32))
+    bot = 0.5 * (frame[y1, x0:x1].astype(np.float32) + frame[min(H - 1, y1 + 1), x0:x1].astype(np.float32))
+    left = 0.5 * (frame[y0:y1, x0 - 1].astype(np.float32) + frame[y0:y1, x0 - 2].astype(np.float32))
+    right = 0.5 * (frame[y0:y1, x1].astype(np.float32) + frame[y0:y1, min(W - 1, x1 + 1)].astype(np.float32))
+
+    tl = 0.5 * (top[0] + left[0])
+    tr = 0.5 * (top[-1] + right[0])
+    bl = 0.5 * (bot[0] + left[-1])
+    br = 0.5 * (bot[-1] + right[-1])
+
+    u = np.linspace(0.0, 1.0, pw, dtype=np.float32)[None, :, None]
+    v = np.linspace(0.0, 1.0, ph, dtype=np.float32)[:, None, None]
+
+    horiz = (1.0 - u) * left[:, None, :] + u * right[:, None, :]
+    vert = (1.0 - v) * top[None, :, :] + v * bot[None, :, :]
+    corner = (
+        (1.0 - u) * (1.0 - v) * tl
+        + u * (1.0 - v) * tr
+        + (1.0 - u) * v * bl
+        + u * v * br
+    )
+    fill = np.clip(horiz + vert - corner, 0.0, 255.0)
+
+    # Smooth 2px border blend so the patch merges seamlessly with surrounding pixels
+    fe = min(3, max(1, min(pw, ph) // 6))
+    wx = np.ones(pw, dtype=np.float32)
+    wy = np.ones(ph, dtype=np.float32)
+    if fe > 0:
+        ramp = np.linspace(0.25, 1.0, fe, dtype=np.float32)
+        wx[:fe] = ramp
+        wx[-fe:] = ramp[::-1]
+        wy[:fe] = ramp
+        wy[-fe:] = ramp[::-1]
+    alpha = (wy[:, None] * wx[None, :])[:, :, None]
+
+    orig = frame[y0:y1, x0:x1].astype(np.float32)
+    blended = orig * (1.0 - alpha) + fill * alpha
+    frame[y0:y1, x0:x1] = np.clip(blended, 0.0, 255.0).astype(np.uint8)
+
+
+def render_object_removal_video(
+    project_id: str,
+    src_asset: MediaAsset,
+    clip: TimelineClip,
+    x: float = 0.76,
+    y: float = 0.05,
+    w_norm: float = 0.18,
+    h_norm: float = 0.08,
+    mode: str = "delogo",
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    proc_cb: Optional[Callable[[subprocess.Popen], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> Path:
+    """
+    100% local offline video/image watermark & object removal (消除笔 / 去水印):
+      - mode="delogo": Native FFmpeg `delogo` boundary-interpolated removal (ideal for static watermarks/timestamps/blemishes).
+      - mode="tracked_patch": Local NCC motion tracking + per-frame Coons boundary interpolation (ideal for moving objects).
+    """
+    import re
+    from datetime import datetime
+
+    pdir = project_dir(project_id)
+    media_dir = pdir / "media"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now().strftime("%H%M%S")
+    safe_stem = re.sub(r'[\\/:*?"<>|]+', "_", Path(src_asset.name).stem)[:24]
+
+    W, H = max(16, int(src_asset.width)), max(16, int(src_asset.height))
+    bw = max(8, min(W - 6, int(round(max(0.02, min(0.7, w_norm)) * W))))
+    bh = max(8, min(H - 6, int(round(max(0.02, min(0.7, h_norm)) * H))))
+    bx = max(2, min(W - bw - 2, int(round(max(0.0, min(0.96, x)) * W))))
+    by = max(2, min(H - bh - 2, int(round(max(0.0, min(0.96, y)) * H))))
+
+    # Handle static images directly as crisp lossless PNG!
+    if getattr(src_asset, "media_type", "video") == "image":
+        if progress_cb:
+            progress_cb(30, f"正在对图片执行局部消除修复 ({src_asset.name})...")
+        out_png = media_dir / f"Clean_{safe_stem}_{ts}.png"
+        im = Image.open(src_asset.source_path).convert("RGB")
+        arr = np.array(im, dtype=np.uint8)
+        _inpaint_coons_patch(arr, bx, by, bw, bh)
+        Image.fromarray(arr).save(str(out_png), format="PNG")
+        if progress_cb:
+            progress_cb(90, "图片局部消除修复完成")
+        return out_png
+
+    out_mp4 = media_dir / f"Clean_{safe_stem}_{ts}.mp4"
+    s = max(0.0, clip.source_start)
+    dur = max(0.2, clip.source_end - clip.source_start)
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+    nvenc = check_nvenc_support()
+    if nvenc.get("h264_nvenc"):
+        v_enc = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "18", "-pix_fmt", "yuv420p"]
+    else:
+        v_enc = ["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p"]
+
+    if mode != "tracked_patch":
+        if progress_cb:
+            progress_cb(35, f"正在执行本地 Delogo 区域消除 ({bx},{by} {bw}x{bh})...")
+        vf = f"delogo=x={bx}:y={by}:w={bw}:h={bh}:show=0"
+        cmd = [
+            FFMPEG_BIN, "-y",
+            "-ss", f"{s:.4f}", "-t", f"{dur:.4f}", "-i", src_asset.source_path,
+            "-vf", vf,
+            *v_enc, "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+            str(out_mp4),
+        ]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=creationflags)
+        if proc_cb:
+            proc_cb(proc)
+        _, err = proc.communicate()
+        if cancel_check and cancel_check():
+            if out_mp4.exists():
+                try:
+                    out_mp4.unlink()
+                except Exception:
+                    pass
+            raise RuntimeError("任务已取消")
+        if proc.returncode != 0:
+            raise RuntimeError(f"区域消除渲染失败: {err.decode('utf-8', errors='replace')[-400:]}")
+        if progress_cb:
+            progress_cb(90, "区域消除完成，正在生成代理与波形...")
+        return out_mp4
+
+    # Tracked moving-object removal: NCC track -> stream RGB24 frames -> Coons inpaint -> encode with original audio
+    if progress_cb:
+        progress_cb(12, f"正在追踪动态消除目标 ({src_asset.name})...")
+    cx0 = (bx + bw * 0.5) / float(W)
+    cy0 = (by + bh * 0.5) / float(H)
+    sample_fps = 4.0 if dur <= 30.0 else 2.0
+    frames_small = _extract_sampled_frames(src_asset.source_path, s, dur, sample_fps, 320, 180)
+    if cancel_check and cancel_check():
+        raise RuntimeError("任务已取消")
+    pts = _track_patch_ncc(frames_small, cx0, cy0) if frames_small else [(cx0, cy0)]
+    n_pts = len(pts)
+
+    fps = max(12.0, min(60.0, float(src_asset.fps or 30.0)))
+    # Cap tracked frame processing width to 1920 to keep memory & speed snappy
+    proc_w, proc_h = W, H
+    if max(W, H) > 1920:
+        scale_r = 1920.0 / max(W, H)
+        proc_w = max(16, int(round(W * scale_r)) // 2 * 2)
+        proc_h = max(16, int(round(H * scale_r)) // 2 * 2)
+    scale_x = proc_w / float(W)
+    scale_y = proc_h / float(H)
+    pbw = max(8, int(round(bw * scale_x)))
+    pbh = max(8, int(round(bh * scale_y)))
+
+    if progress_cb:
+        progress_cb(30, "正在逐帧修复动态消除区域...")
+
+    dec_cmd = [
+        FFMPEG_BIN, "-loglevel", "error",
+        "-ss", f"{s:.4f}", "-t", f"{dur:.4f}", "-i", src_asset.source_path,
+        "-vf", f"scale={proc_w}:{proc_h},fps={fps:.4f}",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+    ]
+    enc_cmd = [
+        FFMPEG_BIN, "-y", "-loglevel", "error",
+        "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "rgb24",
+        "-s", f"{proc_w}x{proc_h}", "-r", f"{fps:.4f}", "-i", "-",
+        "-ss", f"{s:.4f}", "-t", f"{dur:.4f}", "-i", src_asset.source_path,
+        "-map", "0:v:0", "-map", "1:a?",
+        *v_enc, "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart",
+        str(out_mp4),
+    ]
+    dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=creationflags)
+    enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=creationflags)
+    if proc_cb:
+        proc_cb(enc)
+
+    frame_bytes = proc_w * proc_h * 3
+    total_est = max(1, int(round(dur * fps)))
+    f_idx = 0
+    try:
+        while True:
+            if cancel_check and cancel_check():
+                raise RuntimeError("任务已取消")
+            raw = dec.stdout.read(frame_bytes) if dec.stdout else b""
+            if len(raw) < frame_bytes:
+                break
+            frame = np.frombuffer(raw, dtype=np.uint8).reshape((proc_h, proc_w, 3)).copy()
+            frac = min(1.0, f_idx / float(max(1, total_est - 1)))
+            pos_f = frac * max(0, n_pts - 1)
+            i0 = int(pos_f)
+            i1 = min(n_pts - 1, i0 + 1)
+            t_interp = pos_f - i0
+            cx = pts[i0][0] * (1.0 - t_interp) + pts[i1][0] * t_interp
+            cy = pts[i0][1] * (1.0 - t_interp) + pts[i1][1] * t_interp
+            px0 = int(round(cx * proc_w - pbw * 0.5))
+            py0 = int(round(cy * proc_h - pbh * 0.5))
+            _inpaint_coons_patch(frame, px0, py0, pbw, pbh)
+            if enc.stdin:
+                enc.stdin.write(frame.tobytes())
+            f_idx += 1
+            if progress_cb and f_idx % 15 == 0:
+                pct = 30.0 + min(58.0, (f_idx / float(total_est)) * 58.0)
+                progress_cb(pct, f"动态消除修复中 ({f_idx}/{total_est} 帧)...")
+    except Exception:
+        for p in (dec, enc):
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if out_mp4.exists():
+            try:
+                out_mp4.unlink()
+            except Exception:
+                pass
+        raise
+    finally:
+        if enc.stdin:
+            try:
+                enc.stdin.close()
+            except Exception:
+                pass
+        dec.wait()
+        _, enc_err = enc.communicate()
+
+    if enc.returncode != 0:
+        raise RuntimeError(f"动态区域消除编码失败: {enc_err.decode('utf-8', errors='replace')[-400:]}")
+    if progress_cb:
+        progress_cb(90, "动态消除修复完成，正在生成代理与波形...")
     return out_mp4

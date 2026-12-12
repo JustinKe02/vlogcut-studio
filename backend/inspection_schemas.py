@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
+from models import SubtitleSegment
 
 US_PER_SEC = 1_000_000
 
@@ -211,6 +212,8 @@ class SceneSegment(BaseModel):
     analysis_status: AnalysisStatus = "pending"
     confidence: float = Field(default=0.5, ge=0.0, le=1.0)
     model_version: str = "local_cn_clip_v1"
+    tagging_revision: int = 0
+    caption_key: str = ""
     updated_at: str = ""
 
 
@@ -359,6 +362,7 @@ class PlannedClipEntry(BaseModel):
     segment_id: str
     asset_id: str
     asset_name: str
+    thumbnail_url: str = ""
     track: str = "V1"
     source_start_us: int
     source_end_us: int
@@ -372,6 +376,7 @@ class PlannedClipEntry(BaseModel):
     transition_in: Literal["none", "fade", "dissolve", "fadeblack"] = "none"
     transition_duration: float = 0.35
     subtitle_ids: List[str] = Field(default_factory=list)
+    generated_subtitles: List[SubtitleSegment] = Field(default_factory=list)
     reason: str = ""
 
 
@@ -421,6 +426,8 @@ class ProjectCommandResult(BaseModel):
 
 # ---------------- Request DTOs for Inspection / Planning / Agent ---------------- #
 class RunInspectionRequest(BaseModel):
+    # When supplied, only describe these existing shots. An empty list never means all.
+    deep_segment_ids: Optional[List[str]] = None
     asset_ids: Optional[List[str]] = None
     vlog_mode: VlogMode = "mixed"
     weights: Optional[ScoreWeights] = None
@@ -472,12 +479,27 @@ class ReorderSelectionRequest(BaseModel):
 
 
 class GenerateEditPlanRequest(BaseModel):
+    story_mode: bool = False
+    story_brief: str = Field(default="", max_length=500)
+    target_aspect: Literal["auto", "16:9", "9:16"] = "auto"
+    avoid_sensitive: bool = False
+    duration_mode: Literal["content", "target"] | None = None
+    music_id: str = Field(default="auto", pattern=r"^(auto|none|[0-9a-f]{64})$")
+    action_lut: bool = True
+    auto_subtitles: bool = False
+    refine_moments: bool = False
     vlog_mode: VlogMode = "mixed"
     target_duration_sec: float = Field(default=60.0, ge=10.0, le=1800.0)
     include_maybe: bool = False
     only_reviewed_keep: bool = False
     sequence_name: Optional[str] = None
     transition_style: Literal["cut_only", "gentle_dissolve", "rhythmic"] = "gentle_dissolve"
+
+    @property
+    def content_first(self) -> bool:
+        return self.duration_mode == "content" or (
+            self.duration_mode is None and "target_duration_sec" not in self.model_fields_set
+        )
 
 
 class AgentNaturalIntentRequest(BaseModel):

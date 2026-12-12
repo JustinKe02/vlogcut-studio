@@ -53,23 +53,23 @@ export function getIssueBadge(issue: string): { label: string; severity: 'warn' 
 export const ROLE_LABELS: Record<string, { label: string; cls: string }> = {
   opener: {
     label: '开头',
-    cls: 'bg-cyan-500/15 border-cyan-400/40 text-cyan-200',
+    cls: 'bg-[#23272f] border-transparent text-[#cbd3de]',
   },
   body: {
     label: '主体',
-    cls: 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200',
+    cls: 'bg-[#23272f] border-transparent text-[#cbd3de]',
   },
   broll: {
     label: '空镜',
-    cls: 'bg-sky-500/15 border-sky-400/40 text-sky-200',
+    cls: 'bg-[#23272f] border-transparent text-[#cbd3de]',
   },
   transition: {
     label: '过渡',
-    cls: 'bg-violet-500/15 border-violet-400/40 text-violet-200',
+    cls: 'bg-[#23272f] border-transparent text-[#cbd3de]',
   },
   ending: {
     label: '结尾',
-    cls: 'bg-amber-500/15 border-amber-400/40 text-amber-200',
+    cls: 'bg-[#23272f] border-transparent text-[#cbd3de]',
   },
 }
 
@@ -98,34 +98,33 @@ export const STATUS_META: Record<
   KEEP: {
     label: '保留',
     shortLabel: '保留',
-    badgeCls: 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200',
-    activeBtnCls: 'bg-emerald-500/25 border-emerald-400 text-emerald-200 font-semibold',
+    badgeCls: 'bg-[#1d3935] border-transparent text-[#83ead5]',
+    activeBtnCls: 'bg-[#203837] border-[#5ce5cb]/50 text-[#5ce5cb] font-semibold',
   },
   MAYBE: {
     label: '待定',
     shortLabel: '待定',
-    badgeCls: 'bg-amber-500/20 border-amber-400/50 text-amber-200',
-    activeBtnCls: 'bg-amber-500/25 border-amber-400 text-amber-200 font-semibold',
+    badgeCls: 'bg-[#362f24] border-transparent text-[#e0bf88]',
+    activeBtnCls: 'bg-[#362f24] border-[#e0bf88]/50 text-[#e0bf88] font-semibold',
   },
   REJECT: {
     label: '排除',
     shortLabel: '排除',
-    badgeCls: 'bg-rose-500/20 border-rose-400/50 text-rose-200',
-    activeBtnCls: 'bg-rose-500/25 border-rose-400 text-rose-200 font-semibold',
+    badgeCls: 'bg-[#3b272e] border-transparent text-[#eeadac]',
+    activeBtnCls: 'bg-[#3b272e] border-[#eeadac]/50 text-[#eeadac] font-semibold',
   },
   UNREVIEWED: {
     label: '未审核',
     shortLabel: '未审',
-    badgeCls: 'bg-zinc-700/40 border-zinc-600/60 text-zinc-300',
+    badgeCls: 'bg-[#23272f] border-transparent text-[#cbd3de]',
     activeBtnCls: 'bg-zinc-700/60 border-zinc-500 text-zinc-100',
   },
 }
 
 export function getScoreTierClass(score: number): string {
-  if (score >= 80) return 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
-  if (score >= 65) return 'bg-[#00D4DA]/20 border-[#00D4DA]/50 text-[#00D4DA]'
-  if (score >= 50) return 'bg-amber-500/20 border-amber-400/50 text-amber-300'
-  return 'bg-zinc-700/40 border-zinc-600/60 text-zinc-300'
+  if (score >= 80) return 'bg-[#112a26]/90 border-transparent text-[#5ce5cb]'
+  if (score >= 65) return 'bg-[#10151c]/90 border-transparent text-[#a3e2d5]'
+  return 'bg-[#10151c]/90 border-transparent text-zinc-200'
 }
 
 export function getEffectiveRange(seg: SceneSegment): {

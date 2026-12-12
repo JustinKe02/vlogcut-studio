@@ -12,10 +12,14 @@ from PIL import Image, ImageOps
 
 from config import detect_jianying_draft_dir, get_jianying_root_meta_path
 from models import ExportJianyingRequest, ProjectState, TimelineClip
+from services.color_lut_baker import needs_baked_color_lut
+from services.export_check import audible, render_tracks
 from services.matting import convert_alpha_packed_to_prores4444
 from services.media import render_lut_baked_segment, write_srt_file
 from services.storage import (
+    audio_source_end,
     clip_effective_duration,
+    clip_has_speed_curve,
     expand_compound_clips,
     map_subtitles_to_timeline,
     project_dir,
@@ -245,6 +249,104 @@ def _sync_draft_meta_and_register(
         return False
 
 
+def draft_compatibility(project: ProjectState, bake_color: bool) -> list[str]:
+    """Predict conversion losses from the current sequence without opening media or changing the draft."""
+    visible = render_tracks(project)
+    clips = expand_compound_clips(visible.clips)
+    subs = map_subtitles_to_timeline(visible) if visible.subtitles else []
+    return _draft_warnings(visible, clips, bake_color, subs)
+
+
+def _draft_warnings(project, expanded_clips, bake_color, mapped_subs):
+    """Use the same filtered inputs for preflight and actual handoff."""
+    warnings = []
+    clips = [c for c in expanded_clips if not c.disabled]
+    assets = {a.id: a for a in project.assets}
+
+    def note(count, detail):
+        if count:
+            warnings.append(f"{count} {detail}")
+
+    note(sum(c.asset_id not in assets or assets[c.asset_id].source_missing for c in clips),
+         "段素材缺失或标记为离线，原片不可读时会跳过，请先重新关联。")
+    note(sum(clip_has_speed_curve(c) for c in clips),
+         "段曲线变速将改为等时长的平均速度，请在剪映核对动作和节拍。")
+    note(sum(not c.disabled for c in project.adjustment_clips),
+         "个调节层无法转换，色彩预还原也不含调节层。请重新调色或直接导出 MP4。")
+    note(sum(not c.disabled for c in project.effect_clips), "段特效轨效果需在剪映重新添加。")
+    note(sum(not c.disabled for c in project.sticker_clips), "个贴纸无法转换，请在剪映补加。")
+    note(sum(bool(c.keyframes) for c in clips), "段关键帧动画将变为静态变换，请重建运动轨迹。")
+    note(sum(c.mask.type != "none" for c in clips), "段蒙版无法转换，请重新遮挡并检查画面是否露出隐私。")
+    note(sum(c.chroma_key.enabled or c.transform.blend_mode != "normal" for c in clips),
+         "段色度抠像或混合模式需在剪映重新设置。")
+    note(sum(c.transform.fit_mode != "contain" for c in clips),
+         "段填充裁切或模糊背景设置不会传递，请核对画幅和画面边缘。")
+    note(sum(c.animation.in_type != "none" or c.animation.out_type != "none" or c.optical_flow for c in clips),
+         "段出入场动画或光流补帧设置不会传递，请重新设置。")
+
+    bakeable = unbaked = 0
+    sounds = []
+    for clip in clips:
+        asset = assets.get(clip.asset_id)
+        color = clip.color
+        # Match the video branches below. A packed alpha overlay is converted
+        # to ProRes instead of going through render_lut_baked_segment.
+        if (needs_baked_color_lut(color) or color.video_denoise > .02 or color.sharpness * 1.4 > .05
+                or max(color.vignette, color.beauty_smooth, color.beauty_whiten, color.beauty_rosy) > .02):
+            if (color.lut_enabled and color.lut_id and asset and asset.media_type != "image"
+                    and not (clip.track != "V1" and asset.alpha_packed)):
+                bakeable += 1
+            else:
+                unbaked += 1
+        if asset and (asset.media_type == "image" or not asset.has_audio):
+            continue
+        if clip.track != "V1" and (clip.sync_master_id or not clip.overlay_audio_enabled):
+            continue
+        duration = clip_effective_duration(clip)
+        if duration and clip.audio.mute_on_speedup and (clip.source_end - clip.source_start) / duration >= 1.5:
+            continue
+        sounds.append(clip)
+    if not bake_color:
+        note(bakeable, "段视频的 LUT 与片段调色不会随原片传递，可切换到「色彩预还原」保留画面效果。")
+    note(unbaked, "段调色或画质处理无法带入。图片、透明叠加素材和未启用 LUT 的片段需在剪映重做。")
+
+    def describe(flags, items):
+        return "、".join(f"{label} {count} 段" for label, check in flags
+                         if (count := sum(bool(check(item)) for item in items)))
+
+    voice = describe([
+        ("音高", lambda a: a.pitch_semitones), ("齿音抑制", lambda a: a.deess_strength),
+        ("变声", lambda a: a.voice_fx != "none"), ("降噪", lambda a: a.denoise_enabled),
+        ("风噪消减", lambda a: a.wind_reduction), ("人声增强", lambda a: a.voice_enhance),
+        ("声音淡入淡出", lambda a: a.fade_in or a.fade_out),
+        ("提前入声或延后出声", lambda a: a.audio_lead_in or a.audio_trail_out),
+    ], [c.audio for c in sounds])
+    if voice:
+        warnings.append(f"{voice}，草稿不保留这些声音处理。可另导出 WAV 替换剪映原声，避免叠音。")
+    independent = [a for a in project.bgm_clips + project.voiceover_clips if not a.disabled]
+    mix = describe([
+        ("音量关键帧", lambda a: a.volume_keyframes), ("均衡效果", lambda a: a.eq_preset != "none"),
+        ("淡入淡出", lambda a: a.fade_in or a.fade_out),
+        ("配乐循环", lambda a: getattr(a, "loop", False)),
+        ("人声避让", lambda a: getattr(a, "kind", "") == "bgm" and a.ducking_enabled),
+    ], independent)
+    if mix:
+        warnings.append(f"独立音轨的{mix}，请在剪映重新设置。")
+    tracks = {"V1_AUDIO" if c.track == "V1" else c.track for c in sounds}
+    tracks.update(f"A{a.track_index + 1}" for a in independent)
+    if any(not audible(project, track) for track in tracks):
+        warnings.append("视频内嵌音频的静音或独听状态可能不同，请检查剪映中是否出现多余声音。")
+    if tracks and (project.normalize_loudness or project.master_volume != 1 or any(
+            project.track_volumes.get(t, 1) != 1 or project.track_pans.get(t, 0) != 0 for t in tracks)):
+        warnings.append("调音台音量、声像与成片响度统一设置不写入草稿，请在剪映复核最终混音。")
+    note(sum(bool(t.text.strip()) for t in project.text_overlays),
+         "个标题或角标仅转为基础可编辑文字，请复核样式、位置和跟踪动画。")
+    if mapped_subs and (project.subtitle_style.animation != "none" or project.subtitle_track_styles or any(
+            s.get("style_override") or s.get("secondary_text") for s in mapped_subs)):
+        warnings.append("导入字幕时保留可编辑文字，分轨样式、逐词高亮和双语排版请在剪映复核。")
+    return warnings
+
+
 def export_to_jianying_draft(
     project: ProjectState,
     req: ExportJianyingRequest,
@@ -259,25 +361,15 @@ def export_to_jianying_draft(
       - T1..Tn editable native Jianying Text subtitle tracks + Title badges
       - Auto-generated draft_cover.jpg & safe registration into Jianying Pro draft index
     """
+    project = render_tracks(project)
     magnet_enabled = getattr(project, "magnet_enabled", True)
     expanded_clips = expand_compound_clips(project.clips)
     recompute_v1_timeline(expanded_clips, magnet_enabled)
-    active_v1 = [c for c in expanded_clips if c.track == "V1" and not c.disabled]
+    active_v1 = sorted((c for c in expanded_clips if c.track == "V1" and not c.disabled),
+                       key=lambda c: c.timeline_start)
     has_any_v_overlay = any(c.track != "V1" and not c.disabled for c in expanded_clips)
     if not active_v1 and not has_any_v_overlay:
         raise ValueError("时间轴上没有有效视频或图片片段可导出到剪映")
-
-    warnings = []
-    if getattr(project, "adjustment_clips", None):
-        warnings.append("调节层调色参数暂无法直接导入剪映草稿（建议改用直接导出 MP4 或色彩预还原模式）")
-    if getattr(project, "effect_clips", None):
-        warnings.append("特效轨（黑边/颗粒/抖动/RGB分离等）在剪映草稿中需手动补加")
-    if getattr(project, "sticker_clips", None):
-        warnings.append("贴纸轨在剪映草稿中暂不自动转换")
-    if any(getattr(c, "keyframes", None) for c in expanded_clips):
-        warnings.append("关键帧动画在剪映草稿中暂降级为静态变换")
-    if any(getattr(c, "mask", None) and c.mask.type != "none" for c in expanded_clips):
-        warnings.append("蒙版在剪映草稿中暂不自动映射")
 
     assets_by_id = {a.id: a for a in project.assets}
     pdir = project_dir(project.id)
@@ -356,6 +448,7 @@ def export_to_jianying_draft(
         )
 
     mapped_subs = map_subtitles_to_timeline(project) if req.include_subtitles else []
+    warnings = _draft_warnings(project, expanded_clips, req.log_mode == "lut_baked", mapped_subs)
     sub_track_indices = sorted({int(s.get("track_index", 0) or 0) for s in mapped_subs})
     sub_track_refs: Dict[int, object] = {}
     for ti in sub_track_indices:
@@ -387,9 +480,17 @@ def export_to_jianying_draft(
         return a_mat_cache[path]
 
     total_v1 = len(active_v1)
-    cursor_sec = 0.0
-    prev_v_seg: Optional[draft.VideoSegment] = None
     tr_map = _build_transition_map()
+    # The draft API requires disjoint ranges on a single track. Meet in the
+    # middle of each xfade and retain the unused halves as source handles.
+    starts = [c.timeline_start for c in active_v1]
+    ends = [c.timeline_start + clip_effective_duration(c) for c in active_v1]
+    overlaps = [0.0] * total_v1
+    for idx in range(total_v1 - 1):
+        overlap = ends[idx] - starts[idx + 1]
+        if overlap > 0:
+            overlaps[idx] = overlap
+            ends[idx] = starts[idx + 1] = (ends[idx] + starts[idx + 1]) / 2
 
     for idx, clip in enumerate(active_v1):
         asset = assets_by_id.get(clip.asset_id)
@@ -398,20 +499,23 @@ def export_to_jianying_draft(
         is_img = getattr(asset, "media_type", "video") == "image"
         crop_tuple = _build_crop_tuple(clip)
 
+        target_dur = ends[idx] - starts[idx]
+        if target_dur <= 0:
+            continue
         if is_img:
-            target_dur = max(0.2, clip_effective_duration(clip))
             src_dur = target_dur
             spd = 1.0
             s = 0.0
             e = target_dur
         else:
-            s = max(0.0, clip.source_start)
-            e = min(asset.duration, clip.source_end) if asset.duration > 0 else clip.source_end
+            spd = (clip.source_end - clip.source_start) / clip_effective_duration(clip)
+            s = max(0.0, clip.source_start + (starts[idx] - clip.timeline_start) * spd)
+            e = min(clip.source_end, s + target_dur * spd)
+            if asset.duration > 0:
+                e = min(asset.duration, e)
             src_dur = e - s
-            if src_dur < 0.05:
+            if src_dur <= 0:
                 continue
-            target_dur = clip_effective_duration(clip)
-            spd = max(0.25, min(8.0, src_dur / max(0.05, target_dur)))
 
         if progress_cb:
             pct = 10.0 + (idx / max(1, total_v1)) * 68.0
@@ -441,8 +545,7 @@ def export_to_jianying_draft(
             v_mat = get_v_mat(asset.source_path, crop_tuple)
             v_src_range = draft.trange_seconds(0.0 if is_img else s, duration=src_dur)
 
-        seg_start = clip.timeline_start if not magnet_enabled else cursor_sec
-        target_range = draft.trange_seconds(seg_start, duration=target_dur)
+        target_range = draft.trange_seconds(starts[idx], end=ends[idx])
 
         # Determine audio routing: if asset has separated stems, mute video track and populate A1 + A2!
         clip_has_stems = bool(
@@ -475,21 +578,17 @@ def export_to_jianying_draft(
             v_mat,
             target_range,
             source_timerange=v_src_range,
-            speed=spd,
             volume=vid_vol,
             clip_settings=clip_settings,
         )
-        # Apply Jianying seam transition on previous V1 segment when configured
-        if prev_v_seg is not None and clip.transition_in and clip.transition_in.type in tr_map:
-            try:
-                prev_v_seg.add_transition(
-                    tr_map[clip.transition_in.type],  # type: ignore[arg-type]
-                    duration=f"{clip.transition_in.duration:.2f}s",
-                )
-            except Exception:
-                pass
+        # pyJianYingDraft registers the transition when adding its owner.
+        if overlaps[idx] > 0.0001:
+            transition = tr_map.get(active_v1[idx + 1].transition_in.type)
+            if transition is not None:
+                v_seg.add_transition(transition, duration=round(overlaps[idx] * 1_000_000))
+            else:
+                warnings.append(f"第 {idx + 1} 处转场无法映射，已保留切点")
         script.add_segment(v_seg, track=v1_ref)
-        prev_v_seg = v_seg
 
         # Populate A1 (Vocals) and A2 (Background) independently!
         if clip_has_stems and not mute_speed:
@@ -505,24 +604,19 @@ def export_to_jianying_draft(
                 get_a_mat(asset.vocals_wav_path),  # type: ignore[arg-type]
                 target_range,
                 source_timerange=a_src_range,
-                speed=spd,
                 volume=max(0.0, min(2.0, v_vol)),
             )
             bg_seg = draft.AudioSegment(
                 get_a_mat(asset.background_wav_path),  # type: ignore[arg-type]
                 target_range,
                 source_timerange=a_src_range,
-                speed=spd,
                 volume=max(0.0, min(2.0, b_vol)),
             )
             script.add_segment(voc_seg, track=a1_ref)
             script.add_segment(bg_seg, track=a2_ref)
 
-        cursor_sec += target_dur
-
     # V2..V8 Overlay Video & Photo Tracks (full parity: LUT baking, separated stems, alpha-packed, crop & transforms!)
     ov_stem_refs: Dict[str, Tuple[object, object]] = {}
-    max_overlay_end = 0.0
     for bclip in active_v_overlays:
         target_v_ref = overlay_v_refs.get(bclip.track)
         if target_v_ref is None:
@@ -533,21 +627,22 @@ def export_to_jianying_draft(
         b_is_img = getattr(b_asset, "media_type", "video") == "image"
         b_crop = _build_crop_tuple(bclip)
         if b_is_img:
-            bdur = max(0.2, clip_effective_duration(bclip))
+            bdur = clip_effective_duration(bclip)
             bs = 0.0
             b_src_dur = bdur
             bspd = 1.0
         else:
             bs = max(0.0, bclip.source_start)
             be = min(b_asset.duration, bclip.source_end) if b_asset.duration > 0 else bclip.source_end
-            if be - bs < 0.05:
+            if be <= bs:
                 continue
             b_src_dur = be - bs
             bdur = clip_effective_duration(bclip)
-            bspd = max(0.25, min(8.0, b_src_dur / max(0.05, bdur)))
+            bspd = b_src_dur / bdur
 
         b_start_sec = max(0.0, bclip.timeline_start)
-        max_overlay_end = max(max_overlay_end, b_start_sec + bdur)
+        if bdur <= 0:
+            continue
         b_target_range = draft.trange_seconds(b_start_sec, duration=bdur)
 
         b_src_path = b_asset.source_path
@@ -579,6 +674,7 @@ def export_to_jianying_draft(
             not b_is_img
             and b_asset.has_audio
             and not b_mute_speed
+            and not bclip.sync_master_id
             and bool(getattr(bclip, "overlay_audio_enabled", True))
         )
         b_has_stems = bool(
@@ -639,8 +735,6 @@ def export_to_jianying_draft(
                 track=ov_b_ref,
             )
 
-    total_timeline_dur = max(cursor_sec, max_overlay_end)
-
     # Independent Multi-Track Audio Clips (BGM / SFX / Extracted / Voiceover on A1..A8)
     for bgm in project.bgm_clips:
         if getattr(bgm, "disabled", False) or not Path(bgm.file_path).exists():
@@ -650,11 +744,11 @@ def export_to_jianying_draft(
         if t_ref_a is None:
             continue
         ms = max(0.0, bgm.source_start)
-        me = bgm.source_end if bgm.source_end > ms else bgm.duration
+        me = audio_source_end(bgm)
         m_spd = max(0.5, min(3.0, float(getattr(bgm, "speed", 1.0) or 1.0)))
-        src_span = max(0.1, me - ms)
-        mdur = min(src_span / m_spd, max(0.5, total_timeline_dur - bgm.timeline_start))
-        if mdur < 0.1:
+        src_span = me - ms
+        mdur = src_span / m_spd
+        if mdur <= 0:
             continue
         m_seg = draft.AudioSegment(
             get_a_mat(bgm.file_path),
@@ -673,10 +767,12 @@ def export_to_jianying_draft(
         if t_ref_a is None:
             continue
         vs = max(0.0, float(getattr(vo, "source_start", 0.0) or 0.0))
-        ve = float(getattr(vo, "source_end", 0.0) or 0.0)
+        ve = audio_source_end(vo)
         v_spd = max(0.5, min(3.0, float(getattr(vo, "speed", 1.0) or 1.0)))
-        v_src = max(0.1, (ve - vs) if ve > vs + 0.05 else vo.duration)
-        vdur = max(0.1, v_src / v_spd)
+        v_src = ve - vs
+        if v_src <= 0:
+            continue
+        vdur = v_src / v_spd
         vo_seg = draft.AudioSegment(
             get_a_mat(vo.file_path),
             draft.trange_seconds(max(0.0, vo.timeline_start), duration=vdur),
@@ -757,13 +853,14 @@ def export_to_jianying_draft(
         progress_cb(92, "正在保存剪映草稿并生成封面...")
 
     script.save()
+    duration_sec = script.duration / 1_000_000
     draft_path = root_dir / draft_name
     cover_path = _generate_draft_cover(project, active_v1, assets_by_id, draft_path)
     registered = _sync_draft_meta_and_register(
         root_dir=root_dir,
         draft_path=draft_path,
         draft_name=draft_name,
-        duration_sec=cursor_sec,
+        duration_sec=duration_sec,
         cover_path=cover_path,
         register_in_jianying=bool(getattr(req, "register_in_jianying", True)),
     )
@@ -786,6 +883,6 @@ def export_to_jianying_draft(
         "registered_in_jianying": registered,
         "cover_path": str(cover_path) if cover_path else None,
         "srt_path": str(srt_copy) if srt_copy else None,
-        "duration": round(cursor_sec, 2),
+        "duration": round(duration_sec, 2),
         "warnings": warnings,
     }

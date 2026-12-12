@@ -27,6 +27,8 @@ from inspection_schemas import (
 )
 from models import MediaAsset, ProjectState
 from planning.edit_plan_schema import split_validation_issues, validate_edit_plan
+from planning.story_cut import choose_story, content_windows, fit_story_windows, refine_windows, source_captions, thumbnail_url
+from planning.story_finish import choose_finish
 from planning.shot_selector import (
     _tag_affinity,
     estimate_planned_duration_sec,
@@ -504,11 +506,18 @@ def generate_edit_plan(
     if orphan_count > 0:
         warnings.append(f"已忽略 {orphan_count} 个关联素材已从工程移除的孤立片段。")
 
-    selected, select_warnings = select_shots_for_plan(valid_segments, req)
+    story = req.story_mode or bool(req.story_brief.strip()) or req.target_aspect != "auto" or req.refine_moments or req.duration_mode=="content"
+    reasons, story_settings = {}, {}
+    if story:
+        selected, reasons, story_settings, select_warnings = choose_story(project, valid_segments, req)
+    else:
+        selected, select_warnings = select_shots_for_plan(valid_segments, req)
     warnings.extend(select_warnings)
 
     plan_id = f"plan_{uuid.uuid4().hex[:10]}"
     seq_name = (req.sequence_name or "").strip() or f"AI粗剪·{profile.label_zh}({int(round(req.target_duration_sec))}s)"
+    if story and not (req.sequence_name or "").strip():
+        seq_name = f"AI故事·{profile.label_zh}" + ("" if req.content_first else f"（{req.target_duration_sec:g}秒）")
 
     if not selected:
         return EditPlan(
@@ -523,6 +532,7 @@ def generate_edit_plan(
                 "fps": project.fps,
                 "vlog_profile": profile.mode,
                 "ordering_strategy": profile.ordering_strategy,
+                **story_settings,
             },
             selected_segments=[],
             clips=[],
@@ -545,7 +555,7 @@ def generate_edit_plan(
     # Optional V2 B-roll split in talking_head mode when long V1 speech anchors exist
     v1_candidates = list(selected)
     v2_broll_candidates: List[SceneSegment] = []
-    if profile.allow_v2_broll and len(selected) >= 4:
+    if not story and profile.allow_v2_broll and len(selected) >= 4:
         speech_clips = [s for s in selected if s.has_speech]
         non_speech_brolls = [
             s
@@ -571,12 +581,15 @@ def generate_edit_plan(
                 v1_candidates = [s for s in selected if s.segment_id not in v2_ids]
 
     # Order & optimize V1 sequence (Section 7.3)
-    ordered_v1 = _order_and_optimize_segments(v1_candidates, assets_by_id, profile)
+    ordered_v1 = v1_candidates if story else _order_and_optimize_segments(v1_candidates, assets_by_id, profile)
 
     # Compute gentle per-clip windows & fit to target_duration_sec
     v1_windows: List[Tuple[int, int, bool]] = []
     for seg in ordered_v1:
         win_s, win_e, user_trimmed = resolve_segment_window_us(seg)
+        if story and user_trimmed:
+            v1_windows.append((win_s, win_e, True))
+            continue
         if seg.media_type == "image":
             img_sec = max(profile.min_clip_sec, min(profile.ideal_clip_sec, us_to_sec(win_e - win_s) or 3.5))
             v1_windows.append((0, sec_to_us(img_sec), user_trimmed))
@@ -590,7 +603,21 @@ def generate_edit_plan(
     # Proportional gentle duration scaling if total V1 exceeds target_duration_sec * 1.06
     total_v1_raw = sum(us_to_sec(e - s) for s, e, _ in v1_windows)
     target_sec = float(req.target_duration_sec)
-    if total_v1_raw > target_sec * 1.06 and len(ordered_v1) > 0:
+    if story:
+        transitions = [
+            _assign_transition(i, len(ordered_v1), ordered_v1[i-1] if i else None, seg, profile, req.transition_style)
+            for i, seg in enumerate(ordered_v1)
+        ]
+        if req.content_first:
+            ordered_v1, v1_windows = content_windows(ordered_v1, v1_windows, profile, _trim_window_for_target,
+                                                     story_settings["dialogue_ranges"], warnings)
+        else:
+            v1_windows = fit_story_windows(ordered_v1, v1_windows, profile, target_sec,
+                                           transitions, _trim_window_for_target, story_settings["dialogue_ranges"])
+        if req.refine_moments:
+            story_settings["refined_count"] = refine_windows(
+                ordered_v1, v1_windows, assets_by_id, reasons, req, warnings)
+    elif total_v1_raw > target_sec * 1.06 and len(ordered_v1) > 0:
         excess = total_v1_raw - target_sec
         # Compute trimmable slack per clip (protect speech & user-trimmed clips more gently)
         slacks: List[float] = []
@@ -627,6 +654,7 @@ def generate_edit_plan(
     cursor = 0.0
     prev_dur = 0.0
     n_v1 = len(ordered_v1)
+    caption_project = project.model_copy(update={"subtitles": source_captions(project)}) if story else project
 
     for idx, (seg, (ws, we, _ut)) in enumerate(zip(ordered_v1, v1_windows)):
         asset = assets_by_id.get(seg.asset_id)
@@ -665,7 +693,7 @@ def generate_edit_plan(
         prev_dur = dur
 
         audio_pol = _assign_audio_policy(seg, profile, "V1")
-        sub_ids = _match_subtitle_ids(project, seg.asset_id, src_s, src_e)
+        sub_ids = _match_subtitle_ids(caption_project, seg.asset_id, src_s, src_e)
         for sid in sub_ids:
             if sid not in seen_sub_ids:
                 seen_sub_ids.add(sid)
@@ -690,11 +718,20 @@ def generate_edit_plan(
                 transition_in=tr_type,  # type: ignore[arg-type]
                 transition_duration=round(tr_dur, 3),
                 subtitle_ids=sub_ids,
-                reason=_clip_reason(seg, role, profile, "V1"),
+                reason=reasons.get(seg.segment_id) or _clip_reason(seg, role, profile, "V1"),
+                thumbnail_url=thumbnail_url(project.id, asset, ws, we) if story and asset else "",
             )
         )
 
     estimated_duration_sec = round(cursor, 3)
+    if story:
+        if req.content_first:
+            target_sec = estimated_duration_sec
+        choose_finish(project, ordered_v1, clips_out, estimated_duration_sec, req, story_settings, warnings)
+    if story and estimated_duration_sec < target_sec - 0.5:
+        warnings.append(f"符合条件的可用片段按当前节奏只能剪到 {estimated_duration_sec:g} 秒。可放宽主题或画幅。")
+    if story and estimated_duration_sec > target_sec + 0.5:
+        warnings.append("为保留人工入出点和最短镜头长度，方案超过目标时长。可移除部分镜头。")
 
     # Optionally overlay V2 B-roll suggestions cleanly onto long V1 speech segments
     if v2_broll_candidates:
@@ -767,6 +804,22 @@ def generate_edit_plan(
         + (f"，已自动关联 {len(all_subtitle_refs)} 条工程字幕" if all_subtitle_refs else ""),
     ]
 
+    if story:
+        explanation_parts = [
+            f"按{'故事描述' if req.story_brief.strip() else '拍摄顺序'}从 {unique_assets} 个素材选出 {n_v1} 镜，"
+            f"预计 {estimated_duration_sec:g} 秒" + ("，按内容定长" if req.content_first else f"，目标 {target_sec:g} 秒"),
+            f"已保留 {keep_cnt} 镜，待定 {maybe_cnt} 镜，未审阅 {unrev_cnt} 镜",
+        ]
+        if req.refine_moments:
+            explanation_parts.append(f"依据代理画面变化调整了 {story_settings['refined_count']} 镜的入出点")
+        story_settings["auto_subtitles"] = req.auto_subtitles
+        if req.auto_subtitles:
+            from planning.story_subtitles import caption_shots
+            caption_shots(project, clips_out, warnings)
+            added = [s.id for c in clips_out for s in c.generated_subtitles]
+            all_subtitle_refs.extend(added)
+            explanation_parts.append(f"共关联 {len(all_subtitle_refs)} 条字幕，其中本机识别 {len(added)} 条")
+
     plan = EditPlan(
         plan_id=plan_id,
         project_id=project.id,
@@ -782,6 +835,7 @@ def generate_edit_plan(
             "ordering_strategy": profile.ordering_strategy,
             "v1_clip_count": n_v1,
             "v2_clip_count": v2_cnt,
+            **story_settings,
         },
         selected_segments=[c.segment_id for c in clips_out],
         clips=clips_out,
@@ -797,13 +851,15 @@ def generate_edit_plan(
         },
         subtitle_references=all_subtitle_refs,
         warnings=warnings,
-        explanation="；".join(explanation_parts) + "。",
+        explanation=("。" if story else "；").join(explanation_parts) + "。",
         created_at=_now_iso(),
     )
 
     # Self-validate so returned EditPlan always surfaces any structural advisories
     val_issues = validate_edit_plan(plan, project, segments=valid_segments)
     _val_errs, val_warns = split_validation_issues(val_issues)
+    if story and _val_errs:
+        raise ValueError("故事粗剪未通过校验。" + " ".join(_val_errs[:3]))
     for w in val_warns:
         if w not in plan.warnings:
             plan.warnings.append(w)

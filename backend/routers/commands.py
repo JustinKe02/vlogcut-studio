@@ -4,9 +4,13 @@ and Local Offline Natural-Language Intent Parsing (`backend/routers/commands.py`
 """
 from __future__ import annotations
 
+from functools import lru_cache
+from io import BytesIO
+from pathlib import Path
+from threading import BoundedSemaphore
 from typing import Any, Dict
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Response
 
 from agent.command_adapter import (
     RevisionConflictError,
@@ -25,6 +29,38 @@ from planning.timeline_planner import generate_edit_plan
 from services.storage import load_project
 
 router = APIRouter(prefix="/api/projects/{project_id}", tags=["planning-and-commands"])
+
+
+_thumbnail_slots = BoundedSemaphore(2)
+
+
+@lru_cache(maxsize=128)
+def _thumbnail(source: str, modified_ns: int, time_ms: int) -> bytes:
+    from media.keyframe import _extract_video_frame_pil
+
+    with _thumbnail_slots:
+        frame = _extract_video_frame_pil(source, time_ms / 1000)
+    if frame is None:
+        raise HTTPException(status_code=404, detail="无法读取该时刻的画面")
+    frame.thumbnail((384, 288))
+    data = BytesIO()
+    frame.save(data, format="JPEG", quality=84)
+    return data.getvalue()
+
+
+@router.get("/planning/thumbnail/{asset_id}")
+def api_plan_thumbnail(project_id: str, asset_id: str, time_ms: int = Query(ge=0)):
+    """Decode only visible preview cards, never during pure plan generation."""
+    from media.analysis_source import resolve_analysis_source
+    try:
+        asset = next((a for a in load_project(project_id).assets if a.id == asset_id), None)
+        if not asset or asset.media_type != "video" or asset.source_missing or time_ms > asset.duration * 1000:
+            raise HTTPException(status_code=404, detail="预览时刻超出素材范围或素材不可用")
+        path = resolve_analysis_source(asset)
+        data = _thumbnail(path, Path(path).stat().st_mtime_ns, time_ms)
+    except OSError as exc:
+        raise HTTPException(status_code=404, detail="素材或代理不可用") from exc
+    return Response(data, media_type="image/jpeg", headers={"Cache-Control": "private, no-cache"})
 
 
 @router.post("/planning/edit-plan")

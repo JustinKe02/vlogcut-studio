@@ -1,3 +1,4 @@
+import { ensureTimelineSaved } from '../store/editorStore'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, Crop, Download, FlipHorizontal2, RotateCcw, RotateCw, X } from 'lucide-react'
 import { api } from '../api/client'
@@ -323,7 +324,7 @@ export const CropModal: React.FC = () => {
     if (!isImage) return
     setSavingImage(true)
     try {
-      await api.saveProject(project)
+      await ensureTimelineSaved(project)
       const res = await api.cropSaveImage(project.id, asset.id, {
         top: round4(top),
         bottom: round4(bottom),

@@ -3,7 +3,7 @@ Adaptive keyframe extraction & 64-bit DCT perceptual hashing (pHash).
 
 - `compute_dct_phash`: 32x32 grayscale -> 2D DCT (scipy.fft.dct) -> top-left 8x8
   excluding DC -> compare vs AC median -> 16-char lowercase hex string.
-- `extract_adaptive_keyframes`: extracts 1..5 representative JPEG keyframes
+- `extract_adaptive_keyframes`: extracts 1..8 representative JPEG keyframes
   (max width 640px, quality=85) per SceneSegment under
   `projects/<pid>/inspection/keyframes/<segment_id>_f<idx>.jpg` and updates
   `seg.keyframe_paths` and `seg.keyframe_urls`.
@@ -11,10 +11,12 @@ Adaptive keyframe extraction & 64-bit DCT perceptual hashing (pHash).
 from __future__ import annotations
 
 import io
+import math
 import os
 import subprocess
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image, ImageOps
@@ -25,6 +27,8 @@ from inspection_schemas import FrameAnalysis, SceneSegment, sec_to_us, us_to_sec
 from models import MediaAsset
 from services.storage import project_dir
 from services.tasks import TaskCancelledError
+
+from .analysis_source import resolve_analysis_source
 
 KEYFRAME_MAX_WIDTH = 640
 KEYFRAME_JPEG_QUALITY = 85
@@ -83,7 +87,8 @@ def _select_sample_fractions(seg: SceneSegment) -> List[float]:
     Adaptive keyframe placement inside a segment:
     - Images or shots <= 3.5s: 1 frame (midpoint 50%)
     - Shots <= 10s: 2 frames (25%, 75%), or 3 frames if high motion & >= 5s
-    - Longer shots (> 10s): 3-5 frames depending on duration and motion intensity
+    - Longer shots (> 10s): cover each 3-4s interval, up to the vision loader's
+      eight-frame budget. Use bin centres so both ends of a long take are sampled.
     """
     if seg.media_type == "image":
         return [0.0]
@@ -96,17 +101,9 @@ def _select_sample_fractions(seg: SceneSegment) -> List[float]:
             return [0.20, 0.50, 0.80]
         return [0.25, 0.75]
 
-    if dur <= 16.0:
-        n_frames = 3
-    elif dur <= 22.0:
-        n_frames = 4
-    else:
-        n_frames = 5
-
-    if seg.motion_intensity >= 0.30:
-        n_frames = min(5, n_frames + 1)
-
-    return [round(float(x), 4) for x in np.linspace(0.12, 0.88, n_frames)]
+    stride = 3.0 if seg.motion_intensity >= 0.30 else 4.0
+    n_frames = min(8, math.ceil(dur / stride))
+    return [(i + 0.5) / n_frames for i in range(n_frames)]
 
 
 def _resize_for_keyframe(img: Image.Image) -> Image.Image:
@@ -118,53 +115,66 @@ def _resize_for_keyframe(img: Image.Image) -> Image.Image:
     return rgb
 
 
+class _VideoSampler:
+    """Reuse a single PyAV decoder and seek by presentation time, not frame number."""
+
+    def __init__(self, stack: ExitStack, source: str) -> None:
+        import av
+
+        self.container = stack.enter_context(av.open(source))
+        self.stream = next(
+            s for s in self.container.streams.video if not (s.disposition & s.disposition.attached_pic)
+        )
+        self.stream.thread_count = 2
+        self.origin = self.stream.start_time or 0
+        self.time_base = float(self.stream.time_base)
+        if self.time_base <= 0:
+            raise ValueError("Missing video time base")
+
+    def sample(self, timestamp: float, end: float) -> Optional[Tuple[Image.Image, float]]:
+        pts = self.origin + math.floor(timestamp / self.time_base)
+        self.container.seek(pts, stream=self.stream)
+        for frame in self.container.decode(self.stream):
+            if frame.pts is None:
+                continue
+            actual = (frame.pts - self.origin) * self.time_base
+            if actual < timestamp - 1e-6:
+                continue
+            if actual >= end or actual > timestamp + 0.25:
+                return None
+            # PyAV exposes the display matrix but does not apply it on decode.
+            # FFmpeg fallback handles old PyAV releases and unusual rotations.
+            rotation = frame.rotation % 360
+            if rotation % 90:
+                return None
+            display_width = frame.height if rotation % 180 else frame.width
+            ratio = min(1.0, KEYFRAME_MAX_WIDTH / display_width)
+            resized = frame.reformat(
+                width=max(1, round(frame.width * ratio)),
+                height=max(1, round(frame.height * ratio)),
+                format="rgb24",
+            )
+            img = resized.to_image()
+            if rotation:
+                img = img.rotate(rotation, expand=True)
+            return img, actual
+        return None
+
+
 def _extract_video_frame_pil(src_path: str, timestamp_sec: float) -> Optional[Image.Image]:
     """Extract a single frame at `timestamp_sec` via FFmpeg into a PIL Image."""
     creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     ts = max(0.0, float(timestamp_sec))
 
-    # Fast input seek first; fall back to accurate seek or slight rewind near EOF
-    attempts = [
-        [
-            FFMPEG_BIN,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-ss",
-            f"{ts:.3f}",
-            "-i",
-            src_path,
-            "-frames:v",
-            "1",
-            "-vf",
-            f"scale='min({KEYFRAME_MAX_WIDTH},iw)':-2",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "bmp",
-            "-",
-        ],
-        [
-            FFMPEG_BIN,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            src_path,
-            "-ss",
-            f"{max(0.0, ts - 0.15):.3f}",
-            "-frames:v",
-            "1",
-            "-vf",
-            f"scale='min({KEYFRAME_MAX_WIDTH},iw)':-2",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "bmp",
-            "-",
-        ],
-    ]
-    for cmd in attempts:
+    # Keep both seeks before the input: decoding a long clip from frame zero
+    # for a near-EOF retry can exceed the timeout even for a healthy source.
+    for seek in (ts, max(0.0, ts - 0.15)):
+        cmd = [
+            FFMPEG_BIN, "-hide_banner", "-loglevel", "error",
+            "-ss", f"{seek:.3f}", "-i", src_path, "-map", "0:V:0",
+            "-frames:v", "1", "-vf", f"scale='min({KEYFRAME_MAX_WIDTH},iw)':-2",
+            "-f", "image2pipe", "-vcodec", "bmp", "-",
+        ]
         try:
             proc = subprocess.run(
                 cmd,
@@ -207,9 +217,6 @@ def extract_adaptive_keyframes(
     kf_dir.mkdir(parents=True, exist_ok=True)
     src_path = Path(asset.source_path)
 
-    result: Dict[str, List[FrameAnalysis]] = {}
-    total = max(1, len(segments))
-
     # Pre-load image asset once if applicable
     cached_image: Optional[Image.Image] = None
     is_image_asset = asset.media_type == "image" or (
@@ -222,6 +229,31 @@ def extract_adaptive_keyframes(
         except Exception:
             cached_image = None
 
+    with ExitStack() as stack:
+        sampler = None
+        if not is_image_asset and src_path.is_file() and segments:
+            try:
+                sampler = _VideoSampler(stack, resolve_analysis_source(asset))
+            except (ImportError, OSError, ValueError, StopIteration, AttributeError, TypeError):
+                pass  # Fall back to FFmpeg with the original file.
+        return _collect_keyframes(
+            project_id, asset, segments, kf_dir, cached_image, sampler, progress_cb, cancel_check,
+        )
+
+
+def _collect_keyframes(
+    project_id: str,
+    asset: MediaAsset,
+    segments: List[SceneSegment],
+    kf_dir: Path,
+    cached_image: Optional[Image.Image],
+    sampler: Optional[_VideoSampler],
+    progress_cb: Optional[Callable[[float, str], None]],
+    cancel_check: Optional[Callable[[], bool]],
+) -> Dict[str, List[FrameAnalysis]]:
+    src_path = Path(asset.source_path)
+    result: Dict[str, List[FrameAnalysis]] = {}
+    total = max(1, len(segments))
     for seg_idx, seg in enumerate(segments):
         if cancel_check and cancel_check():
             raise TaskCancelledError("任务已取消")
@@ -255,8 +287,17 @@ def extract_adaptive_keyframes(
                 if dur_sec > 0.08:
                     raw_ts = min(raw_ts, max(start_sec, end_sec - 0.04))
                 ts_sec = max(0.0, raw_ts)
+                pil_img = None
+                if sampler is not None:
+                    try:
+                        sample = sampler.sample(ts_sec, end_sec)
+                        if sample is not None:
+                            pil_img, ts_sec = sample
+                    except (OSError, ValueError, AttributeError, RuntimeError):
+                        sampler = None
+                if pil_img is None and src_path.is_file():
+                    pil_img = _extract_video_frame_pil(str(src_path), ts_sec)
                 ts_us = sec_to_us(ts_sec)
-                pil_img = _extract_video_frame_pil(str(src_path), ts_sec) if src_path.is_file() else None
 
             if pil_img is None:
                 continue

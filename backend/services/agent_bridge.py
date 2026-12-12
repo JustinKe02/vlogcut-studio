@@ -5,6 +5,7 @@ import threading
 import time
 import uuid
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -33,11 +34,13 @@ from services.media import render_export_mp4, save_cropped_image_file
 from services.separator import separate_asset_audio
 from services.storage import (
     clip_effective_duration,
+    commit_separation,
+    commit_transcription,
     list_projects,
     load_project,
     map_subtitles_to_timeline,
     recompute_v1_timeline,
-    save_project,
+    save_editor_project,
 )
 from services.tasks import task_manager
 from services.transcriber import transcribe_asset
@@ -570,6 +573,37 @@ def _launch_jianying_local() -> Dict[str, Any]:
         return {"ok": False, "path": exe, "message": f"启动剪映失败: {exc}"}
 
 
+def _save_agent_edits(project: ProjectState) -> None:
+    if isinstance(save_editor_project(project, project.revision), dict):
+        raise ValueError("执行指令期间工程已更新，已保留最新结果，请刷新后重试")
+
+
+def _agent_audio_worker(original: ProjectState, ids: List[str], action: str, options: Dict[str, Any], cb):
+    """Keep the submitted inputs fixed, then write back only the completed fields."""
+    for idx, aid in enumerate(ids):
+        asset = next((a for a in original.assets if a.id == aid and a.has_audio), None)
+        if not asset:
+            continue
+
+        def progress(pct, msg, i=idx):
+            cb((i + pct / 100.0) / len(ids) * 100.0, msg)
+
+        if action == "run_transcribe":
+            subs = transcribe_asset(
+                asset,
+                model_size=str(options.get("model_size") or "medium"),
+                language=str(options.get("language") or "zh"),
+                progress_cb=progress,
+            )
+            commit_transcription(original, asset, subs)
+        else:
+            paths = separate_asset_audio(
+                original.id, asset, quality=str(options.get("quality") or "fast"), progress_cb=progress
+            )
+            commit_separation(original.id, asset, *paths)
+    return {"asset_count": len(ids)}
+
+
 def execute_agent_request(req: AgentExecuteRequest) -> Dict[str, Any]:
     """Execute one or a batch of AI control commands against the live VlogCut Studio project."""
     action_items: List[AgentActionItem] = []
@@ -644,22 +678,7 @@ def execute_agent_request(req: AgentExecuteRequest) -> Dict[str, Any]:
             seq_name = str(p.get("name") or f"AI时间线_{datetime.now().strftime('%H%M')}").strip()
             copy_cur = bool(p.get("copy_current", False))
             cur_id = project.active_sequence_id or "seq_main"
-            cur_snap = TimelineSequence(
-                id=cur_id,
-                name=project.active_sequence_name or "时间线01",
-                clips=[c.model_copy(deep=True) for c in project.clips],
-                bgm_clips=[b.model_copy(deep=True) for b in project.bgm_clips],
-                voiceover_clips=[v.model_copy(deep=True) for v in project.voiceover_clips],
-                text_overlays=[o.model_copy(deep=True) for o in project.text_overlays],
-                adjustment_clips=[a.model_copy(deep=True) for a in project.adjustment_clips],
-                effect_clips=[e.model_copy(deep=True) for e in project.effect_clips],
-                sticker_clips=[s.model_copy(deep=True) for s in project.sticker_clips],
-                markers=[m.model_copy(deep=True) for m in project.markers],
-                subtitles=[s.model_copy(deep=True) for s in project.subtitles],
-                video_track_count=project.video_track_count,
-                audio_track_count=project.audio_track_count,
-                subtitle_track_count=project.subtitle_track_count,
-            )
+            cur_snap = project.snapshot_sequence()
             existing = list(project.sequences or [])
             if any(s.id == cur_id for s in existing):
                 existing = [cur_snap if s.id == cur_id else s for s in existing]
@@ -680,6 +699,7 @@ def execute_agent_request(req: AgentExecuteRequest) -> Dict[str, Any]:
                 project.effect_clips = []
                 project.sticker_clips = []
                 project.markers = []
+                project.subtitles = []
             project_mutated = True
             summaries.append(f"新建时间线「{seq_name}」")
             results.append({"action": act, "ok": True, "sequence_id": new_id, "name": seq_name})
@@ -1018,19 +1038,7 @@ def execute_agent_request(req: AgentExecuteRequest) -> Dict[str, Any]:
             if p.get("create_new_sequence", False):
                 seq_name = str(p.get("sequence_name") or f"AI初剪_{datetime.now().strftime('%H%M')}")
                 cur_id = project.active_sequence_id or "seq_main"
-                cur_snap = TimelineSequence(
-                    id=cur_id,
-                    name=project.active_sequence_name or "时间线01",
-                    clips=[c.model_copy(deep=True) for c in project.clips],
-                    bgm_clips=[b.model_copy(deep=True) for b in project.bgm_clips],
-                    voiceover_clips=[v.model_copy(deep=True) for v in project.voiceover_clips],
-                    text_overlays=[o.model_copy(deep=True) for o in project.text_overlays],
-                    adjustment_clips=[a.model_copy(deep=True) for a in project.adjustment_clips],
-                    effect_clips=[e.model_copy(deep=True) for e in project.effect_clips],
-                    sticker_clips=[s.model_copy(deep=True) for s in project.sticker_clips],
-                    markers=[m.model_copy(deep=True) for m in project.markers],
-                    subtitles=[s.model_copy(deep=True) for s in project.subtitles],
-                )
+                cur_snap = project.snapshot_sequence()
                 existing = list(project.sequences or [])
                 if any(s.id == cur_id for s in existing):
                     existing = [cur_snap if s.id == cur_id else s for s in existing]
@@ -1197,73 +1205,23 @@ def execute_agent_request(req: AgentExecuteRequest) -> Dict[str, Any]:
             results.append({"action": act, "ok": True, "marker_id": mk.id})
             continue
 
-        if act == "run_transcribe":
-            aids = [str(x) for x in (p.get("asset_ids") or [a.id for a in project.assets if a.has_audio])]
-            model_size = str(p.get("model_size") or "medium")
-            lang = str(p.get("language") or "zh")
+        if act in ("run_transcribe", "run_separate_audio"):
+            aids = list(dict.fromkeys(str(x) for x in (p.get("asset_ids") or [a.id for a in project.assets if a.has_audio])))
             if project_mutated:
-                recompute_v1_timeline(project.clips, getattr(project, "magnet_enabled", True))
-                save_project(project)
+                _save_agent_edits(project)
                 project_mutated = False
-
-            def _tr_job(cb):
-                proj_cur = load_project(project.id)
-                total = max(1, len(aids))
-                for idx_a, aid in enumerate(aids):
-                    a = next((x for x in proj_cur.assets if x.id == aid), None)
-                    if not a or not a.has_audio:
-                        continue
-                    segs = transcribe_asset(
-                        a,
-                        model_size=model_size,
-                        language=lang,
-                        progress_cb=lambda pct, msg, ii=idx_a: cb((ii + pct / 100.0) / total * 100.0, msg),
-                    )
-                    proj_cur.subtitles = [s for s in proj_cur.subtitles if s.asset_id != aid] + segs
-                    a.transcription_status = "done"
-                    save_project(proj_cur)
-                return {"asset_count": len(aids)}
-
-            t = task_manager.submit(kind="transcribe", project_id=project.id, title="AI 触发语音转字幕", fn=_tr_job)
-            summaries.append(f"启动语音转字幕 ({len(aids)} 个素材)")
-            results.append({"action": act, "ok": True, "task": t})
-            continue
-
-        if act == "run_separate_audio":
-            aids = [str(x) for x in (p.get("asset_ids") or [a.id for a in project.assets if a.has_audio])]
-            qual = str(p.get("quality") or "fast")
-
-            def _sep_job(cb):
-                proj_cur = load_project(project.id)
-                total = max(1, len(aids))
-                for idx_a, aid in enumerate(aids):
-                    a = next((x for x in proj_cur.assets if x.id == aid), None)
-                    if not a or not a.has_audio:
-                        continue
-                    voc_p, bg_p, model_name = separate_asset_audio(
-                        proj_cur.id,
-                        a,
-                        quality=qual,
-                        progress_cb=lambda pct, msg, ii=idx_a: cb((ii + pct / 100.0) / total * 100.0, msg),
-                    )
-                    a.vocals_wav_path = str(voc_p)
-                    a.background_wav_path = str(bg_p)
-                    a.vocals_url = f"/api/projects/{proj_cur.id}/files/audio/{voc_p.name}"
-                    a.background_url = f"/api/projects/{proj_cur.id}/files/audio/{bg_p.name}"
-                    a.separation_status = "done"
-                    a.separation_model = model_name
-                    save_project(proj_cur)
-                return {"asset_count": len(aids)}
-
-            t = task_manager.submit(kind="separate", project_id=project.id, title="AI 触发人声分离", fn=_sep_job)
-            summaries.append(f"启动人声/背景分离 ({len(aids)} 个素材)")
+            kind, label = ("transcribe", "语音转字幕") if act == "run_transcribe" else ("separate", "人声分离")
+            t = task_manager.submit(
+                kind=kind, project_id=project.id, title=f"AI 触发{label}",
+                fn=partial(_agent_audio_worker, project.model_copy(deep=True), aids, act, p),
+            )
+            summaries.append(f"启动{label} ({len(aids)} 个素材)")
             results.append({"action": act, "ok": True, "task": t})
             continue
 
         if act == "export_jianying":
             if project_mutated:
-                recompute_v1_timeline(project.clips, getattr(project, "magnet_enabled", True))
-                save_project(project)
+                _save_agent_edits(project)
                 project_mutated = False
             jy_req = ExportJianyingRequest(
                 draft_name=p.get("draft_name") or project.name,
@@ -1291,8 +1249,7 @@ def execute_agent_request(req: AgentExecuteRequest) -> Dict[str, Any]:
 
         if act == "export_mp4":
             if project_mutated:
-                recompute_v1_timeline(project.clips, getattr(project, "magnet_enabled", True))
-                save_project(project)
+                _save_agent_edits(project)
                 project_mutated = False
             mp4_req = ExportMp4Request(
                 filename=p.get("filename") or project.name,
@@ -1331,8 +1288,7 @@ def execute_agent_request(req: AgentExecuteRequest) -> Dict[str, Any]:
         raise ValueError(f"不支持的 AI 操控指令: {act}（请调用 GET /api/agent/schema 查看支持的指令清单）")
 
     if project_mutated:
-        recompute_v1_timeline(project.clips, getattr(project, "magnet_enabled", True))
-        save_project(project)
+        _save_agent_edits(project)
 
     summary_text = "；".join(summaries) if summaries else f"执行 {len(action_items)} 项指令"
     log_entry = {

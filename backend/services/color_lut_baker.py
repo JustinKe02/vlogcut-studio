@@ -270,7 +270,48 @@ def needs_baked_color_lut(color: ColorSettings) -> bool:
     ):
         if abs(float(getattr(color, attr, 0.0) or 0.0)) > 0.005:
             return True
+    if float(getattr(color, "relight_intensity", 0.0) or 0.0) > 0.005:
+        return True
     return False
+
+
+def _skin_mask_vec(rgb: np.ndarray) -> np.ndarray:
+    """Exact vectorized match of frontend webglLut.ts skinMask(vec3 rgb)."""
+    r, g, b = rgb[:, 0], rgb[:, 1], rgb[:, 2]
+    cb = 0.5 - 0.168736 * r - 0.331264 * g + 0.5 * b
+    cr = 0.5 + 0.5 * r - 0.418688 * g - 0.081312 * b
+    m_cb = _smoothstep(0.24, 0.31, cb) * (1.0 - _smoothstep(0.46, 0.53, cb))
+    m_cr = _smoothstep(0.50, 0.54, cr) * (1.0 - _smoothstep(0.66, 0.72, cr))
+    luma = 0.299 * r + 0.587 * g + 0.114 * b
+    m_l = _smoothstep(0.08, 0.18, luma) * (1.0 - _smoothstep(0.92, 0.99, luma))
+    return np.clip(m_cb * m_cr * m_l, 0.0, 1.0).astype(np.float32)
+
+
+def _apply_smart_relight(rgb: np.ndarray, intensity: float, warmth: float, mode: str) -> np.ndarray:
+    """Exact vectorized match of frontend webglLut.ts smart portrait relighting."""
+    inten = max(0.0, min(1.0, float(intensity)))
+    if inten <= 0.005:
+        return rgb
+    w_warm = max(-1.0, min(1.0, float(warmth)))
+    lum = 0.2126 * rgb[:, 0] + 0.7152 * rgb[:, 1] + 0.0722 * rgb[:, 2]
+    skin_w = _skin_mask_vec(rgb)
+
+    if mode == "backlight":
+        sh_w = np.power(np.clip(1.0 - lum, 0.0, 1.0), 1.85)
+        mid_w = np.clip(1.0 - np.abs(lum - 0.35) * 1.4, 0.0, 1.0)
+        weight = np.clip(sh_w * 0.72 + skin_w * 0.48 + mid_w * 0.18, 0.0, 1.0)
+    elif mode == "studio":
+        mid_w = _smoothstep(0.05, 0.35, lum) * (1.0 - _smoothstep(0.68, 0.96, lum))
+        weight = np.clip(skin_w * 0.75 + mid_w * 0.38, 0.0, 1.0)
+    else:
+        # portrait: skin-focused soft fill + gentle backlit face shadow lift, preserves bright sky
+        sh_w = np.power(np.clip(1.0 - lum, 0.0, 1.0), 1.65)
+        weight = np.clip(skin_w * 0.85 + skin_w * sh_w * 0.55 + sh_w * 0.14, 0.0, 1.0)
+
+    tint = np.array([1.0 + w_warm * 0.14, 1.0 + w_warm * 0.02, 1.0 - w_warm * 0.14], dtype=np.float32)
+    boost = (inten * weight * 0.34)[:, None]
+    lifted = rgb + boost * (1.0 - rgb * 0.72) * tint[None, :]
+    return np.clip(lifted, 0.0, 1.0).astype(np.float32)
 
 
 def bake_color_settings_to_cube(color: ColorSettings, out_cube: Path, size: int = _LUT_SIZE) -> Path:
@@ -397,6 +438,16 @@ def bake_color_settings_to_cube(color: ColorSettings, out_cube: Path, size: int 
         elif fp == "bw_doc":
             bw = np.clip((fl - 0.5) * 1.18 + 0.5, 0.0, 1.0)
             col = np.repeat(bw, 3, axis=1)
+
+    # 9. Smart Portrait Relighting (matches webglLut.ts 1:1 in true 10-bit LUT)
+    rel_int = float(getattr(color, "relight_intensity", 0.0) or 0.0)
+    if rel_int > 0.005:
+        col = _apply_smart_relight(
+            col,
+            rel_int,
+            float(getattr(color, "relight_warmth", 0.15) or 0.0),
+            str(getattr(color, "relight_mode", "portrait") or "portrait"),
+        )
 
     col = np.clip(col, 0.0, 1.0)
 

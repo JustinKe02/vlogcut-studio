@@ -1,3 +1,4 @@
+import { ensureTimelineSaved } from '../store/editorStore'
 import React, { useEffect, useState } from 'react'
 import {
   Bot,
@@ -114,7 +115,7 @@ export const AiAgentBridgePanel: React.FC = () => {
         showToast('请输入包含 action 或 actions 数组的有效 JSON 指令', 'error')
         return
       }
-      await api.saveProject(project)
+      await ensureTimelineSaved(project)
       const res = await api.executeAgentActions({
         project_id: project.id,
         actions,

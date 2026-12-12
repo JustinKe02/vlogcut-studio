@@ -4,8 +4,8 @@ min-shot merging, max-shot soft subdivision) plus segment split/merge utilities.
 
 - Zero external pip dependencies beyond numpy + existing backend modules
   (optionally accelerates via PySceneDetect if installed).
-- Streaming O(1)-RAM low-res RGB decode (160x90 @ 2fps for <=120s, 1fps for
-  longer clips) covers arbitrarily long videos with zero 120s cap.
+- Stream low-res RGB at 2fps across the entire clip, retaining only compact
+  features and using a verified time-aligned proxy when available.
 - Exposure-invariant chromaticity + z-normalized spatial grid deltas prevent
   false cuts on gentle global exposure shifts.
 """
@@ -15,6 +15,7 @@ import math
 import os
 import subprocess
 import uuid
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -33,6 +34,7 @@ from inspection_schemas import (
 from models import MediaAsset
 from services.tasks import TaskCancelledError
 
+from .analysis_source import resolve_analysis_source
 from .probe import probe_asset_extended
 
 _DECODE_W = 160
@@ -190,6 +192,8 @@ def _decode_stream_features(
         "error",
         "-i",
         str(src_path),
+        "-map",
+        "0:V:0",
         "-vf",
         f"fps={sample_fps:.3f},scale={_DECODE_W}:{_DECODE_H}:flags=bilinear",
         "-an",
@@ -275,6 +279,47 @@ def _try_pyscenedetect_cuts(src_path: Path, hard_cut_threshold: float) -> Option
         return None
 
 
+def _contextual_cut_scores(
+    features: List[_FrameFeature],
+    steps: List[float],
+    sample_fps: float,
+    threshold: float,
+) -> List[float]:
+    """Distinguish a change of view from continuous camera motion.
+
+    The local motion floor suppresses sustained high deltas from walking or
+    turning. A smaller jump can still be a boundary if the two views on
+    either side persist and are each stable relative to the opposite side.
+    Keep raw deltas intact for motion and quality scoring.
+    """
+    radius = max(2, round(2.5 * sample_fps))
+    if len(steps) < 2 * radius + 1 or threshold <= 0:
+        return steps
+    windows = np.lib.stride_tricks.sliding_window_view(
+        np.pad(steps, radius, mode="reflect"), 2 * radius + 1,
+    )
+    baseline = np.median(windows, axis=1)
+    adjusted = np.maximum(0, np.asarray(steps) - np.clip(baseline - threshold * 0.45, 0, threshold * 0.8))
+    # Compare across a one-second neighbourhood on both sides of a peak.
+    span = max(1, round(sample_fps))
+    for i in range(span + 1, len(steps) - span):
+        if not threshold * 0.55 <= steps[i] < threshold or baseline[i] > threshold * 0.4:
+            continue
+        if steps[i] < max(steps[i - span:i + span + 1]):
+            continue
+        a, b = features[i - 1 - span], features[i - 1]
+        c, d = features[i], features[i + span]
+        within = max(_frame_distance(a, b)[0], _frame_distance(c, d)[0])
+        left, right = _frame_distance(a, c), _frame_distance(b, d)
+        across = min(left[0], right[0])
+        # A brightness step alone can significantly shift the RGB histogram.
+        if min(left[2], right[2]) < 0.12:
+            continue
+        if across >= threshold * 0.72 and across - within >= threshold * 0.45:
+            adjusted[i] = threshold
+    return adjusted.tolist()
+
+
 def _detect_cuts_from_features(
     features: List[_FrameFeature],
     sample_fps: float,
@@ -294,6 +339,7 @@ def _detect_cuts_from_features(
         comb, _, _ = _frame_distance(features[k - 1], features[k])
         step_scores[k] = comb
 
+    cut_scores = _contextual_cut_scores(features, step_scores, sample_fps, hard_cut_threshold)
     # 1. Hard cuts & plateau-style dissolves via contiguous above-threshold runs
     #    - 1-2 frame spike -> hard cut at peak frame
     #    - >=3 frame contiguous elevated plateau (e.g. crossfade/dissolve) -> single cut at weighted midpoint
@@ -301,20 +347,20 @@ def _detect_cuts_from_features(
     cut_candidates: List[Tuple[float, float]] = []  # (time, peak_score)
     k = 1
     while k < n:
-        if step_scores[k] < bridge_thresh:
+        if cut_scores[k] < bridge_thresh:
             k += 1
             continue
         run_start = k
-        while k < n and step_scores[k] >= bridge_thresh:
+        while k < n and cut_scores[k] >= bridge_thresh:
             k += 1
         run_end = k  # exclusive
-        run_scores = step_scores[run_start:run_end]
+        run_scores = cut_scores[run_start:run_end]
         peak_score = max(run_scores)
         if peak_score < hard_cut_threshold:
             continue
         run_len = run_end - run_start
         if run_len <= 2:
-            best_idx = max(range(run_start, run_end), key=lambda idx: step_scores[idx])
+            best_idx = max(range(run_start, run_end), key=lambda idx: cut_scores[idx])
             t_cut = features[best_idx].t
         else:
             # Sustained dissolve / transition plateau -> single cut at score-weighted center
@@ -401,8 +447,8 @@ def _boundary_cost(
     """Visual transition strength around `cut_t` (lower = closer neighbor)."""
     if not features:
         return 0.5
-    # Find nearest frame index to cut_t
-    best_idx = min(range(len(features)), key=lambda i: abs(features[i].t - cut_t))
+    i = bisect_left(features, cut_t, key=lambda f: f.t)
+    best_idx = min((max(0, i - 1), min(len(features) - 1, i)), key=lambda k: abs(features[k].t - cut_t))
     if 0 < best_idx < len(step_scores):
         return step_scores[best_idx]
     return 0.5
@@ -486,13 +532,11 @@ def _subdivide_long_intervals(
             if hi < lo:
                 split_t = min(end - 0.1, max(cur_start + 0.1, target))
             else:
-                cand_indices = [
-                    idx
-                    for idx, f in enumerate(features)
-                    if lo <= f.t <= hi and idx > 0
-                ]
+                first = max(1, bisect_left(features, lo, key=lambda f: f.t))
+                last = bisect_right(features, hi, key=lambda f: f.t)
+                cand_indices = range(first, last)
                 if cand_indices:
-                    best_idx = max(cand_indices, key=lambda idx: step_scores[idx])
+                    best_idx = max(cand_indices, key=lambda idx: (step_scores[idx], -abs(features[idx].t - target)))
                     split_t = features[best_idx].t
                 else:
                     split_t = target
@@ -510,11 +554,9 @@ def _estimate_shot_motion(
 ) -> float:
     if not features or len(step_scores) < 2:
         return 0.0
-    vals = [
-        step_scores[i]
-        for i in range(1, len(features))
-        if start_sec < features[i].t < end_sec
-    ]
+    first = max(1, bisect_right(features, start_sec, key=lambda f: f.t))
+    last = bisect_left(features, end_sec, key=lambda f: f.t)
+    vals = step_scores[first:last]
     if not vals:
         return 0.0
     # Scale typical intra-shot frame delta [0..0.35] into [0..1]
@@ -611,11 +653,15 @@ def detect_scenes_for_asset(
     features: List[_FrameFeature] = []
     step_scores: List[float] = []
 
-    cuts = _try_pyscenedetect_cuts(src_path, hard_cut_threshold)
+    # Keep original timing/PTS even if the camera sidecar has half the fps.
+    # The optional frame-by-frame detector is too costly on continuous 4K takes
+    # and does not provide motion features for their soft subdivisions.
+    analysis_path = Path(resolve_analysis_source(asset))
+    cuts = _try_pyscenedetect_cuts(analysis_path, hard_cut_threshold) if duration_sec <= 120.0 else None
     if cuts is None:
-        sample_fps = 2.0 if duration_sec <= 120.0 else 1.0
+        sample_fps = 2.0
         features = _decode_stream_features(
-            src_path=src_path,
+            src_path=analysis_path,
             duration_sec=duration_sec,
             sample_fps=sample_fps,
             progress_cb=progress_cb,
@@ -623,6 +669,11 @@ def detect_scenes_for_asset(
         )
         if cancel_check and cancel_check():
             raise TaskCancelledError("任务已取消")
+        if analysis_path != src_path and len(features) + 2 < duration_sec * sample_fps:
+            # A truncated proxy can still have correct header metadata.
+            features = _decode_stream_features(
+                src_path, duration_sec, sample_fps, progress_cb, cancel_check,
+            )
         cuts, step_scores = _detect_cuts_from_features(
             features=features,
             sample_fps=sample_fps,
@@ -683,6 +734,91 @@ def detect_scenes_for_asset(
         progress_cb(100.0, f"场景检测完成，共切分 {len(segments)} 个镜头")
 
     return segments
+
+
+def preserve_reviewed_boundaries(
+    detected: List[SceneSegment],
+    previous: List[SceneSegment],
+    min_shot_sec: float = 1.2,
+) -> List[SceneSegment]:
+    """Refresh automatic cuts without moving a review or trim to different footage.
+
+    Anchor edited ranges, re-segment the gaps, and use fresh analysis metadata
+    throughout. For overlapping manual ranges the earlier range wins shared
+    time, and the next one keeps only the remaining interval.
+    """
+    if not detected or not previous:
+        return detected
+    first = detected[0]
+    end = detected[-1].source_end_us
+    minimum = sec_to_us(min_shot_sec)
+    cuts = [s.source_start_us for s in detected]
+    old = sorted(
+        (s for s in previous if s.asset_id == first.asset_id and s.project_id == first.project_id),
+        key=lambda s: s.source_start_us,
+    )
+    anchored = [
+        s for s in old if s.review_status != "UNREVIEWED" or s.is_favorite
+        or s.selection_order is not None or s.trim_start_us is not None or s.trim_end_us is not None
+    ]
+    reserved = {s.segment_id for s in anchored}
+    intervals: List[Tuple[int, int, Optional[SceneSegment]]] = []
+
+    def add_gap(start: int, stop: int) -> None:
+        if start >= stop:
+            return
+        for cut in cuts[bisect_right(cuts, start):bisect_left(cuts, stop)]:
+            # Avoid a sliver where an automatic boundary nearly matches an edit.
+            if cut - start >= minimum and stop - cut >= minimum:
+                intervals.append((start, cut, None))
+                start = cut
+        intervals.append((start, stop, None))
+
+    cursor = first.source_start_us
+    for marked in anchored:
+        start = max(cursor, marked.source_start_us)
+        stop = min(end, marked.source_end_us)
+        if stop <= start:
+            continue
+        add_gap(cursor, start)
+        intervals.append((start, stop, marked))
+        cursor = stop
+    add_gap(cursor, end)
+
+    result: List[SceneSegment] = []
+    used: set[str] = set()
+    for start, stop, marked in intervals:
+        mid = (start + stop) // 2
+        template = detected[bisect_right(cuts, mid) - 1]
+        seg = template.model_copy(deep=True)
+        seg.source_start_us, seg.source_end_us = start, stop
+        seg.source_start, seg.source_end = us_to_sec(start), us_to_sec(stop)
+        seg.start_pts = _sec_to_pts((start - first.source_start_us) / 1e6, first.time_base, first.start_pts)
+        seg.end_pts = _sec_to_pts((stop - first.source_start_us) / 1e6, first.time_base, first.start_pts)
+        if marked is not None:
+            seg.segment_id = marked.segment_id
+            seg.review_status = marked.review_status
+            seg.is_favorite = marked.is_favorite
+            seg.selection_order = marked.selection_order
+            if marked.trim_start_us is not None or marked.trim_end_us is not None:
+                left = max(start, marked.trim_start_us if marked.trim_start_us is not None else start)
+                right = min(stop, marked.trim_end_us if marked.trim_end_us is not None else stop)
+                if left < right:
+                    seg.trim_start_us, seg.trim_end_us = left, right
+                    seg.trim_start, seg.trim_end = us_to_sec(left), us_to_sec(right)
+        else:
+            # IoU >= 0.65 implies the old interval contains the new midpoint.
+            i = bisect_right(old, mid, key=lambda s: s.source_start_us) - 1
+            if i >= 0 and old[i].segment_id not in reserved:
+                overlap = min(stop, old[i].source_end_us) - max(start, old[i].source_start_us)
+                union = max(stop, old[i].source_end_us) - min(start, old[i].source_start_us)
+                if overlap >= 0.65 * union:
+                    seg.segment_id = old[i].segment_id
+            if seg.segment_id in used or seg.segment_id in reserved:
+                seg.segment_id = _new_segment_id()
+        used.add(seg.segment_id)
+        result.append(seg)
+    return result
 
 
 def _dedupe_ordered(items: List[str]) -> List[str]:

@@ -2,10 +2,8 @@
 Shared QA helpers, synthetic test media generators (FFmpeg + PIL + NumPy),
 and strictly isolated temporary project context managers for VlogCut Studio.
 
-SAFETY GUARANTEE:
-  - Never mutates or deletes any pre-existing user project under `F:\\vlogcut-studio\\projects\\`,
-    in particular `proj_20261206_110854_ca2ea0`.
-  - Every temporary project created during tests is strictly removed in `finally:`.
+Each Python process uses its own temporary drafts and presets. The real-footage
+test reads source media directly and writes all derived files to the sandbox.
 """
 from __future__ import annotations
 
@@ -17,6 +15,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 import wave
@@ -30,17 +29,42 @@ from PIL import Image, ImageDraw, ImageFilter
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BACKEND_DIR = REPO_ROOT / "backend"
 REAL_USER_PROJECT_ID = "proj_20261206_110854_ca2ea0"
-REAL_FOOTAGE_DIR = REPO_ROOT / "projects" / REAL_USER_PROJECT_ID / "media"
+_REAL_PROJECTS = (REPO_ROOT / "projects").resolve()
+REAL_FOOTAGE_DIR = _REAL_PROJECTS / REAL_USER_PROJECT_ID / "media"
 
 
 _OVERLAPPING_PACKAGES = ("media", "vision", "inspection", "selection", "planning")
 
 
-def ensure_backend_on_path() -> None:
+def _init_test_workspace() -> tempfile.TemporaryDirectory:
     for p in (str(BACKEND_DIR), str(REPO_ROOT)):
         if p not in sys.path:
             sys.path.insert(0, p)
 
+    # Configure BEFORE importing the overlapping packages below. Several
+    # modules bind PROJECTS_DIR during import, including the proxy resolver.
+    import config
+    from services import presets
+
+    if Path(tempfile.gettempdir()).resolve().is_relative_to(_REAL_PROJECTS):
+        raise RuntimeError("Select a temporary directory outside the desktop draft directory")
+    temp = tempfile.TemporaryDirectory(prefix="vlogcut-qa-", ignore_cleanup_errors=True)
+    root = Path(temp.name).resolve()
+    config.PROJECTS_DIR = root / "projects"
+    config.PROJECTS_DIR.mkdir()
+    presets.PRESETS_PATH = root / "user_presets.json"
+    # Other local tooling may have imported these before it imported tests.helpers.
+    for name in ("services.storage", "media.analysis_source", "main"):
+        module = sys.modules.get(name)
+        if module is not None and hasattr(module, "PROJECTS_DIR"):
+            module.PROJECTS_DIR = config.PROJECTS_DIR
+    return temp
+
+
+_WORKSPACE = _init_test_workspace()
+
+
+def ensure_backend_on_path() -> None:
     # When running `python -m unittest discover -s tests`, subpackage names like
     # `media`, `vision`, `inspection`, `selection`, `planning` exist under BOTH
     # `backend/` and `tests/`. Extend `__path__` on each overlapping package so
@@ -76,6 +100,37 @@ from services.storage import (  # noqa: E402
 )
 
 _CREATIONFLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+
+def _stage_source_metadata(project_id: str) -> None:
+    """Give a standalone demo a private copy of the requested source's metadata."""
+    if not project_id.startswith("proj_") or Path(project_id).name != project_id:
+        return
+    source = (_REAL_PROJECTS / project_id).resolve()
+    target = PROJECTS_DIR / project_id
+    if source.parent != _REAL_PROJECTS or target.exists() or not (source / "project.json").is_file():
+        return
+    # Let SQLite open and checkpoint the copy, never the user's inspection DB.
+    # Media and generated previews remain external read-only inputs.
+    target.mkdir()
+    for name in ("project.json", "inspection.db", "inspection.db-wal"):
+        path = source / name
+        if path.is_file() and path.resolve().parent == source:
+            shutil.copyfile(path, target / name)
+
+
+if sys.argv and Path(sys.argv[0]).resolve().is_relative_to(_REAL_PROJECTS):
+    # Standalone demo scripts in projects/ load a source before creating their
+    # QA draft. The unittest suite never imports real drafts this way.
+    from services import storage as _storage
+
+    _load_copy = _storage.load_project
+
+    def _load_demo_project(project_id: str) -> ProjectState:
+        _stage_source_metadata(project_id)
+        return _load_copy(project_id)
+
+    _storage.load_project = _load_demo_project
 
 
 def sha256_file(path: Path | str) -> str:
@@ -121,6 +176,8 @@ def safe_delete_project(project_id: str) -> None:
     if not project_id or project_id == REAL_USER_PROJECT_ID:
         raise RuntimeError(f"Refusing to delete protected project: {project_id}")
     pdir = project_dir(project_id)
+    if pdir.resolve().parent != PROJECTS_DIR or pdir.name != project_id:
+        raise RuntimeError(f"Refusing to delete outside the QA workspace: {pdir}")
     delete_project(project_id)
     if pdir.exists():
         gc.collect()
@@ -143,6 +200,8 @@ def isolated_project(
     Any additional project IDs created (e.g., via `duplicate_project`) can be
     appended to `extra_project_ids_to_cleanup` so they are also cleaned up.
     """
+    if project_dir("check").parent.resolve() != PROJECTS_DIR:
+        raise RuntimeError("Test project directory was unexpectedly redirected")
     proj = create_project(name=name, aspect_ratio=aspect_ratio)
     extra_pids: List[str] = []
     try:

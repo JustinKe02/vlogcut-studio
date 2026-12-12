@@ -11,15 +11,12 @@
 """
 from __future__ import annotations
 
-import math
 import os
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image
-
-from inspection_schemas import ShotScaleType
 
 # ---------------- Chinese Zero-Shot Prompt Taxonomies ---------------- #
 # Multi-template prompt ensembling per label improves zero-shot Chinese-CLIP accuracy significantly.
@@ -39,6 +36,31 @@ SCENE_TYPE_PROMPTS: Dict[str, List[str]] = {
         "商业步行街商店与行人的街头场景",
         "城市道路人行道与沿街建筑",
     ],
+    "路口": [
+        "城市道路十字路口，斑马线和红绿灯",
+        "马路交叉口的车辆与人行横道",
+        "街道路口，行人和车辆在等红灯",
+    ],
+    "道路": [
+        "道路旁的自行车道和非机动车道",
+        "两侧有树木或护栏的城市道路",
+        "路面、车道线与前方的道路",
+    ],
+    "住宅区": [
+        "居民小区楼下停着车的小路",
+        "住宅区内的道路，两侧是居民楼",
+        "小区楼房之间的街巷",
+    ],
+    "楼道": [
+        "居民楼里的楼梯间，台阶与扶手",
+        "室内楼道和房门",
+        "建筑物内走廊与楼梯",
+    ],
+    "地铁站": ["地铁站内的站台和屏蔽门", "地铁车站入口和进站闸机", "轨道交通车站的站台"],
+    "隧道": ["穿过隧道的道路", "地下通道内通向出口的道路", "桥下涵洞或隧道中的车道"],
+    "办公室": ["办公室里的工位", "办公桌、显示器和座椅", "写字楼中的办公环境"],
+    "商店": ["商店的货架和商品", "超市货架与购物通道", "便利店的货架和收银台"],
+    "快递站": ["快递驿站货架上的包裹", "堆满快递纸箱的取件处", "存放快递包裹的货架和柜台"],
     "餐厅": [
         "餐厅饭店或咖啡馆内部用餐场景",
         "餐馆桌椅菜单与美食餐饮环境",
@@ -60,27 +82,29 @@ SCENE_TYPE_PROMPTS: Dict[str, List[str]] = {
         "茂密森林山谷自然景色",
     ],
     "交通工具": [
-        "汽车车内高铁飞机地铁等交通工具场景",
-        "开车驾驶视角或乘坐公共交通车窗外",
-        "车厢内部方向盘或交通出行画面",
+        "汽车驾驶室内部和车窗",
+        "乘坐公交车或列车的车厢内部",
+        "乘坐公共交通时看到的车厢与座位",
     ],
     "居家": [
         "温馨家里的客厅卧室书桌居家生活场景",
         "家中厨房沙发日常家居室内环境",
         "在家里拍摄的日常居家生活画面",
     ],
-    "夜景": [
-        "夜晚城市灯光霓虹灯与璀璨夜景",
-        "夜间街道建筑灯光暗光夜景画面",
-        "夜色下的城市路灯和夜晚景色",
-    ],
+}
+
+# Day/night describes illumination, independent of the setting.
+LIGHT_PROMPTS = {
+    "夜景": ["夜间的户外街景", "夜色下亮着路灯的城市道路", "夜晚建筑灯光与夜空"],
+    "白天": ["白天的户外街景", "白昼自然光下的城市道路", "白天的建筑与天空"],
+    "室内": ["室内场景", "室内灯光照明", "昏暗的房间内部"],
 }
 
 SUBJECT_PROMPTS: Dict[str, List[str]] = {
     "人物": [
-        "画面中有清晰出镜的人物或人像",
-        "人类主角行人自拍或人物活动画面",
-        "正在出镜的男生女生或人群",
+        "人像照片，人物的脸和上半身",
+        "站立、行走或坐着的人，能看到人的身影",
+        "清晰可见的人物正面或背影",
     ],
     "宠物": [
         "可爱的猫咪小狗等宠物动物",
@@ -93,10 +117,17 @@ SUBJECT_PROMPTS: Dict[str, List[str]] = {
         "近距离展示的美食菜品食物",
     ],
     "车辆": [
-        "汽车轿车SUV摩托车自行车或列车车辆",
-        "马路上行驶或停放的交通车辆",
-        "汽车车身车头或车内驾驶画面",
+        "汽车、轿车或公交车",
+        "马路上行驶或停放的汽车",
+        "汽车车身车头或车尾",
     ],
+    "自行车": ["自行车或共享单车", "自行车的车把和车筐", "自行车车头与把手"],
+    "手机": ["一只手拿着智能手机", "手机屏幕上显示着应用界面", "近处的手机和屏幕",
+           "手机屏幕亮着，屏幕上有文字和图标", "手持手机，能看到手机屏幕", "拿起手机查看信息"],
+    "快递包裹": ["快递纸箱和包装袋", "贴有快递单的包裹", "拿在手上的快递包裹"],
+    "楼梯": ["楼梯台阶和扶手", "室内的楼梯", "楼梯间的台阶"],
+    "斑马线": ["路面上的斑马线", "人行横道的白色条纹", "马路上的斑马线"],
+    "手部": ["伸向前方的双手", "画面里的手和手指", "正在拿东西的手部特写"],
     "建筑": [
         "高楼大厦桥梁古建筑或地标建筑外观",
         "城市现代建筑房屋街道楼宇",
@@ -115,6 +146,12 @@ SUBJECT_PROMPTS: Dict[str, List[str]] = {
 }
 
 ACTION_PROMPTS: Dict[str, List[str]] = {
+    "骑行": [
+        "第一人称视角骑自行车，手握车把，前方是道路",
+        "骑着单车在路上行驶，能看到车头和车筐",
+        "骑车人的视角，双手握着车把骑行",
+    ],
+    "查看手机": ["手里拿着手机看屏幕", "用手指操作手机屏幕", "手持手机查看信息"],
     "行走": [
         "人物正在走路行走漫步或户外徒步",
         "沿街散步迈步向前行走的画面",
@@ -151,6 +188,11 @@ ACTION_PROMPTS: Dict[str, List[str]] = {
         "轻松停驻欣赏景色的平稳镜头",
     ],
 }
+
+# Contrastive prompts are not labels. They let an image of an empty room
+# or parked bicycle outscore a tempting person or cycling interpretation.
+_BACKGROUND = ["空荡荡的房间角落和杂物", "空楼道与天花板", "室内杂物，墙壁和地板"]
+_PARKED = ["共享单车停放在路边", "停放的自行车，两轮车", "停在路边的单车和电动车"]
 
 SHOT_SCALE_PROMPTS: Dict[str, List[str]] = {
     "wide": [
@@ -413,8 +455,10 @@ class LocalChineseClipVisionProvider:
             taxonomies = {
                 "scene_type": SCENE_TYPE_PROMPTS,
                 "subjects": SUBJECT_PROMPTS,
-                "actions": ACTION_PROMPTS,
+                "foreground": {"人物": SUBJECT_PROMPTS["人物"], "_background": _BACKGROUND},
+                "actions": {**ACTION_PROMPTS, "_parked": _PARKED},
                 "shot_scale": SHOT_SCALE_PROMPTS,
+                "lighting": LIGHT_PROMPTS,
             }
             for cat, label_map in taxonomies.items():
                 labels = list(label_map.keys())
@@ -531,7 +575,8 @@ class LocalChineseClipVisionProvider:
         results: List[Dict[str, Any]] = []
         for img in pil_images:
             # Independent keyframes -> reset recurrent states per frame
-            small = img.convert("RGB").resize((224, 128), Image.Resampling.BILINEAR)
+            small = img.convert("RGB")
+            small.thumbnail((224, 224), Image.Resampling.BILINEAR)
             arr = np.asarray(small, dtype=np.float32) / 255.0
             src_t = np.transpose(arr, (2, 0, 1))[None, ...]
             rec = [np.zeros((1, 1, 1, 1), dtype=np.float32) for _ in range(4)]
@@ -556,7 +601,8 @@ class LocalChineseClipVisionProvider:
         results: List[Dict[str, Any]] = []
         with torch.no_grad():
             for img in pil_images:
-                small = img.convert("RGB").resize((256, 144), Image.Resampling.BILINEAR)
+                small = img.convert("RGB")
+                small.thumbnail((256, 256), Image.Resampling.BILINEAR)
                 arr = np.asarray(small, dtype=np.uint8)
                 t = (
                     torch.from_numpy(arr)
@@ -571,165 +617,6 @@ class LocalChineseClipVisionProvider:
                 results.append(self._alpha_to_person_dict(alpha))
         return results
 
-    def _analyze_heuristic_fallback(
-        self,
-        pil_images: List[Image.Image],
-        asset_orientation: str,
-        motion_stats: Optional[Dict[str, Any]],
-    ) -> Dict[str, Any]:
-        """Honest lightweight color/edge/aspect heuristic descriptor when local CLIP weights are missing."""
-        motion_stats = motion_stats or {}
-        pan_speed = float(motion_stats.get("pan_speed", 0.0) or 0.0)
-        shake = float(motion_stats.get("shake_intensity", 0.0) or 0.0)
-
-        frame_results: List[Dict[str, Any]] = []
-        scene_votes: Dict[str, float] = {}
-        subj_votes: Dict[str, float] = {}
-        scale_votes: Dict[str, float] = {}
-
-        for img in pil_images:
-            small = img.convert("RGB").resize((192, 108), Image.Resampling.BILINEAR)
-            rgb = np.asarray(small, dtype=np.float32) / 255.0
-            r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
-            luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
-            mean_y = float(np.mean(luma))
-            maxc = np.max(rgb, axis=2)
-            minc = np.min(rgb, axis=2)
-            sat = np.where(maxc > 1e-4, (maxc - minc) / (maxc + 1e-4), 0.0)
-
-            top_half = rgb[: rgb.shape[0] // 2]
-            blue_top = float(np.mean((top_half[:, :, 2] > top_half[:, :, 0] + 0.08) & (top_half[:, :, 2] > 0.42)))
-            blue_all = float(np.mean((b > r + 0.07) & (b > g + 0.02) & (b > 0.35)))
-            green_ratio = float(np.mean((g > r + 0.05) & (g > b + 0.05) & (g > 0.22)))
-            warm_ratio = float(np.mean((r > b + 0.12) & (r > 0.42) & (sat > 0.25)))
-            skin_ratio = float(np.mean((r > 0.37) & (g > 0.20) & (b > 0.12) & (r > g) & (g > b) & ((r - g) > 0.05)))
-            dark_ratio = float(np.mean(luma < 0.18))
-            bright_points = float(np.mean(luma > 0.85))
-
-            gx = np.abs(np.diff(luma, axis=1, prepend=luma[:, :1]))
-            gy = np.abs(np.diff(luma, axis=0, prepend=luma[:1, :]))
-            edges = gx + gy
-            h, w = luma.shape
-            center_edge = float(np.mean(edges[h // 4 : 3 * h // 4, w // 4 : 3 * w // 4]))
-            border_edge = float(np.mean(edges)) + 1e-5
-            center_ratio = center_edge / border_edge
-
-            # Infer scene heuristically
-            if mean_y < 0.24 and dark_ratio > 0.55:
-                scene = "夜景" if bright_points > 0.015 else "室内"
-                s_conf = 0.46 if scene == "夜景" else 0.36
-            elif blue_all > 0.26 and blue_top > 0.28:
-                scene = "海边"
-                s_conf = 0.45
-            elif green_ratio > 0.24:
-                scene = "山林" if green_ratio > 0.36 else "自然风景"
-                s_conf = 0.44
-            elif blue_top > 0.22:
-                scene = "自然风景" if warm_ratio < 0.2 else "室外"
-                s_conf = 0.40
-            elif warm_ratio > 0.30 and center_ratio > 1.05:
-                scene = "餐厅"
-                s_conf = 0.35
-            else:
-                scene = "室内" if mean_y < 0.50 else "室外"
-                s_conf = 0.32
-
-            subjects: List[str] = []
-            if skin_ratio > 0.07:
-                subjects.append("人物")
-            if green_ratio > 0.18 or blue_top > 0.22:
-                subjects.append("自然景物")
-            if warm_ratio > 0.28 and center_ratio > 1.12:
-                subjects.append("食物")
-            if not subjects:
-                subjects.append("自然景物" if scene in ("自然风景", "海边", "山林", "室外") else "建筑")
-
-            if center_ratio > 1.38 or skin_ratio > 0.25:
-                scale: ShotScaleType = "close_up"
-            elif blue_top > 0.25 or float(np.mean(edges)) > 0.095:
-                scale = "wide"
-            else:
-                scale = "medium"
-
-            action = "移动" if max(pan_speed, shake) > 0.22 else "静止观赏"
-            comp = _estimate_composition(rgb, None)
-            person_dict = {
-                "count_estimate": 1 if skin_ratio > 0.07 else 0,
-                "area_ratio": round(min(0.65, skin_ratio * 1.8), 4),
-                "center_x": 0.5,
-                "center_y": 0.45,
-            }
-
-            scene_votes[scene] = scene_votes.get(scene, 0.0) + s_conf
-            for sb in subjects:
-                subj_votes[sb] = subj_votes.get(sb, 0.0) + 0.35
-            scale_votes[scale] = scale_votes.get(scale, 0.0) + 0.4
-
-            scale_zh = SHOT_SCALE_ZH.get(scale, "中景")
-            frame_results.append(
-                {
-                    "caption": f"推测为{scene}{scale_zh}画面（离线基础特征估计）",
-                    "objects": list(subjects),
-                    "actions": [action],
-                    "shot_scale": scale,
-                    "composition": comp,
-                    "persons": person_dict,
-                    "confidence": round(s_conf, 3),
-                }
-            )
-
-        best_scene = max(scene_votes.items(), key=lambda kv: kv[1])[0] if scene_votes else "unknown"
-        best_scale = max(scale_votes.items(), key=lambda kv: kv[1])[0] if scale_votes else "unknown"
-        ranked_subjs = [k for k, _ in sorted(subj_votes.items(), key=lambda kv: -kv[1])[:3]]
-        best_action = "移动" if max(pan_speed, shake) > 0.22 else "静止观赏"
-        seg_conf = round(_clamp((scene_votes.get(best_scene, 0.32) / max(1, len(pil_images))), 0.20, 0.48), 3)
-
-        tags: List[str] = []
-        tag_confs: Dict[str, float] = {}
-        if best_scene != "unknown":
-            tags.append(best_scene)
-            tag_confs[best_scene] = seg_conf
-        for sb in ranked_subjs:
-            if sb not in tags:
-                tags.append(sb)
-                tag_confs[sb] = round(max(0.20, seg_conf - 0.04), 3)
-        if best_action not in tags:
-            tags.append(best_action)
-            tag_confs[best_action] = round(max(0.20, seg_conf - 0.06), 3)
-
-        avg_person = {
-            "count_estimate": max((fr["persons"]["count_estimate"] for fr in frame_results), default=0),
-            "area_ratio": round(
-                float(np.mean([fr["persons"]["area_ratio"] for fr in frame_results])) if frame_results else 0.0,
-                4,
-            ),
-            "center_x": round(
-                float(np.mean([fr["persons"]["center_x"] for fr in frame_results])) if frame_results else 0.5,
-                3,
-            ),
-            "center_y": round(
-                float(np.mean([fr["persons"]["center_y"] for fr in frame_results])) if frame_results else 0.5,
-                3,
-            ),
-        }
-
-        return {
-            "model_version": "heuristic_fallback_v1",
-            "scene_type": best_scene,
-            "scene_type_confidence": seg_conf,
-            "subjects": ranked_subjs,
-            "actions": [best_action],
-            "shot_scale": best_scale,
-            "shot_scale_zh": SHOT_SCALE_ZH.get(best_scale, "未知景别"),
-            "composition": frame_results[0]["composition"] if frame_results else "平衡自然构图",
-            "orientation": asset_orientation,
-            "persons": avg_person,
-            "tags": tags,
-            "tag_confidences": tag_confs,
-            "confidence": seg_conf,
-            "frame_results": frame_results,
-        }
-
     def analyze_frames(
         self,
         pil_images: List[Image.Image],
@@ -737,241 +624,191 @@ class LocalChineseClipVisionProvider:
         motion_stats: Optional[Dict[str, Any]] = None,
         precomputed_embeddings: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
-        """
-        Analyze segment keyframes using offline Chinese-CLIP zero-shot taxonomies + calibrated confidence.
-        Falls back honestly to heuristic descriptors (`heuristic_fallback_v1`) if local CLIP cache is absent.
-        """
-        if not pil_images:
-            return {
-                "model_version": self.model_version,
-                "scene_type": "unknown",
-                "scene_type_confidence": 0.15,
-                "subjects": [],
-                "actions": [],
-                "shot_scale": "unknown",
-                "shot_scale_zh": SHOT_SCALE_ZH["unknown"],
-                "composition": "",
-                "orientation": asset_orientation,
-                "persons": {"count_estimate": 0, "area_ratio": 0.0, "center_x": 0.5, "center_y": 0.5},
-                "tags": [],
-                "tag_confidences": {},
-                "confidence": 0.15,
-                "frame_results": [],
-            }
+        """Classify frames independently. A label needs support across the shot to describe it."""
+        # Camera shake/panning cannot establish what a person is doing. Camera motion
+        # is reported separately by scene_tagger from the measured motion series.
+        bank = self._get_prompt_bank() if pil_images else None
+        embeddings = precomputed_embeddings
+        if bank and (embeddings is None or len(embeddings) != len(pil_images)):
+            embeddings = self.encode_images(pil_images)
+        use_clip = bool(bank) and embeddings is not None and len(embeddings) == len(pil_images)
+        version = self.model_version if use_clip or not pil_images else "heuristic_fallback_v1"
 
-        bank = self._get_prompt_bank()
-        if bank is None:
-            return self._analyze_heuristic_fallback(pil_images, asset_orientation, motion_stats)
+        frames: List[Dict[str, Any]] = []
+        for i, img in enumerate(pil_images):
+            small = img.convert("RGB")
+            small.thumbnail((192, 192), Image.Resampling.BILINEAR)
+            rgb = np.asarray(small, dtype=np.float32) / 255.0
+            flat = float(np.max(rgb.std(axis=(0, 1)))) < 0.015
+            cues = _basic_cues(rgb, flat)
+            scores = {}
+            person = None
+            if use_clip and not flat and np.isfinite(embeddings[i]).all():
+                scores = {key: dict(zip(labels, matrix @ embeddings[i])) for key, (labels, matrix) in bank.items()}
+                subjects = scores["subjects"]
+                if subjects.get("人物", -1) >= max(0.32, max(subjects.values()) - 0.012):
+                    masks = self._estimate_person_area_optional([img], allow_cuda_evict=False)
+                    person = masks[0] if masks else None
+            result = _classify_frame(scores, person, cues)
+            result["composition"] = _estimate_composition(rgb, result["persons"])
+            frames.append(result)
 
-        img_embs = precomputed_embeddings
-        if img_embs is None or img_embs.shape[0] != len(pil_images):
-            img_embs = self.encode_images(pil_images)
-        if img_embs is None or img_embs.shape[0] == 0:
-            return self._analyze_heuristic_fallback(pil_images, asset_orientation, motion_stats)
+        return _summarize_frames(frames, version, asset_orientation)
 
-        # Average & L2-normalize segment embedding across keyframes
-        mean_emb = np.mean(img_embs, axis=0)
-        mean_emb = (mean_emb / (float(np.linalg.norm(mean_emb)) + 1e-6)).astype(np.float32)
 
-        scene_labels, scene_mat = bank["scene_type"]
-        subj_labels, subj_mat = bank["subjects"]
-        act_labels, act_mat = bank["actions"]
-        scale_labels, scale_mat = bank["shot_scale"]
+_EMPTY_PERSON = {"count_estimate": 0, "area_ratio": 0.0, "center_x": 0.5, "center_y": 0.5}
+_ROAD_SCENES = {"街道", "道路", "路口", "住宅区"}
+_INDOOR_SCENES = {"室内", "楼道", "居家", "办公室", "餐厅", "商店"}
+# Compare action prompts against both human actions and neutral distractors.
+# A parked bike, a camera pan or a plate of food alone cannot establish an action.
+_ACTION_SUBJECT = {"骑行": "自行车", "查看手机": "手机"}
 
-        # Segment-level zero-shot similarities & calibrated confidences
-        # Chinese-CLIP native logit_scale.exp() ≈ 100 (T=0.01); softened T=0.018..0.020 avoids overconfidence.
-        scene_sims = scene_mat @ mean_emb
-        _, scene_confs, _ = _calibrate_category_scores(scene_sims, temperature=0.018, margin_scale=0.035)
-        best_scene_idx = int(np.argmax(scene_sims))
-        best_scene = scene_labels[best_scene_idx]
-        best_scene_conf = float(scene_confs[best_scene_idx])
-        if float(scene_sims[best_scene_idx]) < 0.17:
-            best_scene = "unknown"
-            best_scene_conf = 0.18
 
-        subj_sims = subj_mat @ mean_emb
-        _, subj_confs, _ = _calibrate_category_scores(subj_sims, temperature=0.020, margin_scale=0.035)
-        subj_order = np.argsort(-subj_sims)
-        selected_subjects: List[str] = []
-        subject_conf_map: Dict[str, float] = {}
-        top_subj_sim = float(subj_sims[int(subj_order[0])])
-        for rank, idx_i in enumerate(subj_order[:3]):
-            idx = int(idx_i)
-            sim_v = float(subj_sims[idx])
-            conf_v = float(subj_confs[idx])
-            if rank == 0 and sim_v >= 0.18:
-                selected_subjects.append(subj_labels[idx])
-                subject_conf_map[subj_labels[idx]] = round(conf_v, 3)
-            elif rank > 0 and sim_v >= max(0.21, top_subj_sim - 0.035) and conf_v >= 0.22:
-                selected_subjects.append(subj_labels[idx])
-                subject_conf_map[subj_labels[idx]] = round(conf_v, 3)
+def _basic_cues(rgb: np.ndarray, flat: bool) -> List[str]:
+    """Only report directly measurable properties when no semantic label is reliable."""
+    mean = rgb.mean(axis=(0, 1))
+    brightness = float(mean @ [0.2126, 0.7152, 0.0722])
+    if flat:
+        return ["暗场" if brightness < 0.07 else "近纯色画面"]
+    if brightness < 0.2:
+        return ["画面偏暗"]
+    if brightness > 0.82:
+        return ["画面偏亮"]
+    if abs(mean[0] - mean[2]) > 0.12:
+        return ["暖色调" if mean[0] > mean[2] else "冷色调"]
+    return ["竖屏画面" if rgb.shape[0] > rgb.shape[1] else "横屏画面"]
 
-        act_sims = act_mat @ mean_emb
-        motion_stats = motion_stats or {}
-        pan_speed = float(motion_stats.get("pan_speed", 0.0) or 0.0)
-        shake = float(motion_stats.get("shake_intensity", 0.0) or 0.0)
-        # Mildly reconcile motion cues with static/moving action logits without overriding strong visual signal
-        act_sims_adj = act_sims.copy()
-        if max(pan_speed, shake) > 0.28 and "移动" in act_labels:
-            act_sims_adj[act_labels.index("移动")] += 0.015
-        elif max(pan_speed, shake) < 0.06 and "静止观赏" in act_labels:
-            act_sims_adj[act_labels.index("静止观赏")] += 0.012
-        _, act_confs, _ = _calibrate_category_scores(act_sims_adj, temperature=0.020, margin_scale=0.035)
-        act_order = np.argsort(-act_sims_adj)
-        selected_actions: List[str] = []
-        action_conf_map: Dict[str, float] = {}
-        top_act_sim = float(act_sims_adj[int(act_order[0])])
-        for rank, idx_i in enumerate(act_order[:2]):
-            idx = int(idx_i)
-            sim_v = float(act_sims_adj[idx])
-            conf_v = float(act_confs[idx])
-            if rank == 0 and sim_v >= 0.18:
-                selected_actions.append(act_labels[idx])
-                action_conf_map[act_labels[idx]] = round(conf_v, 3)
-            elif rank > 0 and sim_v >= max(0.21, top_act_sim - 0.030) and conf_v >= 0.24:
-                selected_actions.append(act_labels[idx])
-                action_conf_map[act_labels[idx]] = round(conf_v, 3)
 
-        # Optional local RVM person area ratio when "人物" is detected (or close runner-up)
-        person_idx = subj_labels.index("人物")
-        person_likely = ("人物" in selected_subjects) or (float(subj_sims[person_idx]) >= top_subj_sim - 0.035)
-        rvm_persons: Optional[List[Dict[str, Any]]] = None
-        if person_likely:
-            rvm_persons = self._estimate_person_area_optional(pil_images, allow_cuda_evict=False)
-            if rvm_persons is not None:
-                max_area = max((p["area_ratio"] for p in rvm_persons), default=0.0)
-                if max_area >= 0.04 and "人物" not in selected_subjects:
-                    selected_subjects.insert(0, "人物")
-                    subject_conf_map["人物"] = round(_clamp(0.45 + max_area * 0.6, 0.35, 0.85), 3)
+def _winner(scores: Dict[str, float], min_gap: float = 0.01) -> Tuple[str, float]:
+    """Reject ambiguous prompts even when the entire category has high cosine similarity."""
+    if len(scores) < 2:
+        return "unknown", 0.15
+    order = sorted(scores, key=scores.get, reverse=True)
+    best = order[0]
+    values = np.array([scores[k] for k in order])
+    # Blank and unrelated inputs can score ~0.4 against *every* text prototype.
+    # Require both a lead over the runner-up and separation from the common baseline.
+    if values[0] < 0.30 or values[0] - values[1] < min_gap:
+        return "unknown", 0.15
+    if len(order) >= 5 and values[0] - np.median(values) < 0.026:
+        return "unknown", 0.15
+    _, conf, _ = _calibrate_category_scores(values, temperature=0.012)
+    return best, round(float(conf[0]), 3)
 
-        # Shot scale classification (refined gently with RVM person area ratio when available)
-        scale_sims = scale_mat @ mean_emb
-        scale_sims_adj = scale_sims.copy()
-        avg_person_area = 0.0
-        if rvm_persons:
-            avg_person_area = float(np.mean([p["area_ratio"] for p in rvm_persons]))
-            if avg_person_area >= 0.52:
-                scale_sims_adj[scale_labels.index("close_up")] += 0.018
-                scale_sims_adj[scale_labels.index("extreme_close_up")] += 0.015
-            elif 0.16 <= avg_person_area < 0.52:
-                scale_sims_adj[scale_labels.index("medium")] += 0.015
-            elif 0.02 <= avg_person_area < 0.10:
-                scale_sims_adj[scale_labels.index("wide")] += 0.014
-        _, scale_confs, _ = _calibrate_category_scores(scale_sims_adj, temperature=0.018, margin_scale=0.032)
-        best_scale_idx = int(np.argmax(scale_sims_adj))
-        best_scale: ShotScaleType = scale_labels[best_scale_idx]  # type: ignore[assignment]
-        best_scale_conf = float(scale_confs[best_scale_idx])
-        if float(scale_sims[best_scale_idx]) < 0.16:
-            best_scale = "unknown"
-            best_scale_conf = 0.18
 
-        # Per-frame predictions
-        frame_results: List[Dict[str, Any]] = []
-        for fi, img in enumerate(pil_images):
-            f_emb = img_embs[fi]
-            f_scene_sims = scene_mat @ f_emb
-            _, f_scene_confs, _ = _calibrate_category_scores(f_scene_sims, temperature=0.018, margin_scale=0.035)
-            f_si = int(np.argmax(f_scene_sims))
-            f_scene = scene_labels[f_si] if float(f_scene_sims[f_si]) >= 0.17 else best_scene
-            f_sconf = float(f_scene_confs[f_si])
+def _classify_frame(scores: Dict[str, Dict[str, float]], mask: Optional[dict], cues: List[str]) -> dict:
+    scene_scores = scores.get("scene_type", {})
+    scene, scene_conf = _winner(scene_scores)
+    if scene == "unknown" and len(scene_scores) > 2:
+        # Confusable subclasses may still agree about their parent category.
+        a, b, c = sorted(scene_scores, key=scene_scores.get, reverse=True)[:3]
+        if scene_scores[b] >= 0.30 and scene_scores[b] - scene_scores[c] > 0.01:
+            if {a, b} <= _ROAD_SCENES:
+                scene, scene_conf = "街道", 0.4
+            elif {a, b} <= _INDOOR_SCENES:
+                scene, scene_conf = "室内", 0.4
 
-            f_subj_sims = subj_mat @ f_emb
-            f_subj_ord = np.argsort(-f_subj_sims)
-            f_objs = [subj_labels[int(idx)] for idx in f_subj_ord[:2] if float(f_subj_sims[int(idx)]) >= 0.18]
-            if not f_objs and selected_subjects:
-                f_objs = list(selected_subjects[:2])
+    lighting, light_conf = _winner(scores.get("lighting", {}), 0.012)
+    night = lighting == "夜景" and scene not in _INDOOR_SCENES
+    if night and scene == "unknown":
+        scene, scene_conf = lighting, light_conf
 
-            f_act_sims = act_mat @ f_emb
-            f_ai = int(np.argmax(f_act_sims))
-            f_acts = [act_labels[f_ai]] if float(f_act_sims[f_ai]) >= 0.18 else list(selected_actions[:1])
+    objects = scores.get("subjects", {})
+    subject, subject_conf = _winner(objects, 0.008)
+    subjects = {subject: subject_conf} if subject in SUBJECT_PROMPTS else {}
+    # RVM measures foreground, not identity. Confirm it using the person prompt.
+    # In particular, hands on a handlebar do not imply a full person is visible.
+    area = float(mask["area_ratio"]) if mask else 0.0
+    foreground = scores.get("foreground", {})
+    if foreground.get("_background", 0) > foreground.get("人物", 0) + 0.012:
+        subjects.pop("人物", None)
+    elif subject == "人物" and area < 0.025:
+        if _winner(objects, 0.024)[0] != "人物":
+            subjects.clear()
+    elif area >= 0.035 and "人物" in objects and objects["人物"] >= max(objects.values()) - 0.006:
+        subjects["人物"] = max(subjects.get("人物", 0), round(min(0.75, 0.4 + area), 3))
 
-            f_scale_sims = scale_mat @ f_emb
-            f_sci = int(np.argmax(f_scale_sims))
-            f_scale = scale_labels[f_sci] if float(f_scale_sims[f_sci]) >= 0.16 else best_scale
+    actions = {}
+    action, action_conf = _winner(scores.get("actions", {}), 0.015)
+    if action in _ACTION_SUBJECT:
+        required = _ACTION_SUBJECT[action]
+        if required in objects and objects[required] >= max(0.32, max(objects.values()) - 0.018):
+            subjects.setdefault(required, min(0.55, action_conf))
+            actions[action] = action_conf
+    elif action in ACTION_PROMPTS and action not in ("静止观赏", "移动") and "人物" in subjects:
+        actions[action] = action_conf
 
-            p_info = (
-                rvm_persons[fi]
-                if (rvm_persons is not None and fi < len(rvm_persons))
-                else {
-                    "count_estimate": 1 if "人物" in f_objs else 0,
-                    "area_ratio": 0.18 if "人物" in f_objs else 0.0,
-                    "center_x": 0.5,
-                    "center_y": 0.45,
-                }
-            )
-            small_rgb = np.asarray(img.convert("RGB").resize((160, 90), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
-            comp = _estimate_composition(small_rgb, p_info)
-            f_scale_zh = SHOT_SCALE_ZH.get(f_scale, "中景")
-            obj_part = "、".join(f_objs[:2]) if f_objs else "主体"
-            caption = f"推测为{f_scene}{f_scale_zh}，画面包含{obj_part}"
+    scale, scale_conf = _winner(scores.get("shot_scale", {}), 0.009)
+    tags = {}
+    if scene != "unknown":
+        tags[scene] = scene_conf
+    if night:
+        tags[lighting] = light_conf
+    tags.update(subjects)
+    tags.update(actions)
+    if scale != "unknown":
+        tags[SHOT_SCALE_ZH[scale]] = scale_conf
+    if not tags:
+        tags = dict.fromkeys(cues, 0.15)
+    return {
+        "scene": scene, "objects": list(subjects), "actions": list(actions),
+        "shot_scale": scale, "tag_scores": tags,
+        "persons": dict(mask) if mask and "人物" in subjects else dict(_EMPTY_PERSON),
+        "confidence": round(float(np.mean(list(tags.values()))), 3),
+        "caption": "推测为" + "、".join(tags),
+    }
 
-            frame_results.append(
-                {
-                    "caption": caption,
-                    "objects": f_objs,
-                    "actions": f_acts,
-                    "shot_scale": f_scale,
-                    "composition": comp,
-                    "persons": p_info,
-                    "confidence": round(_clamp(f_sconf, 0.15, 0.95), 3),
-                }
-            )
 
-        # Build deduplicated tag list & calibrated tag_confidences
-        tags: List[str] = []
-        tag_confidences: Dict[str, float] = {}
-        if best_scene != "unknown":
-            tags.append(best_scene)
-            tag_confidences[best_scene] = round(best_scene_conf, 3)
-        for sb in selected_subjects:
-            if sb not in tags:
-                tags.append(sb)
-            tag_confidences[sb] = round(subject_conf_map.get(sb, best_scene_conf), 3)
-        for ac in selected_actions:
-            if ac not in tags:
-                tags.append(ac)
-            tag_confidences[ac] = round(action_conf_map.get(ac, best_scene_conf), 3)
-        if best_scale != "unknown":
-            szh = SHOT_SCALE_ZH[best_scale]
-            if szh not in tags:
-                tags.append(szh)
-            tag_confidences[szh] = round(best_scale_conf, 3)
-
-        top_subj_conf = max(subject_conf_map.values()) if subject_conf_map else best_scene_conf
-        seg_conf = round(
-            _clamp(0.45 * best_scene_conf + 0.35 * top_subj_conf + 0.20 * best_scale_conf, 0.15, 0.95),
-            3,
-        )
-
-        avg_person = {
-            "count_estimate": max((fr["persons"]["count_estimate"] for fr in frame_results), default=0),
-            "area_ratio": round(
-                float(np.mean([fr["persons"]["area_ratio"] for fr in frame_results])) if frame_results else 0.0,
-                4,
-            ),
-            "center_x": round(
-                float(np.mean([fr["persons"]["center_x"] for fr in frame_results])) if frame_results else 0.5,
-                3,
-            ),
-            "center_y": round(
-                float(np.mean([fr["persons"]["center_y"] for fr in frame_results])) if frame_results else 0.5,
-                3,
-            ),
-        }
-
-        return {
-            "model_version": self.model_version,
-            "scene_type": best_scene,
-            "scene_type_confidence": round(best_scene_conf, 3),
-            "subjects": selected_subjects,
-            "actions": selected_actions,
-            "shot_scale": best_scale,
-            "shot_scale_zh": SHOT_SCALE_ZH.get(best_scale, "未知景别"),
-            "composition": frame_results[0]["composition"] if frame_results else "平衡自然构图",
-            "orientation": asset_orientation,
-            "persons": avg_person,
-            "tags": tags,
-            "tag_confidences": tag_confidences,
-            "confidence": seg_conf,
-            "frame_results": frame_results,
-        }
+def _summarize_frames(frames: List[dict], version: str, orientation: str) -> dict:
+    """Vote on supported frame labels rather than classifying a synthetic average image."""
+    count = len(frames)
+    votes: Dict[str, List[float]] = {}
+    for frame in frames:
+        for label, value in frame["tag_scores"].items():
+            votes.setdefault(label, []).append(value)
+    # Require a majority to avoid transferring a glimpse of one object to the
+    # entire shot. A tied pair of different scenes must not become a confident tag.
+    tags = {
+        label: round(sum(values) / count, 3)
+        for label, values in votes.items() if len(values) * 2 > count
+    }
+    scene = next((f["scene"] for f in frames if f["scene"] in tags and f["scene"] != "夜景"), "unknown")
+    # A shot moving from a road to an intersection can still be called a street
+    # scene even if no single subtype has a majority.
+    if scene == "unknown":
+        for group, broad in ((_ROAD_SCENES, "街道"), (_INDOOR_SCENES, "室内")):
+            support = sum(f["scene"] in group for f in frames)
+            if support * 2 > count:
+                scene = broad
+                tags[broad] = round(0.4 * support / count, 3)
+                break
+    if scene == "unknown" and "夜景" in tags:
+        scene = "夜景"
+    subjects = [k for k in tags if k in SUBJECT_PROMPTS]
+    actions = [k for k in tags if k in ACTION_PROMPTS]
+    scale = next((k for k, name in SHOT_SCALE_ZH.items() if name in tags), "unknown")
+    if not tags and count:
+        tags["待确认"] = 0.15
+    people = [f["persons"] for f in frames if f["persons"]["area_ratio"] > 0 and "人物" in subjects]
+    person = dict(_EMPTY_PERSON)
+    if people:
+        person["count_estimate"] = max(p["count_estimate"] for p in people)
+        person["area_ratio"] = round(sum(p["area_ratio"] for p in people) / count, 4)
+        for coord in ("center_x", "center_y"):
+            person[coord] = round(float(np.mean([p[coord] for p in people])), 3)
+    return {
+        "model_version": version,
+        "scene_type": scene,
+        "scene_type_confidence": tags.get(scene, 0.15),
+        "subjects": subjects,
+        "actions": actions,
+        "shot_scale": scale,
+        "shot_scale_zh": SHOT_SCALE_ZH[scale],
+        "composition": frames[0]["composition"] if frames else "",
+        "orientation": orientation,
+        "persons": person,
+        "tags": list(tags),
+        "tag_confidences": tags,
+        "confidence": max(0.15, round(sum(tags.values()) / max(1, len(tags)), 3)),
+        "frame_results": [{k: v for k, v in fr.items() if k not in ("scene", "tag_scores")} for fr in frames],
+    }

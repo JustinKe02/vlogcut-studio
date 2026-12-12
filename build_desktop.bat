@@ -25,23 +25,12 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [3/3] 关闭旧进程并更新可执行文件...
-taskkill /F /T /IM "VlogCut Studio.exe" >nul 2>&1
-ping -n 2 127.0.0.1 >nul
-
-copy /Y "%ROOT%src-tauri\target\release\vlogcut-studio.exe" "%ROOT%VlogCut Studio.exe" >nul
+echo [3/3] 安装并校验最新桌面程序，清理重复的 EXE...
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%ROOT%src-tauri\install-desktop.ps1"
 if errorlevel 1 (
-    echo 复制 VlogCut Studio.exe 失败，请检查文件是否仍被占用!
+    echo 安装未完成，请保存工程并关闭程序后重试。
     pause
     exit /b 1
-)
-if exist "%ROOT%src-tauri\target\release\WebView2Loader.dll" (
-    copy /Y "%ROOT%src-tauri\target\release\WebView2Loader.dll" "%ROOT%WebView2Loader.dll" >nul
-    if errorlevel 1 (
-        echo 复制 WebView2Loader.dll 失败!
-        pause
-        exit /b 1
-    )
 )
 
 echo 构建完成: %ROOT%VlogCut Studio.exe

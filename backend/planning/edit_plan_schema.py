@@ -70,6 +70,26 @@ def validate_edit_plan(
     Returns a list of issue strings (empty list means completely clean).
     """
     issues: List[str] = []
+    story = plan.project_settings.get("story_mode") is True
+    if plan.project_id != project.id:
+        issues.append("[ERROR] 粗剪方案属于其他工程。")
+    if story:
+        from media.inspection_identity import stale_assets
+        from planning.story_cut import evidence_key, matches_aspect
+        from planning.shot_selector import resolve_segment_window_us
+        from inspection_schemas import sec_to_us
+        from services.storage import compute_transition_overlap
+        import math
+        stale = stale_assets(project)
+        cursor = previous_duration = 0.0
+        if plan.project_settings.get("project_revision") != project.revision:
+            issues.append("[ERROR] 工程已更改，请重新生成故事粗剪。")
+        evidence = plan.project_settings.get("evidence")
+        if not isinstance(evidence, dict):
+            return ["[ERROR] 缺少镜头依据，请重新生成故事粗剪。"]
+        aspect = plan.project_settings.get("target_aspect")
+        if aspect not in ("auto", "16:9", "9:16"):
+            issues.append("[ERROR] 故事粗剪画幅无效。")
     assets_by_id: Dict[str, MediaAsset] = {a.id: a for a in (project.assets or [])}
 
     if not plan.clips:
@@ -80,10 +100,24 @@ def validate_edit_plan(
     segs_by_id: Dict[str, SceneSegment] = {s.segment_id: s for s in seg_list}
 
     seen_segment_ids: Dict[str, int] = {}
+    subtitle_ids = {s.id for s in project.subtitles}
     last_track_pos: Dict[str, Tuple[float, float, int]] = {}  # track -> (timeline_start, timeline_end, order)
 
     for idx, clip in enumerate(plan.clips):
         label = f"片段 #{clip.order if clip.order is not None else idx} ({clip.segment_id or clip.asset_id})"
+        for sub in clip.generated_subtitles:
+            if not (
+                story and plan.project_settings.get("auto_subtitles") is True
+                and clip.track == "V1" and clip.audio_policy != "mute_broll"
+                and sub.id and sub.id not in subtitle_ids and sub.id in clip.subtitle_ids
+                and sub.asset_id == clip.asset_id and sub.text.strip()
+                and not sub.deleted and not sub.is_silence and not sub.track_index
+                and sub.timeline_start is None and sub.timeline_end is None
+                and clip.source_start <= sub.source_start < sub.source_end <= clip.source_end
+                and all(sub.source_start <= w.start < w.end <= sub.source_end for w in sub.words)
+            ):
+                issues.append(f"[ERROR] {label} 自动字幕与原片区间不符，请重新生成。")
+            subtitle_ids.add(sub.id)
 
         # 1. Asset existence check
         asset = assets_by_id.get(clip.asset_id)
@@ -148,6 +182,37 @@ def validate_edit_plan(
 
         # 4. Strict REJECT exclusion check
         seg = segs_by_id.get(clip.segment_id) if clip.segment_id else None
+        if story:
+            if not all(math.isfinite(v) for v in (clip.source_start, clip.source_end, clip.transition_duration,
+                                                  clip.timeline_start, clip.timeline_end, plan.estimated_duration_sec)):
+                issues.append(f"[ERROR] {label} 时长无效。")
+                continue
+            duration = round(clip.source_end - clip.source_start, 4)
+            ov = compute_transition_overlap(clip.transition_in, clip.transition_duration,
+                                            previous_duration, duration, cursor)
+            expected_start = round(cursor - ov, 4)
+            cursor = round(expected_start + duration, 4)
+            previous_duration = duration
+            if (clip.order != idx or abs(clip.timeline_start - expected_start) > 0.003
+                    or abs(clip.timeline_end - cursor) > 0.003
+                    or (clip.transition_in != "none" and not 0.1 <= clip.transition_duration <= 2)):
+                issues.append(f"[ERROR] {label} 的时间线位置与实际时长或转场不一致。")
+            if (not seg or not asset or seg.project_id != project.id or seg.asset_id != clip.asset_id
+                    or asset.source_missing or asset.id in stale
+                    or asset.tag == "reject" or not matches_aspect(asset, aspect)
+                    or evidence.get(clip.segment_id) != evidence_key(seg, asset)):
+                issues.append(f"[ERROR] {label} 的素材、审核或分析结果已更改，请重新生成。")
+            elif clip.track != "V1" or clip.segment_id in seen_segment_ids:
+                issues.append(f"[ERROR] {label} 必须在主轨上且只能使用一次。")
+            else:
+                start, end, pinned = resolve_segment_window_us(seg)
+                s, e = clip.source_start_us, clip.source_end_us
+                if ((seg.media_type == "video" and (s < seg.source_start_us or e > seg.source_end_us))
+                        or (pinned and (s, e) != (start, end))
+                        or abs(sec_to_us(clip.source_start)-s) > 100
+                        or abs(sec_to_us(clip.source_end)-e) > 100
+                        or (seg.media_type == "video" and asset.duration > 0 and e > sec_to_us(asset.duration) + 1000)):
+                    issues.append(f"[ERROR] {label} 超出镜头范围或改变了人工入出点。")
         if seg is not None and seg.review_status == "REJECT":
             issues.append(
                 f"[ERROR] {label} 已被标记为 REJECT（排除），禁止出现在 EditPlan 中"
@@ -166,4 +231,6 @@ def validate_edit_plan(
             else:
                 seen_segment_ids[clip.segment_id] = clip.order
 
+    if story and abs(cursor - plan.estimated_duration_sec) > 0.003:
+        issues.append("[ERROR] 故事粗剪总时长与各镜头实际时长不符。")
     return issues

@@ -7,6 +7,8 @@ numpy>=1.26.0
 scipy>=1.13.0
 soundfile>=0.12.1
 Pillow>=10.4.0
+opencv-contrib-python-headless>=4.13,<5
+av>=14.0.0
 librosa>=0.10.2
 pyJianYingDraft>=0.2.0
 
@@ -17,7 +19,7 @@ faster-whisper>=1.1.0
 demucs>=4.0.1
 audio-separator[gpu]>=0.25.0
 onnxruntime>=1.19.0
-transformers>=4.45.0
+transformers>=4.57.0,<5
 sentencepiece>=0.2.0
 sacremoses>=0.1.1
 sherpa-onnx>=1.12.0

@@ -2,6 +2,7 @@ import type {
   AdjustmentClip,
   AudioEqPreset,
   AudioKeyframe,
+  BgmClip,
   BlendMode,
   ClipAnimation,
   ClipAnimInType,
@@ -216,7 +217,7 @@ export function clipDuration(clip: TimelineClip): number {
       const d = clipDuration(ch)
       if (d <= 0) continue
       const ov = prev ? computeTransitionOverlap(prev, ch) : 0
-      total += Math.max(0.05, d - ov)
+      total += Math.max(0, d - ov)
       prev = ch
     }
     return Math.max(0.1, total)
@@ -263,6 +264,7 @@ export function expandCompoundClip(clip: TimelineClip): TimelineClip[] {
       id: raw.id || `${clip.id}_ch_${i}`,
       track: clip.track,
       disabled: clip.disabled || raw.disabled,
+      transition_in: prev ? raw.transition_in : clip.transition_in,
     }
     const ov = prev ? computeTransitionOverlap(prev, ch) : 0
     const start = Math.max(0, cursor - ov)
@@ -300,7 +302,7 @@ export function sourceOffsetToTimelineOffset(clip: TimelineClip, srcOffset: numb
     const u0 = i * du
     if (targetU <= u0) break
     const frac = Math.min(1, (targetU - u0) / du)
-    const spd = evaluateSpeedCurveAt(clip.speed_curve!, u0 + 0.5 * du * frac)
+    const spd = evaluateSpeedCurveAt(clip.speed_curve!, u0 + 0.5 * du)
     acc += (srcDur * du * frac) / Math.max(0.1, spd)
   }
   return acc
@@ -381,6 +383,17 @@ export function recomputeV1(clips: TimelineClip[], magnetEnabled = true): Timeli
   return clips.map((c, idx) => (startByIdx.has(idx) ? { ...c, timeline_start: startByIdx.get(idx)! } : c))
 }
 
+export function frameTime(time: number, fps: number): number {
+  const rate = Math.max(1, fps || 30)
+  return Math.max(0, Math.round(time * rate) / rate)
+}
+
+export function audioDuration(item: BgmClip | VoiceoverClip): number {
+  const start = item.source_start ?? 0
+  const end = (item.source_end ?? 0) > start ? item.source_end! : item.duration
+  return Math.max(0, end - start) / Math.max(0.2, item.speed ?? 1)
+}
+
 export function getTimelineDuration(clips: TimelineClip[], project?: ProjectState | null): number {
   let maxEnd = 0
   for (const c of clips) {
@@ -392,14 +405,12 @@ export function getTimelineDuration(clips: TimelineClip[], project?: ProjectStat
   if (project) {
     for (const b of project.bgm_clips || []) {
       if (b.disabled) continue
-      const spd = Math.max(0.2, b.speed ?? 1)
-      const end = (b.timeline_start || 0) + Math.max(0, (b.source_end ?? b.duration) - (b.source_start ?? 0)) / spd
+      const end = (b.timeline_start || 0) + audioDuration(b)
       if (end > maxEnd) maxEnd = end
     }
     for (const v of project.voiceover_clips || []) {
       if (v.disabled) continue
-      const spd = Math.max(0.2, v.speed ?? 1)
-      const end = (v.timeline_start || 0) + Math.max(0, (v.source_end ?? v.duration) - (v.source_start ?? 0)) / spd
+      const end = (v.timeline_start || 0) + audioDuration(v)
       if (end > maxEnd) maxEnd = end
     }
     for (const ov of project.text_overlays || []) {
@@ -444,8 +455,10 @@ export function findActiveV1AtTime(clips: TimelineClip[], t: number): ActiveClip
     const c = active[i]
     const dur = clipDuration(c)
     const end = c.timeline_start + dur
-    const isLast = i === active.length - 1
-    if (clamped >= c.timeline_start - 0.0005 && (clamped < end || (isLast && clamped <= end + 0.04))) {
+    // Saved starts are rounded to 100 microseconds. Use the same precision at
+    // both edges so frame 2/30 belongs to the clip stored at 0.0667.
+    if (Math.round(clamped * 10000) >= Math.round(c.timeline_start * 10000) &&
+        Math.round(clamped * 10000) < Math.round(end * 10000)) {
       const local = Math.max(0, Math.min(dur, clamped - c.timeline_start))
       const info = timelineOffsetToSourceInfo(c, local)
       const src = Math.min(c.source_end, c.source_start + info.sourceOffset)
@@ -568,12 +581,10 @@ export function findActiveVideoOverlaysAtTime(clips: TimelineClip[], t: number):
     const c = overlays[i]
     const dur = clipDuration(c)
     const end = c.timeline_start + dur
-    const nextSameTrack = overlays.slice(i + 1).find((x) => x.track === c.track)
-    const isLastOnTrack = !nextSameTrack
-    if (
-      clamped >= c.timeline_start - 0.0005 &&
-      (clamped < end || (isLastOnTrack && clamped <= end + 0.04))
-    ) {
+    // Saved starts are rounded to 100 microseconds. Use the same precision at
+    // both edges so frame 2/30 belongs to the clip stored at 0.0667.
+    if (Math.round(clamped * 10000) >= Math.round(c.timeline_start * 10000) &&
+        Math.round(clamped * 10000) < Math.round(end * 10000)) {
       const local = Math.max(0, Math.min(dur, clamped - c.timeline_start))
       const info = timelineOffsetToSourceInfo(c, local)
       const src = Math.min(c.source_end, c.source_start + info.sourceOffset)
@@ -595,7 +606,7 @@ export function findActiveAdjustmentAtTime(project: ProjectState, t: number): Ad
   const list = project.adjustment_clips || []
   for (let i = list.length - 1; i >= 0; i--) {
     const a = list[i]
-    if (!a.disabled && t >= a.timeline_start && t <= a.timeline_start + a.duration) {
+    if (!a.disabled && t >= a.timeline_start && t < a.timeline_start + a.duration) {
       return a
     }
   }
@@ -619,7 +630,7 @@ export function computeSnapTime(
     }
   }
   if (bestPt !== null) {
-    return { time: Math.round(bestPt * 1000) / 1000, snappedTo: bestPt }
+    return { time: bestPt, snappedTo: bestPt }
   }
   return { time: Math.round(Math.max(0, rawTime) * 1000) / 1000, snappedTo: null }
 }
@@ -967,11 +978,21 @@ export function getActiveSpeechWindows(
   }
   for (const vo of voiceoverClips) {
     if (vo.disabled) continue
-    const spd = Math.max(0.2, vo.speed ?? 1)
-    const dur = Math.max(0, (vo.source_end ?? vo.duration) - (vo.source_start ?? 0)) / spd
+    const dur = audioDuration(vo)
     if (dur >= 0.05) {
       windows.push([vo.timeline_start || 0, (vo.timeline_start || 0) + dur])
     }
   }
   return windows
+}
+
+/** Non-drop timecode. Omit the hour field on short projects to fit narrow monitors. */
+export function formatFrameTime(sec: number, fps: number): string {
+  const rate = Math.max(1, fps || 30)
+  const nominal = Math.round(rate)
+  const totalFrames = Math.floor(Math.max(0, sec) * rate + 1e-7)
+  const seconds = Math.floor(totalFrames / nominal)
+  const fields = [Math.floor(seconds / 60) % 60, seconds % 60, totalFrames % nominal]
+  if (seconds >= 3600) fields.unshift(Math.floor(seconds / 3600))
+  return fields.map((value) => String(value).padStart(2, '0')).join(':')
 }

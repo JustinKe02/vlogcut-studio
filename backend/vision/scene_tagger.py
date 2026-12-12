@@ -20,7 +20,7 @@ _VALID_SHOT_SCALES = {"wide", "medium", "close_up", "extreme_close_up", "unknown
 CAMERA_MOTION_ZH: Dict[str, str] = {
     "static": "画面平稳",
     "pan": "镜头平移",
-    "handheld": "手持跟拍",
+    "handheld": "画面有晃动",
     "zoom_in": "镜头推近",
     "zoom_out": "镜头拉远",
     "tilt": "镜头俯仰",
@@ -57,7 +57,7 @@ def infer_camera_motion(seg: SceneSegment) -> CameraMotionType:
         return "pan"
 
     # Very steady low-displacement shot
-    if pan < 0.08 and shake < 0.09 and stab >= 82.0:
+    if pan < 0.08 and shake < 0.09 and stab >= 82.0 and seg.motion_intensity < 0.25 and "骑行" not in seg.actions:
         return "static"
 
     # Moderate handheld sway
@@ -79,46 +79,43 @@ def build_segment_summary(seg: SceneSegment) -> str:
     actions = [a for a in (seg.actions or []) if a]
     motion_zh = CAMERA_MOTION_ZH.get(seg.camera_motion, "")
 
-    # Compose core phrase like "海边自然风景远景" or "室内餐厅中景"
     parts: List[str] = []
-    lead = ""
-    if scene:
-        lead = scene
-        if "自然景物" in subjects and scene in ("海边", "山林", "室外"):
-            lead = f"{scene}自然风景"
-        if scale_zh:
-            lead = f"{lead}{scale_zh}"
-    elif scale_zh:
-        lead = f"{scale_zh}画面"
-    elif subjects:
-        lead = f"{'、'.join(subjects[:2])}画面"
+    if scene or subjects or scale_zh:
+        lead = scene or ("、".join(subjects[:2]) if subjects else "")
+        if "夜景" in seg.tags and scene != "夜景":
+            lead = f"夜间{lead}"
+        prefix = "推测为" if seg.confidence >= 0.35 else "初步推测为"
+        parts.append(f"{prefix}{lead}{scale_zh or '画面'}")
     else:
-        lead = "日常镜头画面"
-
-    prefix = "推测为" if seg.confidence >= 0.35 else "初步推测为"
-    parts.append(f"{prefix}{lead}")
+        cue = next((t for t in seg.tags if t in (
+            "暗场", "近纯色画面", "画面偏暗", "画面偏亮", "暖色调", "冷色调", "竖屏画面", "横屏画面",
+        )), "")
+        lead = ""
+        if cue:
+            parts.append(f"初步推测为{cue}")
+        parts.append("场景与主体待确认")
 
     # Mention key subjects not already folded into lead
     extra_subjs = [s for s in subjects if s not in lead and not (s == "自然景物" and "自然" in lead)]
     if extra_subjs:
-        parts.append(f"含{'与'.join(extra_subjs[:2])}")
+        parts.append(f"可见{'与'.join(extra_subjs[:2])}")
 
     # Mention informative actions
     meaningful_actions = [a for a in actions if a != "静止观赏"]
     if meaningful_actions:
-        parts.append(f"可见{'、'.join(meaningful_actions[:2])}")
+        parts.append(f"可能在{'、'.join(meaningful_actions[:2])}")
 
     # Mention camera motion if known
     if motion_zh:
         parts.append(motion_zh)
 
     if seg.has_speech:
-        parts.append("含口播内容")
+        parts.append("含语音")
     elif seg.ambient_protected:
         parts.append("保留环境声氛围")
 
     if seg.model_version == "heuristic_fallback_v1":
-        parts.append("基础特征估计")
+        parts.append("仅按画面基础特征估计")
 
     return "，".join(parts)
 
@@ -155,6 +152,14 @@ def analyze_and_tag_segments(
         seg.analysis_status = "running"
         frames = frames_by_seg.get(seg.segment_id, [])
 
+        # A failed re-analysis must not leave stale visual labels searchable.
+        seg.scene_type = "unknown"
+        seg.subjects = []
+        seg.actions = []
+        seg.shot_scale = "unknown"
+        seg.tags = []
+        seg.tag_confidences = {}
+        seg.camera_motion = infer_camera_motion(seg)
         try:
             analysis, seg_emb = analyze_segment_frames(seg, frames, provider=prov)
         except Exception as exc:
@@ -168,9 +173,6 @@ def analyze_and_tag_segments(
             embeddings[seg.segment_id] = seg_emb
 
         if analysis is None:
-            seg.scene_type = "unknown"
-            seg.shot_scale = "unknown"
-            seg.camera_motion = infer_camera_motion(seg)
             seg.summary = "未找到可读关键帧，暂无法完成视觉标注"
             seg.confidence = 0.15
             seg.model_version = getattr(prov, "model_version", "heuristic_fallback_v1")
@@ -183,7 +185,6 @@ def analyze_and_tag_segments(
         seg.actions = [str(x) for x in (analysis.get("actions") or []) if str(x).strip()]
         raw_scale = str(analysis.get("shot_scale") or "unknown")
         seg.shot_scale = raw_scale if raw_scale in _VALID_SHOT_SCALES else "unknown"  # type: ignore[assignment]
-        seg.camera_motion = infer_camera_motion(seg)
         seg.tags = [str(x) for x in (analysis.get("tags") or []) if str(x).strip()]
         seg.tag_confidences = {
             str(k): max(0.0, min(1.0, round(float(v), 3)))

@@ -16,25 +16,25 @@
     margin: 0;
     padding: 0;
     overflow: hidden;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-    font-size: 13px;
-    background-color: #0d0e10;
+    font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    background-color: #0c0e12;
     color: #e4e4e7;
   }
 }
 
-/* Custom sleek dark scrollbars like CapCut Desktop */
+/* Quiet scrollbars and high-contrast slider handles */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #121316;
+  background: transparent;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #30343d;
+  background: #3e4551;
   border-radius: 3px;
 }
 
@@ -62,15 +62,15 @@ input[type="range"]::-webkit-slider-thumb {
   width: 12px;
   height: 12px;
   border-radius: 9999px;
-  background: #00d4da;
+  background: #5ce5cb;
   margin-top: -4px;
-  border: 2px solid #0d0e10;
+  border: 2px solid #0c0e12;
   transition: transform 0.1s ease;
 }
 
 input[type="range"]::-webkit-slider-thumb:hover {
   transform: scale(1.18);
-  background: #33eef3;
+  background: #84f1dc;
 }
 
 .striped-deleted {

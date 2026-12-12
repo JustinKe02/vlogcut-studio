@@ -1,0 +1,21 @@
+.vc-space,.vc-space-preview {display:grid; gap:10px; padding:14px; border:1px solid var(--vc-line); background:#121419; border-radius:9px; color:#e4e8ef; font-size:12px; min-width:0; grid-template-columns:minmax(0,1fr)}
+.vc-space header,.vc-space header strong,.vc-space-actions,.vc-space-budget form,.vc-space-budget label {display:flex; align-items:center; gap:8px}
+.vc-space header {justify-content:space-between}
+.vc-space header span,.vc-space-counts span,.vc-space small {font-size:11px; color:#a4adbd}
+.vc-space select,.vc-space input,.vc-space-counts>div {background:#1c2028; border:1px solid #313641; border-radius:6px; padding:7px; min-width:0}
+.vc-space select {width:100%; font-size:12px}
+.vc-space-counts {display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:6px; font-variant-numeric:tabular-nums}
+.vc-space-counts>div {display:grid; gap:5px}
+.vc-space-budget {display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:18px}
+.vc-space input {width:76px; padding:5px}
+.vc-space progress {height:5px; width:100%; accent-color:var(--vc-mint)}
+.vc-space-actions {flex-wrap:wrap}
+.studio-app .vc-space .vc-btn {background:#262c36; color:#d5dae4; border:1px solid #343c47; font-size:11px}
+.studio-app .vc-space .vc-btn:disabled {opacity:.5}
+.studio-app .vc-space .vc-btn:not(:disabled):hover {border-color:#53bbaa}
+.studio-app .vc-space [data-clean-confirm] {background:#53272c; color:#ffb8b4; border-color:#82434a}
+.vc-space-preview {background:#1c2027; padding:11px}
+.vc-space-list {max-height:142px; overflow:auto; overflow-wrap:anywhere}
+.vc-space-list>div {display:grid; gap:3px; margin-bottom:6px}
+.vc-space small.text-amber-300 {color:#f6c581}
+.vc-space [role=status] {color:#c1d3ed; overflow-wrap:anywhere}

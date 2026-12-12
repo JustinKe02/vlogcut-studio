@@ -161,7 +161,7 @@ def ensure_builtin_sfx_library() -> List[Dict]:
     return items
 
 
-def detect_audio_beats(audio_path: Path, sensitivity: float = 0.55) -> List[float]:
+def detect_audio_beats(audio_path: Path, sensitivity: float = 0.55, limit_seconds: int = 0) -> List[float]:
     """
     100% offline NumPy onset/beat detector for Jianying-style '自动踩点'.
     Decodes audio via FFmpeg to 22.05kHz mono PCM, computes spectral flux over 512-sample frames,
@@ -179,6 +179,7 @@ def detect_audio_beats(audio_path: Path, sensitivity: float = 0.55) -> List[floa
             "error",
             "-i",
             str(audio_path),
+            *(["-t", str(limit_seconds)] if limit_seconds > 0 else []),
             "-vn",
             "-ac",
             "1",

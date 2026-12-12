@@ -1,15 +1,16 @@
 """
 High-Fidelity Pillow RGBA Overlay & Subtitle Renderer (`overlay_renderer.py`).
-Gives 100% WYSIWYG export parity without relying on FFmpeg's libass build:
+Render overlays without relying on FFmpeg's optional libass build:
   - Local Windows system font enumeration & resolution (including custom fonts)
   - TextOverlay RGBA PNG rendering: font_preset, custom color & bg_color, letter_spacing,
     vertical layout, rounded pill/card backgrounds, shadow, stroke, rotation
   - Rich Subtitle RGBA PNG rendering: word-wrapping, per-track / per-subtitle style overrides,
-    independent bilingual secondary_font_size & secondary_color, karaoke/highlight dual-layer PNGs!
+    independent bilingual secondary_font_size & secondary_color and per-word highlighting.
 """
 import re
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -316,23 +317,30 @@ def _merge_subtitle_style(
     return st
 
 
-def render_subtitle_png(
+@dataclass
+class SubtitleCard:
+    width: int
+    height: int
+    y: int
+    animation: str
+    paint: Callable[[int], Image.Image]
+
+
+_EMPHASIS = re.compile(r"\d+(?:\.\d+)?%?|[A-Za-z0-9-]+|非常|最美|必去|推荐|日落|好吃|震撼|重要|第一")
+
+
+def layout_subtitle(
     primary_text: str,
     secondary_text: str,
     style: SubtitleStyle,
     canvas_w: int,
     canvas_h: int,
-    out_path: Path,
     track_index: int = 0,
     track_styles: Optional[Dict[str, Dict]] = None,
     seg_override: Optional[Dict] = None,
-    highlight_mode: bool = False,
-) -> Tuple[Path, int, int, int]:
-    """
-    Render a crisp anti-aliased RGBA subtitle card PNG (supporting bilingual independent style,
-    custom font, stroke, shadow, rounded background box, and karaoke highlight variant).
-    Returns (path, img_w, img_h, y_px).
-    """
+    load_font: Callable = _load_pil_font,
+) -> SubtitleCard:
+    """Measure once. Paint lazily so a long film never holds every subtitle bitmap in RAM."""
     st = _merge_subtitle_style(style, track_styles, track_index, seg_override)
     scale = canvas_h / 1080.0
     font_px = max(18, int(round(float(st.get("font_size", 44)) * scale)))
@@ -341,10 +349,12 @@ def render_subtitle_png(
     bold = bool(st.get("bold", True))
     font_family = str(st.get("font_family", "Microsoft YaHei"))
 
-    primary_col = parse_css_color(
-        str(st.get("highlight_color", "#FFE047")) if highlight_mode else str(st.get("color", "#FFFFFF")),
-        (255, 255, 255, 255),
-    )
+    primary_col = parse_css_color(str(st.get("color", "#FFFFFF")), (255, 255, 255, 255))
+    highlight_col = parse_css_color(str(st.get("highlight_color", "#FFE047")), (255, 224, 71, 255))
+    animation = st.get("animation", "none")
+    terms = st.get("highlight_terms")
+    terms = [t for t in terms if isinstance(t, str) and t] if isinstance(terms, list) else []
+    emphasis = re.compile("|".join(map(re.escape, terms))) if terms else _EMPHASIS
     sec_col = parse_css_color(str(st.get("secondary_color", "#E2E8F0")), (226, 232, 240, 255))
     outline_col = parse_css_color(str(st.get("outline_color", "#000000")), (0, 0, 0, 255))
     outline_w = max(0, int(round(float(st.get("outline_width", 2.5)) * scale)))
@@ -352,14 +362,25 @@ def render_subtitle_png(
     bg_on = bool(st.get("bg_enabled", False))
     bg_col = parse_css_color(str(st.get("bg_color", "rgba(0,0,0,0.58)")), (0, 0, 0, 150))
 
-    f_main = _load_pil_font(font_family, font_px, bold=bold)
-    f_sec = _load_pil_font(font_family, sec_px, bold=False)
+    f_main = load_font(font_family, font_px, bold)
+    f_sec = load_font(font_family, sec_px, False)
 
     dummy = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
     ddraw = ImageDraw.Draw(dummy)
     max_w = int(canvas_w * 0.88)
 
     p_lines = _wrap_text(ddraw, (primary_text or "").strip(), f_main, max_w, spacing)
+    # Mark on the unwrapped text so a keyword split by the canvas edge still
+    # highlights on both rows. _wrap_text discards paragraph breaks only.
+    emphasized = []
+    if animation == "highlight":
+        for para in primary_text.strip().splitlines():
+            if not para.strip():
+                continue
+            chars = bytearray(len(para))
+            for match in emphasis.finditer(para):
+                chars[match.start():match.end()] = b"\x01" * (match.end() - match.start())
+            emphasized.extend(chars)
     s_lines = (
         _wrap_text(ddraw, secondary_text.strip(), f_sec, max_w, spacing)
         if secondary_text and secondary_text.strip() and bool(st.get("secondary_enabled", True))
@@ -380,32 +401,55 @@ def render_subtitle_png(
     img_w = min(canvas_w, content_w + pad_x * 2 + outline_w * 2 + 6)
     img_h = content_h + pad_y * 2 + outline_w * 2 + 8
 
-    img = Image.new("RGBA", (img_w, img_h), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
+    def paint(lit_count: int) -> Image.Image:
+        img = Image.new("RGBA", (img_w, img_h))
+        draw = ImageDraw.Draw(img)
+        if bg_on and bg_col[3] > 5:
+            draw.rounded_rectangle([2, 2, img_w - 3, img_h - 3], radius=max(8, int(font_px * 0.25)), fill=bg_col)
 
-    if bg_on and bg_col[3] > 5:
-        draw.rounded_rectangle([2, 2, img_w - 3, img_h - 3], radius=max(8, int(font_px * 0.25)), fill=bg_col)
+        cy = pad_y + outline_w
+        char_offset = 0
+        for ln, (lw, lh) in zip(p_lines, p_dims):
+            lx = (img_w - lw) / 2
+            text_y = cy - draw.textbbox((0, 0), ln, font=f_main)[1]
+            _draw_spaced_line(
+                draw, lx, text_y, ln, f_main, primary_col,
+                stroke_width=outline_w, stroke_fill=outline_col, shadow=shadow_on, letter_spacing=spacing,
+            )
+            # Use the original line's glyph positions for both fills. Reflowing a
+            # sliced prefix would move kerned letters as the highlight advances.
+            ranges = []
+            if animation == "highlight":
+                flags = bytes(emphasized[char_offset:char_offset + len(ln)])
+                ranges = [match.span() for match in re.finditer(b"\x01+", flags)]
+                char_offset += len(ln)
+            elif animation == "karaoke" and lit_count:
+                visible = [j + 1 for j, ch in enumerate(ln) if not ch.isspace()]
+                if visible:
+                    ranges = [(0, visible[min(len(visible), lit_count) - 1])]
+                    lit_count = max(0, lit_count - len(visible))
+            if ranges:
+                highlight = img.copy()
+                _draw_spaced_line(ImageDraw.Draw(highlight), lx, text_y, ln, f_main, highlight_col, letter_spacing=spacing)
+                for start, end in ranges:
+                    x0 = round(lx + _measure_spaced_line(draw, ln[:start], f_main, spacing)[0])
+                    x1 = round(lx + _measure_spaced_line(draw, ln[:end], f_main, spacing)[0])
+                    rect = x0, cy, x1, cy + lh
+                    img.paste(highlight.crop(rect), rect)
+                    if animation == "highlight":
+                        draw.line((x0, cy + lh + 2, x1, cy + lh + 2), fill=highlight_col, width=max(1, font_px // 22))
+            cy += lh + line_gap
 
-    cy = pad_y
-    for ln, (lw, lh) in zip(p_lines, p_dims):
-        lx = (img_w - lw) / 2
-        _draw_spaced_line(
-            draw, lx, cy, ln, f_main, primary_col,
-            stroke_width=outline_w, stroke_fill=outline_col, shadow=shadow_on, letter_spacing=spacing,
-        )
-        cy += lh + line_gap
-
-    for ln, (lw, lh) in zip(s_lines, s_dims):
-        lx = (img_w - lw) / 2
-        _draw_spaced_line(
-            draw, lx, cy, ln, f_sec, sec_col,
-            stroke_width=max(1, outline_w - 1), stroke_fill=outline_col, shadow=shadow_on, letter_spacing=spacing,
-        )
-        cy += lh + max(4, line_gap // 2)
-
-    img.save(str(out_path), "PNG")
+        for ln, (lw, lh) in zip(s_lines, s_dims):
+            text_y = cy - draw.textbbox((0, 0), ln, font=f_sec)[1]
+            _draw_spaced_line(
+                draw, (img_w - lw) / 2, text_y, ln, f_sec, sec_col,
+                stroke_width=max(1, outline_w - 1), stroke_fill=outline_col, shadow=shadow_on, letter_spacing=spacing,
+            )
+            cy += lh + max(4, line_gap // 2)
+        return img
 
     pos_y = float(st.get("pos_y", 0.88))
     base_y = int(round(canvas_h * pos_y - img_h * 0.5))
     y_px = max(16, min(canvas_h - img_h - 12, base_y - track_index * int(img_h * 1.15)))
-    return out_path, img_w, img_h, y_px
+    return SubtitleCard(img_w, img_h, y_px, animation, paint)

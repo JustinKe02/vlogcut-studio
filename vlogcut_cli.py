@@ -141,7 +141,16 @@ def main():
         default="mixed",
         choices=["daily", "travel", "walk", "talking_head", "food", "mixed"],
     )
-    p_plan.add_argument("--target-duration", type=float, default=60.0, help="Target duration in seconds")
+    p_plan.add_argument("--target-duration", type=float, help="Optional fixed target, otherwise follow the content")
+    p_plan.add_argument("--music-id", default="auto", help="auto, none or a local library ID")
+    p_plan.add_argument("--keep-grade", action="store_true", help="Keep the current grade instead of converting DJI Action 5")
+    p_plan.add_argument("--avoid-sensitive", action="store_true", help="Opt in to filtering possible personal information")
+    p_plan.add_argument("--story", action="store_true", help="Use story order even with no brief")
+    p_plan.add_argument("--brief", default="", help="Ordered subjects, dialogue and exclusions for story mode")
+    p_plan.add_argument("--aspect", choices=["auto", "16:9", "9:16"], default="auto")
+    p_plan.add_argument("--allow-sensitive", action="store_true", help=argparse.SUPPRESS)
+    p_plan.add_argument("--refine-moments", action="store_true", help="Locate events using local video proxies")
+    p_plan.add_argument("--auto-subtitles", action="store_true", help="Transcribe retained Chinese dialogue with the local Whisper model")
     p_plan.add_argument("--include-maybe", action="store_true", help="Include MAYBE segments")
     p_plan.add_argument("--only-keep", action="store_true", help="Only use user-reviewed KEEP segments")
     p_plan.add_argument("--sequence-name", default=None, help="Optional target sequence name")
@@ -276,14 +285,24 @@ def main():
         pid = resolve_project_id(base, args.project)
         body = {
             "vlog_mode": args.vlog_mode,
-            "target_duration_sec": args.target_duration,
+            "target_duration_sec": args.target_duration if args.target_duration is not None else 60,
+            "duration_mode": "target" if args.target_duration is not None else "content",
+            "music_id": args.music_id,
+            "action_lut": not args.keep_grade,
+            "auto_subtitles": args.auto_subtitles,
+            "story_mode": True,
+            "story_brief": args.brief,
+            "target_aspect": args.aspect,
+            "avoid_sensitive": args.avoid_sensitive and not args.allow_sensitive,
+            "refine_moments": args.refine_moments,
             "include_maybe": bool(args.include_maybe),
             "only_reviewed_keep": bool(args.only_keep),
             "transition_style": args.transition_style,
         }
         if args.sequence_name:
             body["sequence_name"] = args.sequence_name
-        out = call_api(base, "POST", f"/api/projects/{urllib.parse.quote(pid)}/planning/edit-plan", body)
+        out = call_api(base, "POST", f"/api/projects/{urllib.parse.quote(pid)}/planning/edit-plan",
+                       body, timeout=900 if args.auto_subtitles else 180 if args.refine_moments else 45)
         if args.apply and isinstance(out, dict) and out.get("edit_plan"):
             cmd_body = {
                 "projectId": pid,

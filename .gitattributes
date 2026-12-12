@@ -10,3 +10,5 @@
 *.wav binary
 *.png binary
 *.ico binary
+# The editor verifies the manufacturer's original SHA-256 before applying this LUT.
+"luts/DJI OSMO Action 5 Pro D-Log M to Rec.709 V1.cube" binary

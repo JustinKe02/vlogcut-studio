@@ -117,9 +117,9 @@ def main():
         print("[4/7] Verifying ambient-protected clip exemption & personal glossary...")
         ng_res = detect_ng_retakes(proj)
         assert len(ng_res["candidates"]) == 0, "Ambient-protected clip must be skipped by NG detector!"
-        prompt = build_whisper_glossary_prompt()
-        assert "Action 5 Pro" in prompt
-        assert load_user_presets().get("glossary_terms")
+        assert build_whisper_glossary_prompt(["Action 5 Pro", "小林"]) == "Action 5 Pro、小林"
+        assert build_whisper_glossary_prompt([]) == ""
+        assert isinstance(load_user_presets().get("glossary_terms"), list)
         print("   Ambient protection + personal glossary OK.")
 
         # 5. Skin-Region Masked Beauty + Video Denoise + J/L-Cut MP4 Export

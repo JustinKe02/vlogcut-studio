@@ -2115,13 +2115,13 @@ def api_transcribe(project_id: str, req: TranscribeRequest):
                 raise ValueError(next(skipped[cid] for cid in cuts))
             count = commit_clip_captions(proj, cuts, results, skipped, cancelled)
             if len(selected) == 1:
-                cb(100, f"当前片段已生成 {count} 条字幕" if count else "该片段未识别到清晰人声，已保留原字幕")
+                cb(100, f"当前片段已生成 {count} 条字幕" if count else "该片段未识别到清晰人声，未新增字幕")
                 return {"clip_id": ordered[0].clip.id, "subtitle_items": count}
             message = f"已处理 {len(selected) - len(skipped)} 段视频，生成 {count} 条字幕"
             if skipped:
                 message += f"，跳过 {len(skipped)} 段（{next(iter(skipped.values()))}）"
             elif not count:
-                message += "，未识别到清晰人声，已保留原字幕"
+                message += "，未识别到清晰人声"
             cb(100, message)
             return {"clip_ids": [t.clip.id for t in ordered if t.clip.id not in skipped],
                     "subtitle_items": count, "skipped": skipped}

@@ -1,9 +1,12 @@
 import math
 import re
 import subprocess
+import sys
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Callable, List, Optional
 
@@ -27,6 +30,19 @@ _RATE = 16_000
 _BLOCK_SEC = 120
 _whisper_cache: dict = {}
 _whisper_lock = threading.Lock()
+# Windows can fail at process exit (0xC0000409) after the cached CUDA model
+# is called first from a task thread and then directly from the main thread.
+# Keep decoding on the same worker for both the editor and direct callers.
+_asr_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vlogcut-asr") if sys.platform == "win32" else None
+
+
+def _on_recognition_thread(fn):
+    @wraps(fn)
+    def run(*args, **kwargs):
+        if _asr_worker is None:
+            return fn(*args, **kwargs)
+        return _asr_worker.submit(fn, *args, **kwargs).result()
+    return run
 
 
 def cached_whisper_path(model_size: str, root: Path) -> Optional[Path]:
@@ -50,10 +66,10 @@ def cached_whisper_path(model_size: str, root: Path) -> Optional[Path]:
 
 
 def resolve_whisper_size(requested: str = "auto") -> str:
-    """Match the editor's preference for fast local models, preserving explicit choices."""
+    """Prefer the more accurate cached model unless the editor requested a specific one."""
     if requested != "auto":
         return requested
-    for size in ("small", "large-v3-turbo", "medium"):
+    for size in ("large-v3-turbo", "medium", "small"):
         if cached_whisper_path(size, MODELS_DIR / "faster_whisper"):
             return size
     raise ValueError("本机还没有可用的语音识别模型，请到模型中心下载 Small")
@@ -109,6 +125,71 @@ def _get_whisper_model(model_size: str, *, local_only: bool = True):
             model = WhisperModel(str(path), device="cpu", compute_type="int8", local_files_only=True)
         _whisper_cache[path] = model
         return model
+
+
+@lru_cache(maxsize=1)
+def _chinese_converter():
+    try:
+        from opencc import OpenCC
+    except ImportError:
+        return None  # Keep older offline installations usable until their next dependency update.
+    return OpenCC("t2s")
+
+
+def _simplify_chinese(text: str) -> str:
+    if not re.search(r"[\u3400-\u9fff]", text):
+        return text
+    converter = _chinese_converter()
+    if converter:
+        text = converter.convert(text)
+    return re.sub(r"(?<=[\u3400-\u9fff])([,?!])", lambda m: {",": "，", "?": "？", "!": "！"}[m[1]], text)
+
+
+def _normalize_words(words: List[TranscriptWord]) -> None:
+    # Convert whole phrases before matching the user's simplified-Chinese spellings.
+    raw = "".join(w.word for w in words)
+    converted = _simplify_chinese(raw)
+    if converted == raw:
+        return
+    cursor = 0
+    for word in words:
+        end = cursor + len(word.word)
+        word.word = converted[cursor:end] if len(raw) == len(converted) else _simplify_chinese(word.word)
+        cursor = end
+
+
+def _prepare_speech(audio: np.ndarray) -> np.ndarray:
+    """Recover quiet dialogue before voice detection without clipping or amplifying digital silence."""
+    rms = float(np.sqrt(np.mean(audio * audio))) if audio.size else 0
+    if 1e-5 <= rms < .01:
+        peak = float(np.max(np.abs(audio)))
+        if peak < .95:
+            return audio * min(32., .04 / rms, .95 / peak)
+    return audio
+
+
+def _credible_speech(segment, hotwords: Optional[str], language: Optional[str]) -> bool:
+    # Batch decoding bypasses Whisper's no-speech and repetition checks.
+    logprob = getattr(segment, "avg_logprob", 0)
+    if getattr(segment, "no_speech_prob", 0) > .6 and logprob < -1:
+        return False
+    text = segment.text.strip()
+    if not re.search(r"\w", text) or re.search(r"字幕\s*(?:by|组提供)|优优独播剧场|(.{1,4})\1{5,}", text, re.I):
+        return False
+    if hotwords and "、" in hotwords and text.rstrip("。.!！") == hotwords:
+        return False
+    probs = [w.probability for w in segment.words or () if hasattr(w, "probability")]
+    if probs:
+        confidence = sum(probs) / len(probs)
+        if confidence < .25 or (logprob < -1 and confidence < .50):
+            return False
+        # Short bursts of background noise can decode as an unrelated foreign
+        # sentence. Preserve names, model numbers and mixed-language dialogue.
+        if (language == "zh" and confidence < .7 and not text.istitle()
+                and re.fullmatch(r"[a-zA-Z]+(?:[, ]+[a-zA-Z]+)+[.!?,]?", text)
+                and not any(term.casefold() in text.casefold() for term in (hotwords or "").split("、") if term)):
+            return False
+    return True
 
 
 def _glossary_rules(replacements: List[dict]):
@@ -259,6 +340,7 @@ def _audio_blocks(path: Path, start: float, end: Optional[float]):
                 proc.kill()
 
 
+@_on_recognition_thread
 def transcribe_asset(
     asset: MediaAsset,
     model_size: str = "auto",
@@ -305,12 +387,16 @@ def transcribe_asset(
         progress_cb(8, f"{device} · 正在读取{label}{length}")
 
     lang = language if language and language != "auto" else None
-    glossary_reps = load_user_presets().get("glossary_replacements") or []
+    presets = load_user_presets()
+    glossary_reps = presets.get("glossary_replacements") or []
+    hotwords = build_whisper_glossary_prompt(presets.get("glossary_terms") or []) if lang == "zh" else None
     params = dict(
         language=lang, beam_size=5, word_timestamps=True, vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": int(min_silence_sec * 1000), "speech_pad_ms": 250},
-        initial_prompt=build_whisper_glossary_prompt() if lang == "zh" else None,
-        condition_on_previous_text=False, temperature=(0.0, 0.2),
+        vad_parameters={"min_silence_duration_ms": int(min_silence_sec * 1000),
+                        "min_speech_duration_ms": 180, "speech_pad_ms": 250},
+        # Punctuation alone encourages sentence boundaries without providing words to parrot.
+        initial_prompt="，。" if lang == "zh" and not hotwords else None, hotwords=hotwords or None,
+        condition_on_previous_text=False, temperature=0.0,
     )
     speech_subs: List[SubtitleSegment] = []
     all_words: List[TranscriptWord] = []
@@ -327,6 +413,8 @@ def transcribe_asset(
             progress_cb(pct, f"{device} · {model_size} · 正在识别{label} {elapsed:.1f}{total} 秒")
 
     def flush_words():
+        if lang == "zh":
+            _normalize_words(all_words)
         for sub in _split_words_into_subtitles(asset.id, all_words, max_gap=min_silence_sec, replacements=glossary_reps):
             # Keep sub-frame trim boundaries exact after the splitter rounds to ms.
             sub.source_start, sub.source_end = sub.words[0].start, sub.words[-1].end
@@ -337,6 +425,7 @@ def transcribe_asset(
     with closing(_audio_blocks(path, start, end)) as blocks:
         for offset, audio in blocks:
             check_cancelled()
+            audio = _prepare_speech(audio)
             stop = offset + len(audio) / _RATE
             if end is not None and stop >= end - 1 / _RATE:
                 stop = end
@@ -356,11 +445,8 @@ def transcribe_asset(
                     for segment in segments:
                         check_cancelled()
                         report(min(stop, offset + segment.end))
-                        # The batched pipeline does not apply Whisper's usual silence guard.
-                        if (getattr(segment, "no_speech_prob", 0) > 0.6
-                                and getattr(segment, "avg_logprob", 0) < -1.0):
-                            continue
-                        recognized.append(segment)
+                        if _credible_speech(segment, hotwords, lang):
+                            recognized.append(segment)
                     break
                 except RuntimeError as exc:
                     if not batched or "out of memory" not in str(exc).lower():
@@ -383,7 +469,8 @@ def transcribe_asset(
                         flush_words()
                         speech_subs.append(SubtitleSegment(
                             id=f"sub_{uuid.uuid4().hex[:8]}", asset_id=asset.id, source_start=a, source_end=b,
-                            text=_apply_glossary_replacements(seg.text.strip(), glossary_reps),
+                            text=_apply_glossary_replacements(
+                                _simplify_chinese(seg.text.strip()) if lang == "zh" else seg.text.strip(), glossary_reps),
                         ))
             report(stop)
 

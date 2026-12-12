@@ -92,6 +92,21 @@ class ClipTranscriptionTests(unittest.TestCase):
         self.assertEqual(self.done(self.submit())["subtitle_items"], 0)
         self.assertEqual(storage.load_project(self.pid).subtitles, saved.subtitles)
 
+    def test_silent_rerun_removes_only_untouched_prompt_echoes_on_selected_cuts(self):
+        self.mock.return_value = [
+            SubtitleSegment(id="p1", source_start=401.2, source_end=402.5, text="词：Action 5 Pro、"),
+            SubtitleSegment(id="p2", source_start=402.5, source_end=404.8, text="D-Log M、Vlog、Rec.709。"),
+        ]
+        self.done(self.batch("other", "cut"))
+        before = storage.load_project(self.pid)
+        self.assertEqual(len(before.subtitles), 6)
+        self.mock.return_value = []
+        self.done(self.submit())
+        self.assertEqual(storage.load_project(self.pid).subtitles, before.subtitles[:4])
+        edited, _ = storage.mutate_project(self.pid, lambda p: setattr(p.subtitles[-1], "text", "我校对的内容"))
+        self.assertEqual(self.client.post(self.url, json={"clip_id": "other"}).status_code, 400)
+        self.assertEqual(storage.load_project(self.pid).subtitles, edited.subtitles)
+
     def test_recheck_edits_and_locks_without_erasing_other_captions(self):
         self.done(self.submit())
         before = storage.load_project(self.pid)
@@ -241,9 +256,9 @@ class ClipTranscriptionTests(unittest.TestCase):
         with patch("services.transcriber.cached_whisper_path", return_value=Path("local")):
             response = self.client.post(self.url, json={"clip_id": "cut"})
             self.assertEqual(response.status_code, 200)
-            self.assertIn("small", response.json()["title"])
+            self.assertIn("large-v3-turbo", response.json()["title"])
             self.done(response.json()["id"])
-        self.assertEqual(self.mock.call_args.kwargs["model_size"], "small")
+        self.assertEqual(self.mock.call_args.kwargs["model_size"], "large-v3-turbo")
 
     def test_running_and_queued_duplicates_cancel_and_retry(self):
         entered, resume = threading.Event(), threading.Event()

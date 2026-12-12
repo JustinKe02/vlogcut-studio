@@ -1,7 +1,9 @@
 """Offline ASR regression tests. No model download, microphone or user footage."""
 import tempfile
+import threading
 import unittest
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -12,7 +14,7 @@ from tests.helpers import ensure_backend_on_path
 
 ensure_backend_on_path()
 from models import MediaAsset
-from services import svip_ai, transcriber as asr
+from services import presets, svip_ai, transcriber as asr
 from services.tasks import TaskCancelledError
 
 
@@ -58,6 +60,94 @@ class TranscriberEngineTest(unittest.TestCase):
             (snapshot / "tokenizer.json").unlink()
             self.assertFalse(svip_ai.get_offline_models_status()["whisper_medium_cached"])
 
+    def test_model_priority_does_not_override_explicit_choice(self):
+        for ready, expected in [({"medium", "small"}, "medium"), ({"small"}, "small"),
+                                ({"small", "large-v3-turbo", "medium"}, "large-v3-turbo")]:
+            with patch.object(asr, "cached_whisper_path", side_effect=lambda key, root: key in ready):
+                self.assertEqual(asr.resolve_whisper_size(), expected)
+                self.assertEqual(asr.resolve_whisper_size("small"), "small")
+
+    @unittest.skipUnless(asr._asr_worker is not None, "Windows inference thread")
+    @patch.object(asr, "_get_whisper_model")
+    def test_task_and_direct_caller_share_one_recognition_thread(self, load):
+        threads = []
+
+        def decode(*args, **kwargs):
+            threads.append(threading.current_thread())
+            return [segment("你好", .2, .9)], None
+
+        load.return_value.transcribe.side_effect = decode
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(asr.transcribe_asset, self.asset, model_size="small").result(timeout=8)
+        asr.transcribe_asset(self.asset, model_size="small")
+        self.assertEqual(len(threads), 2)
+        self.assertIs(threads[0], threads[1])
+        self.assertIsNot(threads[0], threading.main_thread())
+
+    def test_weak_speech_gain_is_bounded_and_silence_is_not_amplified(self):
+        quiet = np.array([0.0002, -0.0002], dtype=np.float32)
+        np.testing.assert_allclose(asr._prepare_speech(quiet), quiet * 32)
+        for level in [0, 1e-7, .05, 1]:
+            audio = np.full(512, level, dtype=np.float32)
+            np.testing.assert_array_equal(asr._prepare_speech(audio), audio)
+        peaks = np.zeros(16000, dtype=np.float32)
+        peaks[123] = .55
+        self.assertAlmostEqual(float(asr._prepare_speech(peaks).max()), .95, places=5)
+
+    def test_mixed_language_names_are_not_treated_as_noise(self):
+        def phrase(text):
+            return segment(text, 0, 1, [SimpleNamespace(probability=.60)])
+        for text in ("去 Apple Park", "New York", "Action 5 Pro", "深圳湾"):
+            self.assertTrue(asr._credible_speech(phrase(text), None, "zh"))
+        self.assertTrue(asr._credible_speech(phrase("go home"), None, "en"))
+        self.assertTrue(asr._credible_speech(phrase("go home"), "go home", "zh"))
+        self.assertFalse(asr._credible_speech(phrase("go home"), None, "zh"))
+
+    @patch.object(asr, "_get_whisper_model")
+    def test_old_example_glossary_is_not_dictated_and_real_terms_are_respected(self, load):
+        path = self.root / "presets.json"
+        model = load.return_value
+        model.transcribe.return_value = ([segment("大江东去", .4, 2.2)], None)
+        with patch.object(presets, "PRESETS_PATH", path):
+            presets.save_user_presets(dict(presets._OLD_GLOSSARY_EXAMPLES))
+            original = path.read_bytes()
+            rows = asr.transcribe_asset(self.asset, model_size="small", detect_silence=False)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(rows[0].text, "大江东去")
+            args = model.transcribe.call_args.kwargs
+            self.assertIsNone(args["hotwords"])
+            self.assertNotRegex(args["initial_prompt"] or "", r"[\w]")
+            self.assertGreaterEqual(args["vad_parameters"]["min_speech_duration_ms"], 120)
+            presets.update_glossary(["深圳湾", "小林", "深圳湾"], [])
+            asr.transcribe_asset(self.asset, model_size="small")
+            self.assertEqual(model.transcribe.call_args.kwargs["hotwords"], "深圳湾、小林")
+            asr.transcribe_asset(self.asset, model_size="small", language="en")
+            self.assertIsNone(model.transcribe.call_args.kwargs["hotwords"])
+
+    @patch.object(asr, "_get_whisper_model")
+    def test_low_confidence_and_glossary_echo_do_not_become_captions(self, load):
+        noise = segment("噪音", .1, .5, [SimpleNamespace(word="噪音", start=.1, end=.5, probability=.15)])
+        noise.avg_logprob = -1.4
+        good = segment("小林", 2., 3., [SimpleNamespace(word="小林", start=2., end=3., probability=.9)])
+        load.return_value.transcribe.return_value = ([
+            noise, segment("小林、深圳湾。", .6, 1.3), segment("字幕by某某", 1.4, 1.9), good
+        ], None)
+        with patch.object(asr, "load_user_presets", return_value={"glossary_terms": ["小林", "深圳湾"]}):
+            rows = asr.transcribe_asset(self.asset, model_size="small", detect_silence=False)
+        self.assertEqual([(s.text, s.source_start, s.source_end) for s in rows], [("小林", 2., 3.)])
+
+    @unittest.skipUnless(asr._chinese_converter() is not None, "Optional Chinese conversion package")
+    @patch.object(asr, "_get_whisper_model")
+    def test_simplify_phrases_before_glossary_with_matching_word_times(self, load):
+        words = [SimpleNamespace(word=w, start=i * .4, end=(i + 1) * .4) for i, w in enumerate("開車去濱江?")]
+        load.return_value.transcribe.return_value = ([segment("開車去濱江?", 0, 2.4, words)], None)
+        with patch.object(asr, "load_user_presets", return_value={
+                "glossary_replacements": [{"wrong": "滨江", "right": "滨江大道"}]}):
+            rows = asr.transcribe_asset(self.asset, model_size="small", detect_silence=False)
+        self.assertEqual(rows[0].text, "开车去滨江大道？")
+        self.assertEqual("".join(w.word for w in rows[0].words), rows[0].text)
+        self.assertEqual((rows[0].words[3].start, rows[0].words[3].end), (1.2, 2.0))
+
     @patch.object(asr, "_get_whisper_model")
     def test_seek_only_selected_range_keep_absolute_coordinates(self, load):
         words = [SimpleNamespace(start=.75, end=.95, word="大"),
@@ -65,8 +155,10 @@ class TranscriberEngineTest(unittest.TestCase):
         model = load.return_value
         model.transcribe.return_value = ([segment("大江", .75, 1.25, words)], None)
         progress = []
-        rows = asr.transcribe_asset(self.asset, model_size="small", source_start=2, source_end=4,
-                                    progress_cb=lambda pct, msg: progress.append(pct))
+        with patch.object(asr, "load_user_presets", return_value={
+                "glossary_replacements": [{"wrong": "大江", "right": "大疆"}]}):
+            rows = asr.transcribe_asset(self.asset, model_size="small", source_start=2, source_end=4,
+                                        progress_cb=lambda pct, msg: progress.append(pct))
         audio = model.transcribe.call_args.args[0]
         self.assertEqual(audio.shape, (32000,))
         self.assertAlmostEqual(float(audio[3000]), 3000 / 32768, places=4)

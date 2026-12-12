@@ -1,4 +1,5 @@
 """Place speech on selected timeline cuts without captioning other uses of the assets."""
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from hashlib import sha256
@@ -89,22 +90,43 @@ def _map_captions(clip: TimelineClip, subs: list[SubtitleSegment]) -> list[Subti
     return result
 
 
+def _old_asr_artifact(previous: list[SubtitleSegment]) -> bool:
+    """Match old prompt fragments and stock credits, sometimes split across caption rows."""
+    compact = re.sub(r"[^\w]", "", "".join(s.text for s in previous)).lower()
+    if len(compact) < 5:
+        return False
+    if compact == "优优独播剧场yoyotelevisionseriesexclusive":
+        return True
+    template = "以下是日常vlog口播记录请使用规范简体中文标点常用专有名词action5prodlogmvlogrec709"
+    return compact in template and (
+        "规范简" in compact or "简体中文标点" in compact or "词action5" in compact
+        or "action5prodlog" in compact or "vlogrec70" in compact
+    )
+
+
 def commit_clip_captions(original: ProjectState, targets: dict[str, ClipTarget],
                          results: dict[str, list[SubtitleSegment]], skipped: dict[str, str],
                          cancel_check: Callable[[], bool] | None = None) -> int:
     """Commit all spoken cuts together, rechecking the latest version of the submitted sequence."""
-    if not results:
+    # An explicit re-run can clear untouched prompt echoes on clips now found to
+    # be silent. Never remove normal dialogue just because this pass heard nothing.
+    echoes = {cid for cid, target in targets.items() if cid not in results and cid not in skipped
+              and _old_asr_artifact(target.previous)}
+    if not results and not echoes:
         return 0
 
     def apply(current: ProjectState):
-        live, invalid = clip_targets(current, list(results))
+        live, invalid = clip_targets(current, [*results, *echoes])
         skipped.update(invalid)
         pending = []
+        replaced = set()
         for cid, target in live.items():
             if target.source_key != targets[cid].source_key:
                 skipped[cid] = "识别期间片段已裁剪或更换素材，请重新识别"
             elif target.previous != targets[cid].previous:
                 skipped[cid] = "识别期间字幕已更改，已保留最新编辑，请重新识别"
+            elif cid in echoes:
+                replaced.update(s.id for s in target.previous)
             else:
                 # Use current positions and speed curves, even after a move during recognition.
                 captions = _map_captions(target.clip, results[cid])
@@ -116,7 +138,7 @@ def commit_clip_captions(original: ProjectState, targets: dict[str, ClipTarget],
         writable = [i for i in range(6) if not current.track_locks.get(f"T{i+1}")
                     and not current.track_muted.get(f"T{i+1}")]
         ends = [0.] * 6
-        replaced, added = set(), []
+        added = []
         for target, captions in sorted(pending, key=lambda item: item[1][0].source_start):
             old_ids = {s.id for s in target.previous}
             start = round(captions[0].source_start, 3)
@@ -137,12 +159,11 @@ def commit_clip_captions(original: ProjectState, targets: dict[str, ClipTarget],
             added.extend(captions)
         if cancel_check and cancel_check():
             raise TaskCancelledError("任务已取消")
-        if not added:
-            if all(cid in skipped for cid in results):
-                raise ValueError(next(skipped[cid] for cid in results))
-            return 0
+        if not added and results and all(cid in skipped for cid in results):
+            raise ValueError(next(skipped[cid] for cid in results))
         current.subtitles = [s for s in current.subtitles if s.id not in replaced] + added
-        current.subtitle_style.enabled = True
+        if added:
+            current.subtitle_style.enabled = True
         return len(added)
 
     _, count = mutate_sequence(original.id, original.active_sequence_id, apply)

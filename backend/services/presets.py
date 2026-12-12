@@ -1,7 +1,7 @@
 """
 Persistent local personal presets & glossary store (F:\\vlogcut-studio\\user_presets.json).
 Stores:
-  - personal_glossary: custom terms (fed into Whisper initial_prompt) & wrong->right auto-correction pairs
+  - personal_glossary: custom recognition terms and spelling corrections
   - subtitle_presets: reusable personal subtitle styles (16:9 / 9:16 / Travel / Daily)
   - color_presets: reusable LUT + grading + beauty combinations
 """
@@ -9,19 +9,24 @@ import json
 import threading
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from config import BASE_DIR
 
 PRESETS_PATH = BASE_DIR / "user_presets.json"
 _lock = threading.RLock()
 
-_DEFAULT_DATA: Dict[str, Any] = {
+_OLD_GLOSSARY_EXAMPLES = {
     "glossary_terms": ["Action 5 Pro", "D-Log M", "Vlog", "Rec.709"],
     "glossary_replacements": [
         {"wrong": "大江", "right": "大疆"},
         {"wrong": "敌老格", "right": "D-Log"},
     ],
+}
+
+_DEFAULT_DATA: Dict[str, Any] = {
+    "glossary_terms": [],
+    "glossary_replacements": [],
     "subtitle_presets": [],
     "color_presets": [],
     "overlay_presets": [],
@@ -37,6 +42,11 @@ def load_user_presets() -> Dict[str, Any]:
             data = json.loads(PRESETS_PATH.read_text(encoding="utf-8"))
         except Exception:
             data = json.loads(json.dumps(_DEFAULT_DATA))
+        # Earlier versions seeded camera names and example homophone substitutions
+        # into every installation. Don't treat an untouched example as user input.
+        if not data.get("glossary_configured") and all(data.get(k) == v for k, v in _OLD_GLOSSARY_EXAMPLES.items()):
+            data["glossary_terms"] = []
+            data["glossary_replacements"] = []
         for k, v in _DEFAULT_DATA.items():
             if k not in data:
                 data[k] = json.loads(json.dumps(v))
@@ -69,6 +79,7 @@ def update_glossary(terms: List[str], replacements: List[Dict[str, str]]) -> Dic
                 clean_reps.append({"wrong": w, "right": rg})
         data["glossary_terms"] = clean_terms
         data["glossary_replacements"] = clean_reps
+        data["glossary_configured"] = True
         return save_user_presets(data)
 
 
@@ -108,11 +119,8 @@ def delete_preset(kind: str, preset_id: str) -> Dict[str, Any]:
         return save_user_presets(data)
 
 
-def build_whisper_glossary_prompt() -> str:
-    data = load_user_presets()
-    terms = data.get("glossary_terms") or []
-    base = "以下是日常Vlog口播记录，请使用规范简体中文标点。"
-    if terms:
-        joined = "、".join(terms[:30])
-        return f"{base}常用专有名词：{joined}。"
-    return base
+def build_whisper_glossary_prompt(terms: Optional[List[str]] = None) -> str:
+    """Whisper treats context as preceding speech and may repeat instructions verbatim."""
+    if terms is None:
+        terms = load_user_presets().get("glossary_terms") or []
+    return "、".join(t.strip() for t in terms[:30] if t.strip())[:120]

@@ -248,17 +248,61 @@ class ClipTranscriptionTests(unittest.TestCase):
         self.mock.assert_not_called()
 
     def test_default_model_is_resolved_before_queuing(self):
-        with patch("services.transcriber.cached_whisper_path", return_value=None):
+        with patch("services.transcriber.cached_qwen3_asr_dir", return_value=None), \
+                patch("services.transcriber.cached_sensevoice_dir", return_value=None), \
+                patch("services.transcriber.cached_whisper_path", return_value=None):
             response = self.client.post(self.url, json={"clip_id": "cut"})
             self.assertEqual(response.status_code, 400)
-            self.assertIn("下载 Small", response.json()["detail"])
+            self.assertIn("下载", response.json()["detail"])
             self.mock.assert_not_called()
-        with patch("services.transcriber.cached_whisper_path", return_value=Path("local")):
+        with patch("services.transcriber.cached_qwen3_asr_dir", return_value=None), \
+                patch("services.transcriber.cached_sensevoice_dir", return_value=None), \
+                patch("services.transcriber.cached_whisper_path", return_value=Path("local")):
             response = self.client.post(self.url, json={"clip_id": "cut"})
             self.assertEqual(response.status_code, 200)
             self.assertIn("large-v3-turbo", response.json()["title"])
             self.done(response.json()["id"])
         self.assertEqual(self.mock.call_args.kwargs["model_size"], "large-v3-turbo")
+
+    def test_clear_existing_replaces_edited_unlocked_captions_and_respects_locks(self):
+        self.done(self.submit())
+        storage.mutate_project(self.pid, lambda p: setattr(p.subtitles[-1], "text", "旧编辑字幕"))
+        # Without clear_existing, edited captions are protected
+        self.assertEqual(self.client.post(self.url, json={"clip_id": "cut"}).status_code, 400)
+        # Lock T1 (manual) so clear_scope="timeline" preserves T1 but replaces unlocked T2
+        storage.mutate_project(self.pid, lambda p: p.track_locks.update(T1=True))
+        result = self.done(self.submit(clear_existing=True, clear_scope="timeline"))
+        self.assertEqual(result["subtitle_items"], 1)
+        saved = storage.load_project(self.pid)
+        texts = [s.text for s in saved.subtitles]
+        self.assertIn("手写", texts)
+        self.assertNotIn("旧编辑字幕", texts)
+        self.assertIn("你好", texts)
+
+    def test_script_match_preview_and_auto_asr_task(self):
+        # Preview against existing mapped speech subtitles
+        self.done(self.submit())
+        resp = self.client.post(
+            f"/api/projects/{self.pid}/subtitles/match-script",
+            json={"script_text": "你好！", "max_chars": 14, "punctuation_mode": "clean"},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        body = resp.json()
+        self.assertEqual(body["mode"], "preview")
+        self.assertEqual(len(body["items"]), 1)
+        self.assertEqual(body["items"][0]["text"], "你好！")
+        self.assertGreaterEqual(body["matched_count"], 1)
+
+        # Auto-ASR + alignment task when retranscribe=True
+        resp2 = self.client.post(
+            f"/api/projects/{self.pid}/subtitles/match-script",
+            json={"script_text": "你好", "retranscribe": True, "clear_existing": True, "model_size": "small"},
+        )
+        self.assertEqual(resp2.status_code, 200, resp2.text)
+        body2 = resp2.json()
+        self.assertEqual(body2["mode"], "task")
+        res = self.done(body2["task"]["id"])
+        self.assertEqual(res["subtitle_items"], 1)
 
     def test_running_and_queued_duplicates_cancel_and_retry(self):
         entered, resume = threading.Event(), threading.Event()

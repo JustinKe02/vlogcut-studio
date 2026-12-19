@@ -618,10 +618,28 @@ class TranscribeRequest(BaseModel):
     asset_ids: List[str] = Field(default_factory=list)
     clip_id: Optional[str] = Field(default=None, min_length=1)
     clip_ids: Optional[List[str]] = None
-    model_size: Literal["auto", "small", "medium", "large-v3-turbo"] = "auto"
+    model_size: Literal["auto", "qwen3-asr", "sensevoice", "small", "medium", "large-v3-turbo"] = "auto"
     language: Optional[str] = "zh"
     detect_silence: bool = True
     min_silence_sec: float = 0.65
+    max_chars: Optional[int] = Field(default=None, ge=6, le=40)
+    punctuation_mode: Literal["clean", "keep", "none"] = "clean"
+    remove_fillers: bool = False
+    denoise: bool = False
+    clear_existing: bool = False
+    clear_scope: Literal["clips", "timeline"] = "clips"
+    bilingual_target: Optional[Literal["en", "zh-CN", "ja", "ko"]] = None
+
+
+class MatchScriptRequest(BaseModel):
+    script_text: str = Field(..., min_length=1, max_length=120_000)
+    max_chars: int = Field(default=16, ge=6, le=32)
+    punctuation_mode: Literal["clean", "keep", "none"] = "clean"
+    clear_existing: bool = False
+    retranscribe: bool = False
+    model_size: Literal["auto", "qwen3-asr", "sensevoice", "small", "medium", "large-v3-turbo"] = "auto"
+    language: Optional[str] = "zh"
+    denoise: bool = False
 
 
 class ExportMp4Request(BaseModel):

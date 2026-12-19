@@ -63,9 +63,35 @@ class TranscriberEngineTest(unittest.TestCase):
     def test_model_priority_does_not_override_explicit_choice(self):
         for ready, expected in [({"medium", "small"}, "medium"), ({"small"}, "small"),
                                 ({"small", "large-v3-turbo", "medium"}, "large-v3-turbo")]:
-            with patch.object(asr, "cached_whisper_path", side_effect=lambda key, root: key in ready):
+            with patch.object(asr, "MODELS_DIR", self.root), \
+                    patch.object(asr, "cached_whisper_path", side_effect=lambda key, root: key in ready):
                 self.assertEqual(asr.resolve_whisper_size(), expected)
                 self.assertEqual(asr.resolve_whisper_size("small"), "small")
+
+    def test_chinese_asr_priority_and_whisper_teleport_repair(self):
+        with patch.object(asr, "MODELS_DIR", self.root), \
+                patch.object(asr, "cached_qwen3_asr_dir", return_value=self.root / "qw"), \
+                patch.object(asr, "cached_sensevoice_dir", return_value=self.root / "sv"), \
+                patch.object(asr, "cached_whisper_path", return_value=self.root / "wh"):
+            self.assertEqual(asr.resolve_whisper_size("auto", "zh"), "qwen3-asr")
+            self.assertEqual(asr.resolve_whisper_size("sensevoice", "zh"), "sensevoice")
+        with patch.object(asr, "MODELS_DIR", self.root), \
+                patch.object(asr, "cached_qwen3_asr_dir", return_value=None), \
+                patch.object(asr, "cached_sensevoice_dir", return_value=self.root / "sv"), \
+                patch.object(asr, "cached_whisper_path", return_value=self.root / "wh"):
+            self.assertEqual(asr.resolve_whisper_size("auto", "zh"), "sensevoice")
+            self.assertEqual(asr.resolve_whisper_size("auto", "en"), "large-v3-turbo")
+
+        # Verify the 50s BatchedInferencePipeline leading-word teleportation repair
+        from models import TranscriptWord
+        teleported = [
+            TranscriptWord(word="加", start=0.97, end=1.79),
+            TranscriptWord(word="一个", start=49.61, end=50.10),
+            TranscriptWord(word="水煮蛋", start=50.10, end=50.87),
+        ]
+        repaired = asr._sanitize_whisper_words(teleported)
+        self.assertGreater(repaired[0].start, 49.0)
+        self.assertEqual(repaired[0].end, 49.61)
 
     @unittest.skipUnless(asr._asr_worker is not None, "Windows inference thread")
     @patch.object(asr, "_get_whisper_model")

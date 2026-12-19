@@ -9,6 +9,7 @@ import { canvasLabels, aspectNumber } from '../utils/canvasAspect'
 import { beatCuts } from '../utils/beatCuts'
 import { useWorkspace } from './workspaceStore'
 import { parseCaptions } from '../utils/captionFiles'
+import { resegmentSubtitlesList, splitSubtitlePair, type PunctuationStyle } from '../utils/subtitleSplit'
 import { hasRegion, initialRegion, sliceRegion } from '../utils/effectRegions'
 import { initialView, zoomed, type MonitorView } from '../utils/monitorView'
 import { fitZoom, MAX_ZOOM, MIN_ZOOM, removalBlocked, shiftTrackKeys, timelineExtent } from '../utils/timelineView'
@@ -521,7 +522,7 @@ interface EditorStore {
   updateSubtitleRange: (subId: string, sourceStart: number, sourceEnd: number, skipHistory?: boolean) => void
   splitSubtitleAtCursor: (subId: string, cursorPos: number) => void
   mergeSubtitleWithNext: (subId: string) => void
-  smartResegmentSubtitles: (maxChars?: number) => void
+  smartResegmentSubtitles: (maxChars?: number, punctuationMode?: PunctuationStyle | null) => void
   applyGlossaryReplacements: () => number
   batchReplaceSubtitles: (find: string, replace: string) => number
   toggleSubtitleDeleted: (subId: string) => void
@@ -3905,37 +3906,20 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     if (!cur) return
     const sub = cur.subtitles.find((s) => s.id === subId)
     if (!sub || sub.is_silence) return
-    const leftText = sub.text.slice(0, cursorPos).trim()
-    const rightText = sub.text.slice(cursorPos).trim()
-    if (!leftText || !rightText) {
+    if (get().trackLocks['T' + ((sub.track_index ?? 0) + 1)]) {
+      get().showToast('字幕轨已锁定', 'info')
+      return
+    }
+    const pair = splitSubtitlePair(sub, cursorPos, () => `sub_${Math.random().toString(36).slice(2, 10)}`)
+    if (!pair) {
       get().showToast('请将光标放在句子中间再按 Enter 拆分字幕', 'info')
       return
     }
-    const isStandalone = (sub.timeline_start != null && sub.timeline_end != null) || !sub.asset_id
-    const baseS = isStandalone ? (sub.timeline_start ?? sub.source_start) : sub.source_start
-    const baseE = isStandalone ? (sub.timeline_end ?? sub.source_end) : sub.source_end
-    const ratio = Math.max(0.15, Math.min(0.85, cursorPos / Math.max(1, sub.text.length)))
-    const mid = Math.round((baseS + (baseE - baseS) * ratio) * 1000) / 1000
-    const rightId = `sub_${Math.random().toString(36).slice(2, 10)}`
     get().mutateProject((p) => {
       const idx = p.subtitles.findIndex((s) => s.id === subId)
       if (idx < 0) return p
       const arr = [...p.subtitles]
-      if (isStandalone) {
-        arr.splice(
-          idx,
-          1,
-          { ...sub, text: leftText, timeline_start: baseS, timeline_end: mid, source_start: baseS, source_end: mid, words: [] },
-          { ...sub, id: rightId, text: rightText, timeline_start: mid, timeline_end: baseE, source_start: mid, source_end: baseE, words: [] },
-        )
-      } else {
-        arr.splice(
-          idx,
-          1,
-          { ...sub, text: leftText, source_end: mid, words: [] },
-          { ...sub, id: rightId, text: rightText, source_start: mid, words: [] },
-        )
-      }
+      arr.splice(idx, 1, pair[0], pair[1])
       return { ...p, subtitles: arr }
     })
     get().showToast('已按光标位置拆分为两条字幕 (Enter)', 'success')
@@ -3985,72 +3969,26 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     get().showToast('已合并相邻两条字幕（保留完整时间范围）', 'success')
   },
 
-  smartResegmentSubtitles: (maxChars = 18) => {
+  smartResegmentSubtitles: (maxChars, punctuationMode = null) => {
     const cur = get().project
     if (!cur) return
+    const limit = maxChars ?? (aspectNumber(cur.aspect_ratio) < 1 ? 13 : 18)
     let changed = 0
     get().mutateProject((p) => {
-      const out: typeof p.subtitles = []
-      for (const s of p.subtitles) {
-        if (s.is_silence || s.deleted || s.text.trim().length <= maxChars) {
-          out.push(s)
-          continue
-        }
-        const txt = s.text.trim()
-        const parts = txt
-          .split(/(?<=[，,。！？!\?、；;])/)
-          .map((x) => x.trim())
-          .filter(Boolean)
-        const chunks: string[] = []
-        let buf = ''
-        for (const pt of parts) {
-          if (buf && buf.length + pt.length > maxChars) {
-            chunks.push(buf)
-            buf = pt
-          } else {
-            buf += pt
-          }
-        }
-        if (buf) chunks.push(buf)
-        // Force split if still over maxChars with no punctuation
-        const finalChunks: string[] = []
-        for (const ch of chunks) {
-          if (ch.length <= maxChars) {
-            finalChunks.push(ch)
-          } else {
-            for (let k = 0; k < ch.length; k += maxChars) {
-              finalChunks.push(ch.slice(k, k + maxChars))
-            }
-          }
-        }
-        if (finalChunks.length <= 1) {
-          out.push(s)
-          continue
-        }
-        changed++
-        const totalLen = Math.max(1, finalChunks.reduce((acc, c) => acc + c.length, 0))
-        const span = Math.max(0.2, s.source_end - s.source_start)
-        let tCur = s.source_start
-        finalChunks.forEach((ch, ci) => {
-          const dt = (ch.length / totalLen) * span
-          const tNext = ci === finalChunks.length - 1 ? s.source_end : Math.round((tCur + dt) * 1000) / 1000
-          out.push({
-            ...s,
-            id: ci === 0 ? s.id : `sub_${Math.random().toString(36).slice(2, 10)}`,
-            text: ch,
-            source_start: Math.round(tCur * 1000) / 1000,
-            source_end: tNext,
-            words: [],
-          })
-          tCur = tNext
-        })
-      }
-      return { ...p, subtitles: out }
+      const res = resegmentSubtitlesList(
+        p.subtitles,
+        limit,
+        punctuationMode,
+        get().trackLocks,
+        () => `sub_${Math.random().toString(36).slice(2, 10)}`,
+      )
+      changed = res.changed
+      return { ...p, subtitles: res.subtitles }
     })
     get().showToast(
       changed > 0
-        ? `智能断句完成：已拆分 ${changed} 条超长字幕（每行 ≤ ${maxChars} 字）`
-        : `所有字幕长度均已在 ${maxChars} 字以内`,
+        ? `智能断句完成：已优化 ${changed} 条字幕（每行 ≤ ${limit} 字）`
+        : `所有未锁定字幕均已在 ${limit} 字以内`,
       changed > 0 ? 'success' : 'info',
     )
   },

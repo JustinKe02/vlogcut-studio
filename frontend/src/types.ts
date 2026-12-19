@@ -744,6 +744,10 @@ export interface OfflineModelItem {
 }
 
 export interface OfflineModelsStatus {
+  qwen3_asr_cached?: boolean
+  sensevoice_cached?: boolean
+  ten_vad_cached?: boolean
+  gtcrn_cached?: boolean
   whisper_cached: boolean
   whisper_small_cached?: boolean
   whisper_medium_cached?: boolean

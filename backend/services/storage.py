@@ -504,15 +504,32 @@ def _audio_target(project: ProjectState, original: MediaAsset) -> MediaAsset:
     return target
 
 
-def commit_transcription(original: ProjectState, asset: MediaAsset, subtitles: List[SubtitleSegment]) -> ProjectState:
+def commit_transcription(
+    original: ProjectState,
+    asset: MediaAsset,
+    subtitles: List[SubtitleSegment],
+    *,
+    clear_existing: bool = False,
+) -> ProjectState:
     """Commit only this take's subtitles on the timeline that submitted the job."""
     def apply(current: ProjectState):
         target = _audio_target(current, asset)
-        if ([s for s in current.subtitles if s.asset_id == asset.id] !=
+        if not clear_existing and ([s for s in current.subtitles if s.asset_id == asset.id] !=
                 [s for s in original.subtitles if s.asset_id == asset.id]):
             raise ValueError("识别期间该素材的字幕已更改，已保留手动编辑，请重新识别")
-        current.subtitles = [s for s in current.subtitles if s.asset_id != asset.id] + subtitles
+        if clear_existing:
+            current.subtitles = [
+                s for s in current.subtitles
+                if s.asset_id != asset.id and (
+                    bool(current.track_locks.get(f"T{s.track_index + 1}"))
+                    or (s.asset_id != "" and s.asset_id != asset.id)
+                )
+            ] + subtitles
+        else:
+            current.subtitles = [s for s in current.subtitles if s.asset_id != asset.id] + subtitles
         target.transcription_status = "done"
+        if subtitles:
+            current.subtitle_style.enabled = True
 
     saved, _ = mutate_sequence(original.id, original.active_sequence_id, apply)
     return saved

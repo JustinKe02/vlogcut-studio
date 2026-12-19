@@ -36,6 +36,11 @@ from services.color_lut_baker import bake_color_settings_to_cube, needs_baked_co
 from services.media import _run_cmd, check_nvenc_support, convert_voiceover_to_wav, ff_filter_path
 from services.presets import load_user_presets, save_user_presets
 from services.storage import project_dir
+from services.chinese_asr import (
+    delete_sherpa_asr_model,
+    download_sherpa_asr_model,
+    get_chinese_asr_status,
+)
 from services.transcriber import WHISPER_REPOS, cached_whisper_path
 from services.vram_manager import acquire_vram_slot, register_vram_model
 
@@ -470,8 +475,17 @@ def get_offline_models_status(*, speech_only: bool = False) -> Dict[str, object]
     w_small_ok, w_small_mb = whisper_status("small")
     w_med_ok, w_med_mb = whisper_status("medium")
     w_large_ok, w_large_mb = whisper_status("large-v3-turbo")
+    cn_asr = get_chinese_asr_status(MODELS_DIR)
+    qwen_ok = bool(cn_asr["qwen3_asr_cached"])
+    qwen_mb = float(cn_asr["qwen3_asr_mb"])
+    sv_ok = bool(cn_asr["sensevoice_cached"])
+    sv_mb = float(cn_asr["sensevoice_mb"])
     speech = {
-        "whisper_cached": w_small_ok or w_med_ok or w_large_ok,
+        "qwen3_asr_cached": qwen_ok,
+        "sensevoice_cached": sv_ok,
+        "ten_vad_cached": bool(cn_asr["ten_vad_cached"]),
+        "gtcrn_cached": bool(cn_asr["gtcrn_cached"]),
+        "whisper_cached": w_small_ok or w_med_ok or w_large_ok or qwen_ok or sv_ok,
         "whisper_small_cached": w_small_ok,
         "whisper_medium_cached": w_med_ok,
         "whisper_large_cached": w_large_ok,
@@ -496,9 +510,11 @@ def get_offline_models_status(*, speech_only: bool = False) -> Dict[str, object]
     nllb_ok, nllb_mb = _has_real_weights(hf_hub / "models--facebook--nllb-200-distilled-600M")
 
     models_list = [
-        {"key": "whisper_small", "name": "Faster-Whisper Small (极速语音转写)", "category": "转写", "ready": w_small_ok, "size_mb": w_small_mb, "est_mb": 465},
-        {"key": "whisper_medium", "name": "Faster-Whisper Medium (高精度转写)", "category": "转写", "ready": w_med_ok, "size_mb": w_med_mb, "est_mb": 1450},
-        {"key": "whisper_large", "name": "Faster-Whisper Large-v3-Turbo (顶级转写)", "category": "转写", "ready": w_large_ok, "size_mb": w_large_mb, "est_mb": 1550},
+        {"key": "qwen3_asr", "name": "Qwen3-ASR 0.6B (中文/方言高精度 · 推荐)", "category": "转写", "ready": qwen_ok, "size_mb": qwen_mb, "est_mb": 840},
+        {"key": "sensevoice", "name": "SenseVoice (极速中英粤日韩 · 逐字时间)", "category": "转写", "ready": sv_ok, "size_mb": sv_mb, "est_mb": 160},
+        {"key": "whisper_large", "name": "Faster-Whisper Large-v3-Turbo (多语种)", "category": "转写", "ready": w_large_ok, "size_mb": w_large_mb, "est_mb": 1550},
+        {"key": "whisper_medium", "name": "Faster-Whisper Medium (多语种备选)", "category": "转写", "ready": w_med_ok, "size_mb": w_med_mb, "est_mb": 1450},
+        {"key": "whisper_small", "name": "Faster-Whisper Small (轻量多语种)", "category": "转写", "ready": w_small_ok, "size_mb": w_small_mb, "est_mb": 465},
         {"key": "demucs", "name": "Demucs HTDemucs (极速人声/背景分离)", "category": "音频", "ready": demucs_ok, "size_mb": demucs_mb, "est_mb": 85},
         {"key": "bs_roformer", "name": "BS-RoFormer (高保真人声分离)", "category": "音频", "ready": bsr_ok, "size_mb": bsr_mb, "est_mb": 640},
         {"key": "rvm_matting", "name": "RobustVideoMatting (无绿幕抠像/追人)", "category": "视觉", "ready": rvm_ok, "size_mb": rvm_mb, "est_mb": 15},
@@ -538,7 +554,14 @@ def download_offline_model(
         os.environ["HF_HUB_OFFLINE"] = "0"
         os.environ["TRANSFORMERS_OFFLINE"] = "0"
         try:
-            if model_key in ("whisper_small", "whisper_medium", "whisper_large"):
+            if model_key in ("qwen3_asr", "sensevoice"):
+                download_sherpa_asr_model(
+                    model_key,
+                    progress_cb=progress_cb,
+                    cancel_check=cancel_check,
+                    models_dir=MODELS_DIR,
+                )
+            elif model_key in ("whisper_small", "whisper_medium", "whisper_large"):
                 sz_map = {"whisper_small": "small", "whisper_medium": "medium", "whisper_large": "large-v3-turbo"}
                 sz = sz_map[model_key]
                 if progress_cb:
@@ -622,6 +645,9 @@ def delete_offline_model(model_key: str) -> Dict[str, object]:
         "translate_en_zh": [hf_hub / "models--Helsinki-NLP--opus-mt-en-zh"],
         "translate_nllb": [hf_hub / "models--facebook--nllb-200-distilled-600M"],
     }
+    if model_key in ("qwen3_asr", "sensevoice"):
+        delete_sherpa_asr_model(model_key, models_dir=MODELS_DIR)
+        return get_offline_models_status()
     if model_key not in targets:
         raise ValueError(f"未知模型标识: {model_key}")
     for p in targets[model_key]:

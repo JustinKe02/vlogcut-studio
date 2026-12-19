@@ -265,10 +265,19 @@ export const api = {
   transcribe: (
     projectId: string,
     assetIds: string[],
-    modelSize: 'small' | 'medium' | 'large-v3-turbo' = 'small',
+    modelSize: 'qwen3-asr' | 'sensevoice' | 'small' | 'medium' | 'large-v3-turbo' = 'small',
     language = 'zh',
     minSilenceSec = 0.65,
     clipIds?: string[],
+    options?: {
+      max_chars?: number | null
+      punctuation_mode?: 'clean' | 'keep' | 'none'
+      remove_fillers?: boolean
+      denoise?: boolean
+      clear_existing?: boolean
+      clear_scope?: 'clips' | 'timeline'
+      bilingual_target?: 'en' | 'zh-CN' | 'ja' | 'ko' | null
+    },
   ) =>
     req<TaskInfo>(`/api/projects/${projectId}/transcribe`, {
       method: 'POST',
@@ -281,7 +290,49 @@ export const api = {
         language,
         detect_silence: true,
         min_silence_sec: minSilenceSec,
+        ...(options?.max_chars ? { max_chars: options.max_chars } : {}),
+        ...(options?.punctuation_mode && options.punctuation_mode !== 'clean' ? { punctuation_mode: options.punctuation_mode } : {}),
+        ...(options?.remove_fillers ? { remove_fillers: true } : {}),
+        ...(options?.denoise ? { denoise: true } : {}),
+        ...(options?.clear_existing ? { clear_existing: true } : {}),
+        ...(options?.clear_scope === 'timeline' ? { clear_scope: 'timeline' } : {}),
+        ...(options?.bilingual_target ? { bilingual_target: options.bilingual_target } : {}),
       }),
+    }),
+
+  matchScript: (
+    projectId: string,
+    payload: {
+      script_text: string
+      max_chars?: number
+      punctuation_mode?: 'clean' | 'keep' | 'none'
+      clear_existing?: boolean
+      retranscribe?: boolean
+      model_size?: string
+      language?: string
+      denoise?: boolean
+    },
+  ) =>
+    req<
+      | {
+          mode: 'preview'
+          items: Array<{
+            text: string
+            start: number
+            end: number
+            confidence: number
+            origin: 'matched' | 'interpolated'
+            words: Array<{ word: string; start: number; end: number; deleted: boolean }>
+          }>
+          matched_count: number
+          total_count: number
+          match_ratio: number
+        }
+      | { mode: 'task'; task: TaskInfo }
+    >(`/api/projects/${projectId}/subtitles/match-script`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
     }),
 
   // LUTs
@@ -380,8 +431,18 @@ export const api = {
   // Offline Model Hub, Personal Presets, Glossary & Cache
   getOfflineModelsStatus: () => req<OfflineModelsStatus>('/api/models/offline-status'),
   getSpeechModelsStatus: () =>
-    req<Pick<OfflineModelsStatus, 'whisper_small_cached' | 'whisper_medium_cached' | 'whisper_large_cached'>>(
-      '/api/models/offline-status?speech_only=true'),
+    req<
+      Pick<
+        OfflineModelsStatus,
+        | 'qwen3_asr_cached'
+        | 'sensevoice_cached'
+        | 'ten_vad_cached'
+        | 'gtcrn_cached'
+        | 'whisper_small_cached'
+        | 'whisper_medium_cached'
+        | 'whisper_large_cached'
+      >
+    >('/api/models/offline-status?speech_only=true'),
   downloadOfflineModel: (modelKey: string) =>
     req<TaskInfo>('/api/models/download', {
       method: 'POST',

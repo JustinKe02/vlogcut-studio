@@ -1,6 +1,19 @@
 import { aspectNumber } from '../utils/canvasAspect'
 import { readCaptionFile } from '../utils/captionFiles'
-import { checkSpeechModels, speechClips, speechModels, transcribeAssets, transcribeClips, useTranscription } from '../utils/transcription'
+import type { PunctuationStyle } from '../utils/subtitleSplit'
+import {
+  bestSpeechModel,
+  checkSpeechModels,
+  speechClips,
+  speechModels,
+  transcribeAssets,
+  transcribeClips,
+  transcribeTimeline,
+  useTranscription,
+  type BilingualTarget,
+  type SpeechLanguage,
+  type SpeechModelKey,
+} from '../utils/transcription'
 import { MediaName } from './MediaName'
 import { resolveSubtitleStyle, subtitleTrackStyle } from '../utils/subtitleStyle'
 import { ensureTimelineSaved } from '../store/editorStore'
@@ -78,6 +91,7 @@ const VlogPackagePanel = React.lazy(() => import('./VlogPackagePanel').then(m=>(
 const SubtitleReview = React.lazy(() => import('./SubtitleReview').then(m=>({default:m.SubtitleReview})))
 const SubtitleKeywords = React.lazy(() => import('./LyricsPanel').then(m=>({default:m.SubtitleKeywords})))
 const LyricsPanel = React.lazy(() => import('./LyricsPanel').then(m=>({default:m.LyricsPanel})))
+const ScriptMatchPanel = React.lazy(() => import('./ScriptMatchPanel').then(m=>({default:m.ScriptMatchPanel})))
 const SoundTools = React.lazy(() => import('./SoundTools').then(m=>({default:m.SoundTools})))
 const AiAgentBridgePanel = React.lazy(() => import('./AiAgentBridgePanel').then(m => ({default:m.AiAgentBridgePanel})))
 
@@ -259,16 +273,36 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
   const [selectedAssetIds, setSelectedAssetIds] = useState<string[]>([])
 
   // Transcript controls + Batch Find & Replace
-  const { model, language, minSilence, available, submitting } = useTranscription()
-  const speechVisible = leftTab === 'transcript' && transcriptTool === 'speech' && !cacheModalOpen
+  const {
+    model,
+    language,
+    minSilence,
+    punctuationMode,
+    removeFillers,
+    denoise,
+    clearExisting,
+    bilingualTarget,
+    available,
+    submitting,
+  } = useTranscription()
+  const [subTab, setSubTab] = useState<'tracks' | 'match' | 'style' | 'overlay' | 'review' | 'lyrics'>('tracks')
+  const speechVisible =
+    !cacheModalOpen &&
+    ((leftTab === 'transcript' && transcriptTool === 'speech') ||
+      (leftTab === 'subtitle' && (subTab === 'tracks' || subTab === 'match')))
   const selectedSpeechClips = React.useMemo(() => project && speechVisible
     ? speechClips(project, selectedClipIds.length ? selectedClipIds : selectedClipId ? [selectedClipId] : [])
     : [], [project, speechVisible, selectedClipIds, selectedClipId])
+  const timelineSpeechClips = React.useMemo(
+    () => (project ? speechClips(project, project.clips.map(c => c.id)) : []),
+    [project],
+  )
   const downloadedModel = tasks.find(t => t.kind === 'ai_model' && t.status === 'done')?.id
   useEffect(() => {
     if (speechVisible) void checkSpeechModels().catch(() => useTranscription.setState({ available: null }))
   }, [speechVisible, downloadedModel])
-  const chosenModel = model === 'auto' ? available?.[0] : model
+  const autoModel = bestSpeechModel(available, language)
+  const chosenModel = model === 'auto' ? autoModel : model
   const modelMissing = available && (!chosenModel || !available.includes(chosenModel))
   const speechTask = tasks.find(t => t.kind === 'transcribe' && t.status === 'running') ??
     tasks.find(t => t.kind === 'transcribe' && t.status === 'queued')
@@ -277,7 +311,6 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
   const [findTxt, setFindTxt] = useState('')
   const [replaceTxt, setReplaceTxt] = useState('')
   const [silencePad, setSilencePad] = useState(0.15)
-  const [subTab, setSubTab] = useState<'tracks' | 'style' | 'overlay' | 'review' | 'lyrics'>('tracks')
   const mappedSubsAll = React.useMemo(
     () => project && leftTab === 'subtitle' ? mapSubtitlesToTimeline(project) : [],
     [project, leftTab],
@@ -1512,26 +1545,40 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                 ))}
               </div>
               <div hidden={transcriptTool!=='speech'} className="space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-1">
-                <span className="text-xs font-semibold text-zinc-100">语音识别</span>
-                <div className="flex min-w-0 max-w-full items-center gap-1">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-xs font-semibold text-zinc-100">智能语音识别</span>
+                  <button
+                    onClick={() => { setLeftTab('subtitle'); setSubTab('match') }}
+                    className="text-[10px] text-[#00D4DA] hover:underline shrink-0"
+                    title="粘贴准备好的口播稿，按声音精准对齐零错字字幕"
+                  >
+                    文稿匹配 →
+                  </button>
+                </div>
+                <div className="grid grid-cols-[62px_minmax(0,1fr)] gap-1.5">
                   <select
                     aria-label="语音识别语言" value={language}
-                    onChange={e => useTranscription.setState({ language: e.target.value as typeof language })}
-                    className="bg-[#1E2025] border border-[#2E323C] rounded px-1 py-0.5 text-[10px] text-zinc-200 outline-none"
+                    onChange={e => useTranscription.setState({ language: e.target.value as SpeechLanguage })}
+                    className="w-full min-w-0 bg-[#1E2025] border border-[#2E323C] rounded px-1 py-0.5 text-[10px] text-zinc-200 outline-none"
                     title="语音识别语言"
                   >
                     <option value="zh">中文</option>
+                    <option value="yue">粤语</option>
                     <option value="en">英语</option>
+                    <option value="ja">日语</option>
+                    <option value="ko">韩语</option>
                     <option value="auto">自动</option>
                   </select>
                   <select
                     aria-label="识别模型" value={model}
-                    title="自动模式优先使用已下载的 Large-v3 Turbo，其次是 Medium、Small"
-                    onChange={e => useTranscription.setState({ model: e.target.value as typeof model })}
-                    className="bg-[#1E2025] border border-[#2E323C] rounded px-1.5 py-0.5 text-[10px] text-zinc-200 outline-none"
+                    title="自动模式优先使用中文高精度 Qwen3-ASR，其次为 SenseVoice、Whisper"
+                    onChange={e => useTranscription.setState({ model: e.target.value as SpeechModelKey | 'auto' })}
+                    className="w-full min-w-0 bg-[#1E2025] border border-[#2E323C] rounded px-1.5 py-0.5 text-[10px] text-zinc-200 outline-none"
                   >
-                    <option value="auto">自动{available?.length ? ' · ' + speechModels[available[0]] : ''}</option>
+                    <option value="auto">自动{autoModel ? ' · ' + speechModels[autoModel] : ''}</option>
+                    <option value="qwen3-asr">Qwen3-ASR · 中文高精度</option>
+                    <option value="sensevoice">SenseVoice · 极速中文</option>
                     <option value="large-v3-turbo">Large-v3 Turbo</option>
                     <option value="medium">Medium · 精细</option>
                     <option value="small">Small · 快速</option>
@@ -1544,25 +1591,96 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                 {available?.length ? '可切换为自动，或' : '请'}
                 <button className="text-[#00D4DA] hover:underline" onClick={() => setCacheModalOpen(true)}>打开模型中心</button>
               </p>}
+
+              <div className="space-y-1.5">
+                <button
+                  disabled={submitting || !timelineSpeechClips.length}
+                  onClick={() => void transcribeTimeline()}
+                  title={timelineSpeechClips.length
+                    ? `一键识别当前时间线全部 ${timelineSpeechClips.length} 段有声画面，并按画幅自动断句`
+                    : '请先向时间线拖入有声视频片段'}
+                  className="w-full py-1.5 rounded-md bg-[#00D4DA] hover:bg-[#22E5EA] text-[#090B0E] font-semibold text-xs flex items-center justify-center gap-1"
+                >
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                  <span>识别当前时间线{timelineSpeechClips.length > 0 ? ` (${timelineSpeechClips.length}段)` : ''}</span>
+                </button>
+                <div className="flex items-stretch gap-1.5">
+                  <button
+                    disabled={submitting || !selectedSpeechClips.length}
+                    onClick={() => void transcribeClips(selectedSpeechClips)}
+                    title={selectedSpeechClips.length ? '只识别时间线上所选片段的保留部分，字幕分别对齐每个片段' : '请在时间线上选择一个或多个有声视频片段，可用 Ctrl+A 全选'}
+                    className="vc-script-action flex-1"
+                  >识别所选片段</button>
+                  <button
+                    disabled={submitting}
+                    onClick={() => void transcribeAssets()}
+                    title="完整识别工程内所有有声素材的台词和停顿，包括未放入时间线的素材"
+                    className="vc-script-action flex-1"
+                  >识别全部素材</button>
+                </div>
+              </div>
+
+              {/* Jianying-style Smart Subtitle Options */}
+              <div className="bg-[#1B1D22] border border-[#2A2D35] rounded-md p-2 space-y-1.5">
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10px] text-zinc-300">
+                  <label className="flex items-center gap-1 cursor-pointer" title="识别前清空未锁定字幕轨上的旧字幕，避免字幕重叠">
+                    <input
+                      type="checkbox"
+                      checked={clearExisting}
+                      onChange={e => useTranscription.setState({ clearExisting: e.target.checked })}
+                    />
+                    <span>清空已有字幕</span>
+                  </label>
+                  <label className="flex items-center gap-1 cursor-pointer" title="开启 GTCRN 本地神经降噪，适合骑行风噪与嘈杂街头场景">
+                    <input
+                      type="checkbox"
+                      checked={denoise}
+                      onChange={e => useTranscription.setState({ denoise: e.target.checked })}
+                    />
+                    <span>户外降噪</span>
+                  </label>
+                  <label className="flex items-center gap-1 cursor-pointer" title="识别时自动过滤 嗯/啊/那个/然后 等口语填充词">
+                    <input
+                      type="checkbox"
+                      checked={removeFillers}
+                      onChange={e => useTranscription.setState({ removeFillers: e.target.checked })}
+                    />
+                    <span>去口头禅</span>
+                  </label>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <select
+                    aria-label="字幕标点风格"
+                    value={punctuationMode}
+                    onChange={e => useTranscription.setState({ punctuationMode: e.target.value as PunctuationStyle })}
+                    className="w-full min-w-0 bg-[#121316] border border-[#2E323C] rounded px-1.5 py-0.5 text-[10px] text-zinc-200 outline-none"
+                    title="剪映风格自动去掉句尾逗号句号，仅保留问号与感叹号"
+                  >
+                    <option value="clean">标点 · 剪映简洁</option>
+                    <option value="keep">标点 · 完整保留</option>
+                    <option value="none">标点 · 全部去除</option>
+                  </select>
+                  <select
+                    aria-label="同时生成双语"
+                    value={bilingualTarget}
+                    onChange={e => useTranscription.setState({ bilingualTarget: e.target.value as BilingualTarget })}
+                    className="w-full min-w-0 bg-[#121316] border border-[#2E323C] rounded px-1.5 py-0.5 text-[10px] text-zinc-200 outline-none"
+                    title="识别完成后自动衔接本地离线翻译，一次生成双语字幕"
+                  >
+                    <option value="">双语 · 仅原语</option>
+                    <option value="en">+ 英文双语</option>
+                    <option value="zh-CN">+ 中文双语</option>
+                    <option value="ja">+ 日文双语</option>
+                    <option value="ko">+ 韩文双语</option>
+                  </select>
+                </div>
+              </div>
+
               <p className="vc-script-tip">
                 人名、地名和品牌名可先加入
                 <button className="text-[#00D4DA] hover:underline"
                   onClick={() => { setTranscriptTool('translation'); setShowGlossary(true) }}>个人词库</button>
               </p>
-              <div className="flex items-stretch gap-1.5">
-                <button
-                  disabled={submitting || !selectedSpeechClips.length}
-                  onClick={() => void transcribeClips(selectedSpeechClips)}
-                  title={selectedSpeechClips.length ? '只识别剪辑保留的部分，字幕分别对齐每个片段' : '请在时间线上选择一个或多个有声视频片段，可用 Ctrl+A 全选'}
-                  className="flex-1 py-1.5 rounded-md bg-[#00D4DA] hover:bg-[#22E5EA] text-[#090B0E] font-semibold text-xs"
-                >识别所选片段</button>
-                <button
-                  disabled={submitting}
-                  onClick={() => void transcribeAssets()}
-                  title="完整识别工程内所有有声素材的台词和停顿，包括未放入时间线的素材"
-                  className="vc-script-action flex-1"
-                >识别全部素材</button>
-              </div>
               {selectedClipIds.length > 1 && <p className="vc-script-tip">
                 已选 {selectedClipIds.length} 段视频，可识别 {selectedSpeechClips.length} 段。
                 {selectedSpeechClips.length < selectedClipIds.length && '自动跳过无声、停用和复合片段。'}
@@ -1715,7 +1833,11 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                     <button onClick={() => applyGlossaryReplacements()} className="py-1 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-200">
                       词库纠错
                     </button>
-                    <button onClick={() => smartResegmentSubtitles(18)} className="py-1 rounded bg-violet-500/20 border border-violet-500/40 text-violet-200">
+                    <button
+                      onClick={() => smartResegmentSubtitles(undefined, punctuationMode)}
+                      title="按当前画幅自动断句（竖屏13字 / 横屏18字）并应用标点风格"
+                      className="py-1 rounded bg-violet-500/20 border border-violet-500/40 text-violet-200"
+                    >
                       智能断句
                     </button>
                   </div>
@@ -2427,6 +2549,16 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                 字幕轨
               </button>
               <button
+                onClick={() => setSubTab('match')}
+                className={`py-1.5 rounded text-[11px] font-medium transition ${
+                  subTab === 'match'
+                    ? 'bg-[#252830] text-[#00D4DA]'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                文稿匹配
+              </button>
+              <button
                 onClick={() => setSubTab('style')}
                 className={`py-1.5 rounded text-[11px] font-medium transition ${
                   subTab === 'style'
@@ -2462,7 +2594,15 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
                 <LyricsPanel key={project.id + '/' + project.active_sequence_id} project={project} mapped={mappedSubsAll} />
               </React.Suspense>
             </div>
-            {subTab === 'lyrics' ? null : subTab === 'review' ? (
+            {subTab === 'lyrics' ? null : subTab === 'match' ? (
+              <React.Suspense fallback={<p className="p-2">加载文稿匹配…</p>}>
+                <ScriptMatchPanel
+                  key={project.id + '/' + project.active_sequence_id}
+                  project={project}
+                  mapped={mappedSubsAll}
+                />
+              </React.Suspense>
+            ) : subTab === 'review' ? (
               <React.Suspense fallback={<p className="p-2">加载字幕质检…</p>}><SubtitleReview
                 key={project.id + '/' + project.active_sequence_id}
                 subs={mappedSubsAll}
@@ -2475,6 +2615,39 @@ export const LeftPanel: React.FC<{importButton: React.RefObject<HTMLButtonElemen
               /></React.Suspense>
             ) : subTab === 'tracks' ? (
               <div className="flex-1 flex flex-col min-h-0">
+                {/* Jianying-style Smart Subtitle Quick Entry */}
+                <div className="px-2.5 py-2 border-b border-[#24272E] bg-[#14171D] space-y-1.5">
+                  <div className="flex items-center justify-between gap-1 text-[10px]">
+                    <span className="font-semibold text-[#00D4DA] flex items-center gap-1">
+                      <Sparkles className="w-3 h-3 shrink-0" />
+                      <span>智能识别字幕</span>
+                    </span>
+                    <button
+                      onClick={() => { setLeftTab('transcript'); setTranscriptTool('speech') }}
+                      className="text-zinc-400 hover:text-zinc-200"
+                    >
+                      识别设置 →
+                    </button>
+                  </div>
+                  <div className="flex items-stretch gap-1.5">
+                    <button
+                      disabled={submitting || !timelineSpeechClips.length}
+                      onClick={() => void transcribeTimeline()}
+                      title="一键识别当前时间线全部有声片段并按画幅自动断句"
+                      className="flex-1 py-1.5 rounded bg-[#00D4DA] hover:bg-[#22E5EA] disabled:opacity-45 text-[#090B0E] font-semibold text-[11px]"
+                    >
+                      {speechTask
+                        ? `识别中 ${Math.round(speechTask.progress)}%`
+                        : '一键识别当前时间线'}
+                    </button>
+                    <button
+                      onClick={() => setSubTab('match')}
+                      className="px-2 py-1.5 rounded bg-[#21242D] hover:bg-[#2B2F3C] border border-[#303542] text-zinc-200 text-[10px] shrink-0"
+                    >
+                      文稿匹配
+                    </button>
+                  </div>
+                </div>
                 {/* Direct Add to Independent Subtitle Track Box */}
                 <div className="p-2.5 border-b border-[#24272E] space-y-2 bg-[#16181D]">
                   <div className="flex items-center justify-between text-[11px]">

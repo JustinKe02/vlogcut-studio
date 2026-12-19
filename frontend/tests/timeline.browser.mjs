@@ -1907,6 +1907,89 @@ try {
       await page.setViewportSize(size)
     }
   })
+  await test('menu-speech-model-qwen3-asr', async () => {
+    const path = '**/api/models/offline-status*'
+    const cached = route => route.fulfill({ json: {
+      qwen3_asr_cached: true, sensevoice_cached: true, whisper_large_cached: true, whisper_small_cached: true,
+    } })
+    await page.route(path, cached)
+    const model = page.getByLabel('识别模型')
+    const language = page.getByLabel('语音识别语言')
+    try {
+      await openSpeechPanel()
+      await page.waitForFunction(() => document.querySelector('select[aria-label="识别模型"] option[value="auto"]')
+        ?.textContent.includes('Qwen3-ASR'))
+      const request = await submitSpeech(page.getByRole('button', { name: '识别所选片段' }))
+      assert.equal(request.model_size, 'qwen3-asr')
+    } finally {
+      await page.unroute(path, cached)
+      await model.selectOption('auto')
+      await language.selectOption('zh')
+    }
+  })
+  await test('menu-speech-timeline-and-options', async () => {
+    await openSpeechPanel()
+    const clearBox = page.getByLabel('清空已有字幕')
+    const denoiseBox = page.getByLabel('户外降噪')
+    const fillersBox = page.getByLabel('去口头禅')
+    const punctSel = page.getByLabel('字幕标点风格')
+    const biSel = page.getByLabel('同时生成双语')
+    try {
+      await clearBox.check()
+      await denoiseBox.check()
+      await fillersBox.check()
+      await punctSel.selectOption('none')
+      await biSel.selectOption('en')
+      const request = await submitSpeech(page.getByRole('button', { name: /识别当前时间线/ }))
+      assertSpeechBatch(request, ['A', 'B', 'C', 'overlay'], ['A', 'B', 'C', 'D'])
+      assert.equal(request.clear_existing, true)
+      assert.equal(request.clear_scope, 'timeline')
+      assert.equal(request.denoise, true)
+      assert.equal(request.remove_fillers, true)
+      assert.equal(request.punctuation_mode, 'none')
+      assert.equal(request.bilingual_target, 'en')
+    } finally {
+      if (await clearBox.isChecked()) await clearBox.uncheck()
+      if (await denoiseBox.isChecked()) await denoiseBox.uncheck()
+      if (await fillersBox.isChecked()) await fillersBox.uncheck()
+      await punctSel.selectOption('clean')
+      await biSel.selectOption('')
+    }
+  })
+  await test('ui-script-match-panel', async () => {
+    const matchRequests = []
+    const path = '**/api/projects/*/subtitles/match-script'
+    const handler = async route => {
+      matchRequests.push(route.request().postDataJSON())
+      await route.fulfill({ json: {
+        mode: 'preview',
+        items: [{
+          text: '今天出门坐地铁去上班', start: 0.5, end: 2.3, confidence: 0.95, origin: 'matched',
+          words: [{ word: '今天', start: 0.5, end: 0.9 }, { word: '出门', start: 0.9, end: 1.4 }],
+        }],
+        matched_count: 1, total_count: 1, match_ratio: 1,
+      } })
+    }
+    await page.route(path, handler)
+    try {
+      await page.locator('button[title="字幕"]').first().click()
+      await page.locator('.vc-sub-tabs').getByRole('button', { name: '文稿匹配' }).click()
+      await page.locator('textarea[placeholder*="粘贴完整口播文稿"]').fill('今天出门坐地铁去上班。')
+      await page.getByRole('button', { name: '智能匹配预览' }).click()
+      await page.getByRole('button', { name: /写入 T\d+ 字幕轨/ }).waitFor()
+      assert.equal(matchRequests.length, 1)
+      assert.equal(matchRequests[0].script_text, '今天出门坐地铁去上班。')
+      assert.equal(matchRequests[0].retranscribe, false)
+      await page.getByRole('button', { name: /写入 T\d+ 字幕轨/ }).click()
+      const texts = await page.evaluate(() => window.ed.getState().project.subtitles.map(s => s.text))
+      assert.ok(texts.includes('今天出门坐地铁去上班'))
+      await press('Control+z')
+      const afterUndo = await page.evaluate(() => window.ed.getState().project.subtitles.map(s => s.text))
+      assert.ok(!afterUndo.includes('今天出门坐地铁去上班'))
+    } finally {
+      await page.unroute(path, handler)
+    }
+  })
   await test('menu-clip-video-audio-tracks', async () => {
     const readClip = () => page.evaluate(() => window.ed.getState().project.clips.find(c => c.id === 'B'))
     await rightClickClip()

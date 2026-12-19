@@ -19,6 +19,7 @@ REQUIRED = {
     "backend/main.py", "backend/desktop_check.py", "backend/requirements-desktop.txt",
     "backend/services/caption_files.py", "backend/services/export_settings.py", "backend/services/video_effects.py",
     "backend/services/motion.py", "backend/services/clip_transcription.py",
+    "backend/services/chinese_asr.py", "backend/services/subtitle_postprocess.py",
     "backend/requirements.txt", "docs/Windows安装与多机位监看.md", "docs/个人剪辑与4K交付.md",
 }
 

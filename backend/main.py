@@ -54,6 +54,7 @@ from models import (  # noqa: E402
     GenerateChaptersRequest,
     GlossaryUpdateRequest,
     ImportLocalPathsRequest,
+    MatchScriptRequest,
     MediaAsset,
     ModelManageRequest,
     ObjectRemovalRequest,
@@ -71,8 +72,10 @@ from models import (  # noqa: E402
     StickerClip,
     StrictOfflineRequest,
     SubjectTrackRequest,
+    SubtitleSegment,
     TextOverlay,
     TimelineClip,
+    TranscriptWord,
     TransitionSettings,
     TranscribeRequest,
     TranslateSubtitlesRequest,
@@ -114,6 +117,7 @@ from services.media import (  # noqa: E402
 from services.overlay_renderer import enumerate_local_fonts  # noqa: E402
 from services.caption_files import CaptionDelivery, export_captions  # noqa: E402
 from services.clip_transcription import clip_targets, commit_clip_captions  # noqa: E402
+from services.subtitle_postprocess import align_script_lines_to_words, split_script_to_lines  # noqa: E402
 from services.cache_cleanup import CacheConflict, cache_stats, clean_cache, preview_cache  # noqa: E402
 from services.presets import (  # noqa: E402
     add_color_preset,
@@ -137,6 +141,7 @@ from services.storage import (  # noqa: E402
     list_project_backups,
     list_projects,
     load_project,
+    map_subtitles_to_timeline,
     mutate_project,
     mutate_sequence,
     save_editor_project,
@@ -144,6 +149,7 @@ from services.storage import (  # noqa: E402
     recompute_v1_timeline,
     restore_project_backup,
     save_project,
+    source_offset_to_timeline_offset,
 )
 from services.svip_ai import (  # noqa: E402
     compute_shot_color_match,
@@ -1167,6 +1173,164 @@ def api_translate_subtitles(project_id: str, req: TranslateSubtitlesRequest):
     )
 
 
+def _mapped_timeline_words(proj: ProjectState) -> tuple[list[TranscriptWord], float]:
+    mapped = map_subtitles_to_timeline(proj)
+    words: list[TranscriptWord] = []
+    max_end = 0.0
+    for item in mapped:
+        s_start = float(item["start"])
+        s_end = float(item["end"])
+        max_end = max(max_end, s_end)
+        item_words = item.get("words") or []
+        if item_words:
+            for w in item_words:
+                txt = str(w.get("word") or "")
+                ws = float(w.get("start", s_start))
+                we = float(w.get("end", s_end))
+                if txt.strip() and we > ws:
+                    words.append(TranscriptWord(word=txt, start=ws, end=we))
+        else:
+            txt = str(item.get("primary_text") or item.get("text") or "").strip()
+            if txt and s_end > s_start:
+                words.append(TranscriptWord(word=txt, start=s_start, end=s_end))
+    words.sort(key=lambda w: w.start)
+    return words, max_end
+
+
+@app.post("/api/projects/{project_id}/subtitles/match-script")
+def api_match_script(project_id: str, req: MatchScriptRequest):
+    """Align a prepared script onto the active timeline's speech timestamps (剪映同款「文稿匹配」)."""
+    proj = load_project(project_id)
+    sequence_id = proj.active_sequence_id
+    lines = split_script_to_lines(req.script_text, max_chars=req.max_chars, punctuation_mode=req.punctuation_mode)
+    if not lines:
+        raise HTTPException(status_code=400, detail="文稿中没有可匹配的文字内容")
+
+    existing_words, max_end = _mapped_timeline_words(proj)
+    if not req.retranscribe and existing_words:
+        result = align_script_lines_to_words(lines, existing_words, total_duration=max_end)
+        return {"mode": "preview", **result}
+
+    # No existing timed speech (or explicit re-listen requested): transcribe timeline clips then align
+    audible_ids = [
+        c.id
+        for c in proj.clips
+        if not c.disabled and not c.is_compound and c.source_end > c.source_start
+        and any(a.id == c.asset_id and a.media_type == "video" and a.has_audio for a in proj.assets)
+    ]
+    if not audible_ids:
+        raise HTTPException(status_code=400, detail="当前时间线上没有可听辨的有声视频片段")
+    try:
+        cuts, skipped = clip_targets(proj, audible_ids, clear_existing=True)
+        model_size = resolve_whisper_size(req.model_size, language=req.language)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    ordered = sorted(cuts.values(), key=lambda t: (t.clip.timeline_start, t.clip.track, t.clip.id))
+
+    def _match_job(cb, task_id):
+        def cancelled():
+            return task_manager.is_cancelled(task_id)
+
+        decoded = {}
+        timeline_words: list[TranscriptWord] = []
+        timeline_end = 0.0
+        total = len(ordered)
+        for idx, target in enumerate(ordered):
+            if cancelled():
+                raise TaskCancelledError("任务已取消")
+
+            def progress(pct, msg):
+                cb(1 + 88 * (idx + pct / 100) / total, f"[{idx + 1}/{total}] {msg}" if total > 1 else msg)
+
+            key = target.source_key
+            if key not in decoded:
+                try:
+                    decoded[key] = transcribe_asset(
+                        target.asset,
+                        model_size=model_size,
+                        language=req.language,
+                        detect_silence=False,
+                        min_silence_sec=0.55,
+                        progress_cb=progress,
+                        cancel_check=cancelled,
+                        source_start=target.clip.source_start,
+                        source_end=target.clip.source_end,
+                        denoise=req.denoise,
+                        punctuation_mode="keep",
+                        smart_breaks=True,
+                    )
+                except (FileNotFoundError, AudioDecodeError):
+                    decoded[key] = []
+            clip = target.clip
+            clip_end = clip.timeline_start + source_offset_to_timeline_offset(clip, clip.source_end - clip.source_start)
+            timeline_end = max(timeline_end, clip_end)
+            for sub in decoded[key]:
+                if sub.deleted or sub.is_silence:
+                    continue
+                for w in sub.words:
+                    ws = clip.timeline_start + source_offset_to_timeline_offset(clip, w.start - clip.source_start)
+                    we = clip.timeline_start + source_offset_to_timeline_offset(clip, w.end - clip.source_start)
+                    if we > ws:
+                        timeline_words.append(TranscriptWord(word=w.word, start=round(ws, 3), end=round(we, 3)))
+
+        if cancelled():
+            raise TaskCancelledError("任务已取消")
+        if not timeline_words:
+            raise ValueError("未能从时间线声音中检测到清晰人声，无法自动对齐文稿")
+        cb(92, "正在将文稿与语音时间轴精准对齐…")
+        timeline_words.sort(key=lambda w: w.start)
+        aligned = align_script_lines_to_words(lines, timeline_words, total_duration=timeline_end)
+        items = aligned["items"]
+
+        def _commit(current: ProjectState):
+            writable = [i for i in range(6) if not current.track_locks.get(f"T{i + 1}") and not current.track_muted.get(f"T{i + 1}")]
+            if not writable:
+                raise ValueError("所有字幕轨均已锁定或隐藏，无法写入对齐后的文稿字幕")
+            if req.clear_existing:
+                current.subtitles = [
+                    s for s in current.subtitles if bool(current.track_locks.get(f"T{s.track_index + 1}"))
+                ]
+                track = writable[0]
+            else:
+                occupied_tracks = {s.track_index for s in current.subtitles if not s.deleted}
+                track = next((i for i in writable if i not in occupied_tracks), writable[0])
+            batch = f"sub_script_{uuid.uuid4().hex[:6]}_"
+            added = [
+                SubtitleSegment(
+                    id=f"{batch}{i}",
+                    asset_id="",
+                    source_start=float(it["start"]),
+                    source_end=float(it["end"]),
+                    timeline_start=float(it["start"]),
+                    timeline_end=float(it["end"]),
+                    track_index=track,
+                    text=str(it["text"]),
+                    words=[TranscriptWord(**w) for w in it["words"]],
+                    is_silence=False,
+                    deleted=False,
+                )
+                for i, it in enumerate(items)
+            ]
+            current.subtitle_track_count = max(current.subtitle_track_count, track + 1)
+            current.subtitle_style.enabled = True
+            current.subtitles.extend(added)
+            return len(added), track
+
+        _, (count, track) = mutate_sequence(project_id, sequence_id, _commit)
+        ratio_pct = int(round(float(aligned["match_ratio"]) * 100))
+        cb(100, f"文稿匹配完成：已写入 {count} 句零错字字幕到 T{track + 1}（声画命中 {ratio_pct}%）")
+        return {"subtitle_items": count, "track_index": track, "match_ratio": aligned["match_ratio"]}
+
+    task = task_manager.submit(
+        kind="transcribe",
+        project_id=project_id,
+        title=f"文稿匹配 · 智能对齐 ({model_size})",
+        fn=_match_job,
+    )
+    return {"mode": "task", "task": task}
+
+
 @app.post("/api/projects/{project_id}/media/stabilize")
 def api_stabilize_clip(project_id: str, req: StabilizeClipRequest):
     proj = load_project(project_id)
@@ -2043,6 +2207,53 @@ def api_separate_audio(project_id: str, req: SeparateRequest):
     )
 
 
+def _default_subtitle_max_chars(aspect_ratio: str) -> int:
+    return 13 if aspect_ratio in ("9:16", "3:4", "4:5") else 18
+
+
+def _chain_bilingual_translation(
+    project_id: str,
+    sequence_id: str,
+    subtitle_ids: list[str],
+    target_lang: str,
+    cb,
+    cancelled,
+) -> tuple[int, Optional[str]]:
+    if not subtitle_ids:
+        return 0, None
+    try:
+        latest = load_project(project_id).for_sequence(sequence_id)
+        id_set = set(subtitle_ids)
+        chosen = [s for s in latest.subtitles if s.id in id_set and not s.is_silence and not s.deleted and s.text.strip()]
+        if not chosen:
+            return 0, None
+        orig = {s.id: s.text for s in chosen}
+        translated = translate_subtitles_offline(
+            chosen,
+            target_lang=target_lang,
+            progress_cb=lambda p, m: cb(86 + 13 * min(1.0, p / 100.0), m),
+            cancel_check=cancelled,
+        )
+        tmap = {s.id: s.secondary_text for s in translated if s.secondary_text}
+
+        def _apply_tr(p: ProjectState):
+            n = 0
+            for s in p.subtitles:
+                if s.id in tmap and orig.get(s.id) == s.text:
+                    s.secondary_text = tmap[s.id]
+                    n += 1
+            if n:
+                p.subtitle_style.secondary_enabled = True
+            return n
+
+        _, applied = mutate_sequence(project_id, sequence_id, _apply_tr)
+        return applied, None
+    except TaskCancelledError:
+        raise
+    except Exception as exc:
+        return 0, str(exc)
+
+
 @app.post("/api/projects/{project_id}/transcribe")
 def api_transcribe(project_id: str, req: TranscribeRequest):
     proj = load_project(project_id)
@@ -2057,7 +2268,7 @@ def api_transcribe(project_id: str, req: TranscribeRequest):
         if requested and requested != selected_assets:
             raise HTTPException(status_code=400, detail="片段与所选素材不一致，请重新选择")
         try:
-            cuts, skipped = clip_targets(proj, clip_ids)
+            cuts, skipped = clip_targets(proj, clip_ids, clear_existing=req.clear_existing)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     else:
@@ -2066,14 +2277,20 @@ def api_transcribe(project_id: str, req: TranscribeRequest):
             raise HTTPException(status_code=400, detail="所选素材没有音轨可识别")
 
     try:
-        model_size = resolve_whisper_size(req.model_size)
+        model_size = resolve_whisper_size(req.model_size, language=req.language)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    settings = (sequence_id, model_size, req.language, req.min_silence_sec)
+    max_chars = req.max_chars if req.max_chars is not None else _default_subtitle_max_chars(proj.aspect_ratio)
+    settings = (
+        sequence_id, model_size, req.language, req.min_silence_sec,
+        max_chars, req.punctuation_mode, req.remove_fillers, req.denoise,
+        req.clear_existing, req.clear_scope, req.bilingual_target,
+    )
     if clip_ids is not None:
         ordered = sorted(cuts.values(), key=lambda t: (t.clip.timeline_start, t.clip.track, t.clip.id))
         signature = tuple(sorted((cid, t.source_key) for cid, t in cuts.items()))
         total = len(ordered)
+        asr_span = 84.0 if req.bilingual_target else 98.0
 
         def _clip_job(cb, task_id):
             def cancelled():
@@ -2085,7 +2302,7 @@ def api_transcribe(project_id: str, req: TranscribeRequest):
                     raise TaskCancelledError("任务已取消")
 
                 def progress(pct, msg):
-                    overall = 1 + 98 * (idx + pct / 100) / total
+                    overall = 1 + asr_span * (idx + pct / 100) / total
                     cb(overall, f"[{idx + 1}/{total}] {msg}" if total > 1 else msg)
 
                 # Decode identical source cuts only once. Each use gets its own
@@ -2097,6 +2314,8 @@ def api_transcribe(project_id: str, req: TranscribeRequest):
                             target.asset, model_size=model_size, language=req.language, detect_silence=False,
                             min_silence_sec=req.min_silence_sec, progress_cb=progress, cancel_check=cancelled,
                             source_start=target.clip.source_start, source_end=target.clip.source_end,
+                            max_chars=max_chars, punctuation_mode=req.punctuation_mode,
+                            remove_fillers=req.remove_fillers, denoise=req.denoise, smart_breaks=True,
                         )
                     except (FileNotFoundError, AudioDecodeError) as exc:
                         if total == 1:
@@ -2108,16 +2327,30 @@ def api_transcribe(project_id: str, req: TranscribeRequest):
                 if decoded[key]:
                     results[target.clip.id] = decoded[key]
 
-            cb(99, "正在将识别结果写入字幕轨…")
+            cb(asr_span + 1, "正在将识别结果写入字幕轨…")
             if cancelled():
                 raise TaskCancelledError("任务已取消")
             if all(cid in skipped for cid in cuts):
                 raise ValueError(next(skipped[cid] for cid in cuts))
-            count = commit_clip_captions(proj, cuts, results, skipped, cancelled)
+            added_ids: list[str] = []
+            count = commit_clip_captions(
+                proj, cuts, results, skipped, cancelled,
+                clear_existing=req.clear_existing, clear_scope=req.clear_scope, added_out=added_ids,
+            )
+            tr_note = ""
+            if req.bilingual_target and added_ids:
+                tr_n, tr_err = _chain_bilingual_translation(
+                    project_id, sequence_id, added_ids, req.bilingual_target, cb, cancelled,
+                )
+                if tr_n:
+                    tr_note = f"，并生成 {tr_n} 条双语译文"
+                elif tr_err:
+                    tr_note = f"（双语翻译跳过：{tr_err}）"
+
             if len(selected) == 1:
-                cb(100, f"当前片段已生成 {count} 条字幕" if count else "该片段未识别到清晰人声，未新增字幕")
+                cb(100, f"当前片段已生成 {count} 条字幕{tr_note}" if count else "该片段未识别到清晰人声，未新增字幕")
                 return {"clip_id": ordered[0].clip.id, "subtitle_items": count}
-            message = f"已处理 {len(selected) - len(skipped)} 段视频，生成 {count} 条字幕"
+            message = f"已处理 {len(selected) - len(skipped)} 段视频，生成 {count} 条字幕{tr_note}"
             if skipped:
                 message += f"，跳过 {len(skipped)} 段（{next(iter(skipped.values()))}）"
             elif not count:
@@ -2126,17 +2359,23 @@ def api_transcribe(project_id: str, req: TranscribeRequest):
             return {"clip_ids": [t.clip.id for t in ordered if t.clip.id not in skipped],
                     "subtitle_items": count, "skipped": skipped}
 
-        title = "识别片段字幕" if len(selected) == 1 else f"批量识别字幕 · {len(selected)} 段"
+        title = (
+            f"识别当前时间线字幕 · {len(selected)} 段"
+            if req.clear_scope == "timeline" and len(selected) > 1
+            else ("识别片段字幕" if len(selected) == 1 else f"批量识别字幕 · {len(selected)} 段")
+        )
         return task_manager.submit(
             kind="transcribe", project_id=project_id, title=f"{title} ({model_size})", fn=_clip_job,
             dedupe_key=("clips", settings, signature, tuple(sorted(skipped))),
         )
 
     dedupe_key = ("assets", settings, tuple(sorted((a.id, a.source_path) for a in targets)), req.detect_silence)
+    asr_span = 84.0 if req.bilingual_target else 98.0
 
     def _job(cb, task_id):
         total = len(targets)
         total_subs = 0
+        added_ids: list[str] = []
         for idx, asset in enumerate(targets):
             if task_manager.is_cancelled(task_id):
                 raise TaskCancelledError("任务已取消")
@@ -2149,7 +2388,7 @@ def api_transcribe(project_id: str, req: TranscribeRequest):
             mutate_project(project_id, _mark_run)
 
             def sub_cb(sub_pct: float, msg: str):
-                overall = 1 + 98 * (idx + sub_pct / 100) / total
+                overall = 1 + asr_span * (idx + sub_pct / 100) / total
                 cb(overall, f"[{idx + 1}/{total}] {msg}" if total > 1 else msg)
 
             try:
@@ -2161,12 +2400,18 @@ def api_transcribe(project_id: str, req: TranscribeRequest):
                     min_silence_sec=req.min_silence_sec,
                     progress_cb=sub_cb,
                     cancel_check=lambda: task_manager.is_cancelled(task_id),
+                    max_chars=max_chars,
+                    punctuation_mode=req.punctuation_mode,
+                    remove_fillers=req.remove_fillers,
+                    denoise=req.denoise,
+                    smart_breaks=True,
                 )
 
                 sub_cb(100, "正在将识别结果写入字幕轨…")
                 if task_manager.is_cancelled(task_id):
                     raise TaskCancelledError("任务已取消")
-                proj_after = commit_transcription(proj, asset, subs)
+                proj_after = commit_transcription(proj, asset, subs, clear_existing=req.clear_existing)
+                added_ids.extend(s.id for s in subs if not s.is_silence)
                 if (project_dir(project_id) / "inspection.db").exists():
                     try:
                         from media.segment_store import SegmentStore
@@ -2194,7 +2439,18 @@ def api_transcribe(project_id: str, req: TranscribeRequest):
                 mutate_project(project_id, _mark_err)
                 raise
 
-        cb(100, f"语音转文字完成，共生成 {total_subs} 条台词与静音标记")
+        tr_note = ""
+        if req.bilingual_target and added_ids:
+            tr_n, tr_err = _chain_bilingual_translation(
+                project_id, sequence_id, added_ids, req.bilingual_target, cb,
+                lambda: task_manager.is_cancelled(task_id),
+            )
+            if tr_n:
+                tr_note = f"，并生成 {tr_n} 条双语译文"
+            elif tr_err:
+                tr_note = f"（双语翻译跳过：{tr_err}）"
+
+        cb(100, f"语音转文字完成，共生成 {total_subs} 条台词与静音标记{tr_note}")
         return {"subtitle_items": total_subs}
 
     return task_manager.submit(

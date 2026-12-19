@@ -32,7 +32,12 @@ class ClipTarget:
         return self.asset.id, self.asset.source_path, self.clip.source_start, self.clip.source_end
 
 
-def clip_targets(project: ProjectState, clip_ids: list[str]) -> tuple[dict[str, ClipTarget], dict[str, str]]:
+def clip_targets(
+    project: ProjectState,
+    clip_ids: list[str],
+    *,
+    clear_existing: bool = False,
+) -> tuple[dict[str, ClipTarget], dict[str, str]]:
     """Index once per snapshot. A protected caption on one cut must not block the others."""
     if project.track_muted.get("T") or project.track_locks.get("T"):
         raise ValueError("请先显示并解锁字幕轨")
@@ -55,7 +60,7 @@ def clip_targets(project: ProjectState, clip_ids: list[str]) -> tuple[dict[str, 
             skipped[cid] = "该片段没有可识别的音轨"
         elif any(project.track_locks.get(f"T{s.track_index + 1}") for s in previous):
             skipped[cid] = "该片段的识别字幕已锁定，请先解锁字幕轨"
-        elif any(s.id in grouped or s.id != _caption_id(clip, s) for s in previous):
+        elif not clear_existing and any(s.id in grouped or s.id != _caption_id(clip, s) for s in previous):
             skipped[cid] = "该片段的识别字幕已编辑或组合，已保留原字幕。请先处理旧字幕再重新识别"
         else:
             targets[cid] = ClipTarget(clip, asset, previous)
@@ -106,28 +111,53 @@ def _old_asr_artifact(previous: list[SubtitleSegment]) -> bool:
 
 def commit_clip_captions(original: ProjectState, targets: dict[str, ClipTarget],
                          results: dict[str, list[SubtitleSegment]], skipped: dict[str, str],
-                         cancel_check: Callable[[], bool] | None = None) -> int:
+                         cancel_check: Callable[[], bool] | None = None,
+                         *, clear_existing: bool = False, clear_scope: str = "clips",
+                         added_out: list[str] | None = None) -> int:
     """Commit all spoken cuts together, rechecking the latest version of the submitted sequence."""
     # An explicit re-run can clear untouched prompt echoes on clips now found to
     # be silent. Never remove normal dialogue just because this pass heard nothing.
     echoes = {cid for cid, target in targets.items() if cid not in results and cid not in skipped
               and _old_asr_artifact(target.previous)}
-    if not results and not echoes:
+    if not results and not echoes and not clear_existing:
         return 0
 
     def apply(current: ProjectState):
-        live, invalid = clip_targets(current, [*results, *echoes])
+        live, invalid = clip_targets(current, [*results, *echoes] if (results or echoes) else list(targets),
+                                     clear_existing=clear_existing)
         skipped.update(invalid)
         pending = []
         replaced = set()
+        if clear_existing:
+            if clear_scope == "timeline":
+                for s in current.subtitles:
+                    if not current.track_locks.get(f"T{s.track_index + 1}"):
+                        replaced.add(s.id)
+            else:
+                # Clear unlocked subtitles belonging to target clips or overlapping selected clip spans
+                clip_spans = [
+                    (
+                        t.clip.timeline_start,
+                        t.clip.timeline_start + source_offset_to_timeline_offset(
+                            t.clip, t.clip.source_end - t.clip.source_start
+                        ),
+                    )
+                    for t in live.values()
+                ]
+                mapped_all = map_subtitles_to_timeline(current)
+                for m in mapped_all:
+                    if current.track_locks.get(f"T{m['track_index'] + 1}"):
+                        continue
+                    if any(m["end"] > cs and m["start"] < ce for cs, ce in clip_spans):
+                        replaced.add(m["id"])
         for cid, target in live.items():
             if target.source_key != targets[cid].source_key:
                 skipped[cid] = "识别期间片段已裁剪或更换素材，请重新识别"
-            elif target.previous != targets[cid].previous:
+            elif not clear_existing and target.previous != targets[cid].previous:
                 skipped[cid] = "识别期间字幕已更改，已保留最新编辑，请重新识别"
             elif cid in echoes:
                 replaced.update(s.id for s in target.previous)
-            else:
+            elif cid in results:
                 # Use current positions and speed curves, even after a move during recognition.
                 captions = _map_captions(target.clip, results[cid])
                 if captions:
@@ -164,6 +194,8 @@ def commit_clip_captions(original: ProjectState, targets: dict[str, ClipTarget],
         current.subtitles = [s for s in current.subtitles if s.id not in replaced] + added
         if added:
             current.subtitle_style.enabled = True
+        if added_out is not None:
+            added_out.extend(s.id for s in added)
         return len(added)
 
     _, count = mutate_sequence(original.id, original.active_sequence_id, apply)
